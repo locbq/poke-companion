@@ -28,3 +28,11 @@ This release brings new improvements and refinements to **Poke Companion v0.2.2*
 
 ### 🔧 Improvements & Bug Fixes
 - Allow unused_mut on non-macOS NativeOptions.
+
+## [v0.2.3] — 2026-12-25
+
+This release brings new improvements and refinements to **Poke Companion v0.2.3**.
+
+### 🔧 Improvements & Bug Fixes
+- Remove POSIX backslash continuation in Windows release step (#2).
+- Use single macOS runner and defer release tagging until builds pass (#1).
