@@ -10,7 +10,7 @@ use crate::game::shop::{QUICK_BUY_KEYS, find_shop_item, format_price};
 use crate::game::{exp_progress_in_level, streak_multiplier};
 use crate::gui::ceremony::draw_sparkle_star;
 use crate::gui::hub::HubTab;
-use crate::gui::macos_overlay::screen_bounds_for_point;
+use crate::gui::macos_overlay::{ensure_overlay_transparency, screen_bounds_for_point};
 use crate::gui::textures::{TextureBank, fit_sprite_size};
 use crate::gui::{GuiAction, HeartParticle};
 use crate::signals::CompanionMood;
@@ -204,6 +204,7 @@ pub fn render_speech_bubble(
         egui::ViewportId::from_hash_of("poke_pet_speech"),
         builder,
         |ctx, _class| {
+            ensure_overlay_transparency("Pet Speech");
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(bubble_pos));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vp_sz));
             egui::CentralPanel::default()
@@ -741,6 +742,7 @@ pub fn render_context_menu_viewport(
         egui::ViewportId::from_hash_of("poke_context_menu"),
         builder,
         |ctx, _class| {
+            ensure_overlay_transparency("Poke Menu");
             // Only send OuterPosition/InnerSize when target geometry actually changed
             if needs_geom_sync {
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(menu_pos));
@@ -1082,6 +1084,7 @@ pub fn render_hover_card(
         egui::ViewportId::from_hash_of("poke_hover_card"),
         builder,
         |ctx, _class| {
+            ensure_overlay_transparency("Partner Stats");
             // Reposition dynamically if the pet moved to a new spot or another monitor!
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(card_pos));
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(card_w, card_h)));

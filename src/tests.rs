@@ -1226,3 +1226,24 @@ fn pet_speech_hybrid_dialog_type_flair_and_bubble_positioning() {
     assert!(!tail_bottom_top);
     assert!(pos_below.y >= pet_top.bottom());
 }
+
+#[test]
+fn transparent_overlay_titles_include_all_popups_and_exclude_trainer_hub() {
+    use crate::gui::macos_overlay::is_transparent_overlay_title;
+
+    for title in [
+        "Poke Companion",
+        "Partner Stats",
+        "Pet Speech",
+        "Poke Menu",
+        "Evolution Ceremony",
+    ] {
+        assert!(
+            is_transparent_overlay_title(title),
+            "expected overlay '{title}' to receive transparent compositing"
+        );
+    }
+
+    assert!(!is_transparent_overlay_title("Poke Companion — Trainer Hub"));
+    assert!(!is_transparent_overlay_title("Unrelated Window"));
+}

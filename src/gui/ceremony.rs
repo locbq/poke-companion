@@ -2,7 +2,7 @@ use crate::config::AppPaths;
 use crate::data::Pokedex;
 use crate::data::species::PokemonType;
 use crate::game::evolution::PendingEvolution;
-use crate::gui::macos_overlay::screen_bounds_for_point;
+use crate::gui::macos_overlay::{ensure_overlay_transparency, screen_bounds_for_point};
 use crate::gui::textures::{TextureBank, fit_sprite_size};
 use crate::sprites::SpriteBank;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
@@ -115,6 +115,7 @@ impl EvolutionCeremony {
             egui::ViewportId::from_hash_of("poke_evo_ceremony"),
             builder,
             |ctx, _class| {
+                ensure_overlay_transparency("Evolution Ceremony");
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
                 let t = self.elapsed();
                 let is_reveal = t >= FLASH_DURATION_SECS;

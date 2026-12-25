@@ -1,12 +1,35 @@
-//! Cross-platform monitor bounds & macOS AppKit full-screen Space overlay integration.
+//! Cross-platform monitor bounds & native overlay window integration (macOS AppKit + Windows DWM).
 //!
 //! - On macOS: ensures the Floating Pet, Hover Card, Context Menu, and Evolution Ceremony float
 //!   cleanly over ALL Spaces (including native Full-Screen apps), allows Trainer Hub to open over
 //!   the active Space, and queries `NSScreen::screens` so multi-monitor setups (including negative
 //!   X/Y coordinates on left/top or vertical secondary displays) position popups on the pet's exact screen.
-//! - On Windows: queries `MonitorFromPoint` + `GetMonitorInfoW` for exact multi-monitor work areas.
+//! - On Windows: queries `MonitorFromPoint` + `GetMonitorInfoW` for exact multi-monitor work areas,
+//!   and enables DWM per-pixel alpha compositing on secondary overlay viewports (`Poke Menu`,
+//!   `Partner Stats`, `Pet Speech`, `Evolution Ceremony`) where `glutin_winit::finalize_window`
+//!   strips `with_transparent(true)` on WGL configs.
 
 use eframe::egui::{Pos2, Rect, Vec2};
+
+/// Returns `true` for borderless floating overlay viewports that require OS-level
+/// per-pixel alpha compositing (excluding the decorated opaque Trainer Hub window).
+pub fn is_transparent_overlay_title(title: &str) -> bool {
+    matches!(
+        title,
+        "Poke Companion"
+            | "Partner Stats"
+            | "Pet Speech"
+            | "Poke Menu"
+            | "Evolution Ceremony"
+    )
+}
+
+/// Ensures a newly spawned transparent overlay viewport has OS-level per-pixel alpha
+/// compositing enabled before its first frame presents (needed on Windows where
+/// `glutin_winit::finalize_window` strips `with_transparent(true)` on secondary WGL viewports).
+pub fn ensure_overlay_transparency(title: &str) {
+    imp::ensure_overlay_transparency(title);
+}
 
 /// Converts a Cocoa bottom-left-origin screen rectangle into top-left-origin `egui`/`winit`
 /// global desktop coordinates given the primary screen height `primary_h`.
@@ -84,6 +107,8 @@ mod imp {
         }
         best.map(|(_, r)| r)
     }
+
+    pub fn ensure_overlay_transparency(_title: &str) {}
 
     #[derive(Default)]
     pub struct OverlaySync {
@@ -191,7 +216,11 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 mod imp {
+    use super::is_transparent_overlay_title;
     use eframe::egui::{Pos2, Rect};
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::ffi::c_void;
 
     #[repr(C)]
     struct Point {
@@ -216,9 +245,127 @@ mod imp {
         dw_flags: u32,
     }
 
+    #[repr(C)]
+    struct DwmBlurBehind {
+        dw_flags: u32,
+        f_enable: i32,
+        h_rgn_blur: isize,
+        f_transition_on_maximized: i32,
+    }
+
+    #[link(name = "user32")]
     unsafe extern "system" {
         fn MonitorFromPoint(pt: Point, dw_flags: u32) -> isize;
         fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn FindWindowExW(
+            hwnd_parent: isize,
+            hwnd_child_after: isize,
+            lpsz_class: *const u16,
+            lpsz_window: *const u16,
+        ) -> isize;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn IsWindowVisible(hwnd: isize) -> i32;
+        fn IsWindow(hwnd: isize) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> u32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateRectRgn(x1: i32, y1: i32, x2: i32, y2: i32) -> isize;
+        fn DeleteObject(ho: isize) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmEnableBlurBehindWindow(hwnd: isize, p_blur_behind: *const DwmBlurBehind) -> i32;
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    /// Enables DWM per-pixel alpha compositing on an OpenGL/WGL window without blurring behind it
+    /// (identical to `winit`'s root-window `with_transparent(true)` setup, restoring transparency
+    /// that `glutin_winit::finalize_window` strips on Windows secondary viewports).
+    fn enable_dwm_transparency(hwnd: isize) {
+        const DWM_BB_ENABLE: u32 = 0x0000_0001;
+        const DWM_BB_BLURREGION: u32 = 0x0000_0002;
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        const DWMWCP_DONOTROUND: u32 = 1;
+        const DWMWA_BORDER_COLOR: u32 = 34;
+        const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+
+        unsafe {
+            let rgn = CreateRectRgn(0, 0, -1, -1);
+            if rgn != 0 {
+                let bb = DwmBlurBehind {
+                    dw_flags: DWM_BB_ENABLE | DWM_BB_BLURREGION,
+                    f_enable: 1,
+                    h_rgn_blur: rgn,
+                    f_transition_on_maximized: 0,
+                };
+                let _ = DwmEnableBlurBehindWindow(hwnd, &bb);
+                let _ = DeleteObject(rgn);
+            }
+
+            // Suppress Windows 11 OS corner clipping / 1px border around custom-drawn rounded popups
+            let corner_pref = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner_pref).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let border_none = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                (&raw const border_none).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+
+    thread_local! {
+        static PRE_STYLED_HWNDS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+    }
+
+    pub fn ensure_overlay_transparency(title: &str) {
+        if !is_transparent_overlay_title(title) {
+            return;
+        }
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let my_pid = unsafe { GetCurrentProcessId() };
+        PRE_STYLED_HWNDS.with(|cell| {
+            let mut styled = cell.borrow_mut();
+            styled.retain(|&h| unsafe { IsWindow(h) != 0 });
+
+            let mut hwnd = 0isize;
+            loop {
+                hwnd = unsafe { FindWindowExW(0, hwnd, std::ptr::null(), wide.as_ptr()) };
+                if hwnd == 0 {
+                    break;
+                }
+                let mut pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, &mut pid);
+                }
+                if pid == my_pid && styled.insert(hwnd) {
+                    enable_dwm_transparency(hwnd);
+                }
+            }
+        });
     }
 
     pub fn screen_bounds_for_point(point: Pos2) -> Option<Rect> {
@@ -261,16 +408,65 @@ mod imp {
     }
 
     #[derive(Default)]
-    pub struct OverlaySync;
+    pub struct OverlaySync {
+        styled_visible: HashSet<isize>,
+    }
 
     impl OverlaySync {
-        pub fn sync(&mut self, _bring_hub_front: bool) {}
+        pub fn sync(&mut self, _bring_hub_front: bool) {
+            struct EnumState {
+                my_pid: u32,
+                live_visible: Vec<isize>,
+            }
+
+            unsafe extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
+                let state = unsafe { &mut *(lparam as *mut EnumState) };
+                let mut pid = 0u32;
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, &mut pid);
+                }
+                if pid != state.my_pid {
+                    return 1;
+                }
+                if unsafe { IsWindowVisible(hwnd) } == 0 {
+                    return 1;
+                }
+                let mut buf = [0u16; 128];
+                let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+                if len > 0 {
+                    let title = String::from_utf16_lossy(&buf[..len as usize]);
+                    if is_transparent_overlay_title(&title) {
+                        state.live_visible.push(hwnd);
+                    }
+                }
+                1
+            }
+
+            let mut state = EnumState {
+                my_pid: unsafe { GetCurrentProcessId() },
+                live_visible: Vec::new(),
+            };
+            unsafe {
+                EnumWindows(enum_proc, (&raw mut state) as isize);
+            }
+
+            let mut live_set = HashSet::with_capacity(state.live_visible.len());
+            for hwnd in state.live_visible {
+                live_set.insert(hwnd);
+                if self.styled_visible.insert(hwnd) {
+                    enable_dwm_transparency(hwnd);
+                }
+            }
+            self.styled_visible.retain(|h| live_set.contains(h));
+        }
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod imp {
     use eframe::egui::{Pos2, Rect};
+
+    pub fn ensure_overlay_transparency(_title: &str) {}
 
     pub fn screen_bounds_for_point(_point: Pos2) -> Option<Rect> {
         None
