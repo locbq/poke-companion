@@ -1232,6 +1232,7 @@ pub fn run_native_gui() -> Result<()> {
         .with_taskbar(false)
         .with_icon(Arc::new(app_icon));
 
+    #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         viewport,
         ..Default::default()
