@@ -409,7 +409,7 @@ fn handle_packs_command(
             if !is_pack_cached(&paths.packs_dir, *gen_num) {
                 println!("Fetching & caching Generation {gen_num} metadata and pixel sprites...");
                 fetch_and_cache_pack(&paths.packs_dir, *gen_num, |cur, total, label| {
-                    if cur % 15 == 0 || cur == total {
+                    if cur.is_multiple_of(15) || cur == total {
                         println!("  [{cur}/{total}] cached {label}...");
                     }
                 })?;
@@ -449,7 +449,7 @@ fn handle_packs_command(
                     );
                     let fixed =
                         repair_missing_pack_sprites(&paths.packs_dir, gen_num, &missing, |c, t| {
-                            if c % 15 == 0 || c == t {
+                            if c.is_multiple_of(15) || c == t {
                                 println!("  [{c}/{t}] fetched missing sprites...");
                             }
                         })?;

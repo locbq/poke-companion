@@ -379,7 +379,7 @@ fn render_starter_tab(
                                     Color32::from_rgb(24, 30, 46)
                                 })
                                 .stroke(Stroke::new(
-                                    if selected { 2.0 } else { 1.0 },
+                                    if selected { 2.0_f32 } else { 1.0_f32 },
                                     if selected {
                                         Color32::from_rgb(255, 214, 74)
                                     } else {
@@ -434,7 +434,7 @@ fn render_starter_tab(
                     let pane_w = (ui.available_width() - 38.0).max(240.0);
                     egui::Frame::NONE
                         .fill(Color32::from_rgb(22, 28, 44))
-                        .stroke(Stroke::new(1.2, Color32::from_rgb(56, 68, 96)))
+                        .stroke(Stroke::new(1.2_f32, Color32::from_rgb(56, 68, 96)))
                         .corner_radius(CornerRadius::same(14))
                         .inner_margin(egui::Margin::same(16))
                         .show(ui, |ui| {
@@ -612,7 +612,7 @@ fn render_box_tab(
                                     Color32::from_rgb(24, 30, 46)
                                 })
                                 .stroke(Stroke::new(
-                                    if is_sel || is_active { 2.0 } else { 1.0 },
+                                    if is_sel || is_active { 2.0_f32 } else { 1.0_f32 },
                                     if is_active {
                                         Color32::from_rgb(255, 214, 74)
                                     } else if is_sel {
@@ -698,7 +698,7 @@ fn render_box_tab(
 
                     egui::Frame::NONE
                         .fill(Color32::from_rgb(22, 28, 44))
-                        .stroke(Stroke::new(1.2, Color32::from_rgb(56, 68, 96)))
+                        .stroke(Stroke::new(1.2_f32, Color32::from_rgb(56, 68, 96)))
                         .corner_radius(CornerRadius::same(14))
                         .inner_margin(egui::Margin::same(16))
                         .show(ui, |ui| {
@@ -937,7 +937,7 @@ fn render_pokedex_tab(
                                     Color32::from_rgb(24, 30, 46)
                                 })
                                 .stroke(Stroke::new(
-                                    if sel { 2.0 } else { 1.0 },
+                                    if sel { 2.0_f32 } else { 1.0_f32 },
                                     if sel {
                                         Color32::from_rgb(255, 214, 74)
                                     } else if caught {
@@ -1013,7 +1013,7 @@ fn render_pokedex_tab(
 
                     egui::Frame::NONE
                         .fill(Color32::from_rgb(22, 28, 44))
-                        .stroke(Stroke::new(1.2, Color32::from_rgb(56, 68, 96)))
+                        .stroke(Stroke::new(1.2_f32, Color32::from_rgb(56, 68, 96)))
                         .corner_radius(CornerRadius::same(14))
                         .inner_margin(egui::Margin::same(16))
                         .show(ui, |ui| {
@@ -1165,7 +1165,7 @@ fn render_mart_tab(
                         let owned = snapshot.item_qty(item.key);
                         egui::Frame::NONE
                             .fill(Color32::from_rgb(24, 30, 46))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(50, 62, 88)))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(50, 62, 88)))
                             .corner_radius(CornerRadius::same(12))
                             .inner_margin(egui::Margin::same(12))
                             .show(ui, |ui| {
@@ -1254,7 +1254,7 @@ fn render_connections_tab(
     let banner_w = (ui.available_width() - 24.0).max(260.0);
     egui::Frame::NONE
         .fill(Color32::from_rgb(24, 34, 52))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(56, 148, 178)))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(56, 148, 178)))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(egui::Margin::same(10))
         .show(ui, |ui| {
@@ -1295,7 +1295,7 @@ fn render_connections_tab(
                         egui::Frame::NONE
                             .fill(Color32::from_rgb(24, 30, 46))
                             .stroke(Stroke::new(
-                                if is_live_fg { 1.8 } else { 1.0 },
+                                if is_live_fg { 1.8_f32 } else { 1.0_f32 },
                                 if is_live_fg {
                                     Color32::from_rgb(86, 224, 242)
                                 } else if st.enabled {
@@ -1408,7 +1408,7 @@ fn render_connections_tab(
             let full_card_w = (avail_w - 26.0).max(260.0);
             egui::Frame::NONE
                 .fill(Color32::from_rgb(24, 30, 46))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(50, 62, 88)))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(50, 62, 88)))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
@@ -1456,7 +1456,7 @@ fn render_settings_tab(
             // 1. Companion & Trainer Settings
             egui::Frame::NONE
                 .fill(Color32::from_rgb(24, 30, 46))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(50, 62, 88)))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(50, 62, 88)))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
@@ -1547,7 +1547,7 @@ fn render_settings_tab(
             // 2. Generation Expansion Packs (Gen 1-9)
             egui::Frame::NONE
                 .fill(Color32::from_rgb(24, 30, 46))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(50, 62, 88)))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(50, 62, 88)))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
@@ -1675,7 +1675,7 @@ fn render_settings_tab(
             // 3. Danger Zone: Reset Everything & Choose New Starter
             egui::Frame::NONE
                 .fill(Color32::from_rgb(38, 22, 28))
-                .stroke(Stroke::new(1.2, Color32::from_rgb(218, 76, 76)))
+                .stroke(Stroke::new(1.2_f32, Color32::from_rgb(218, 76, 76)))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {

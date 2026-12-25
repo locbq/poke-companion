@@ -139,7 +139,7 @@ impl EvolutionCeremony {
                             rect,
                             CornerRadius::same(20),
                             Stroke::new(
-                                2.2,
+                                2.2_f32,
                                 Color32::from_rgba_unmultiplied(
                                     tr,
                                     tg,
@@ -154,7 +154,7 @@ impl EvolutionCeremony {
                         painter.rect_stroke(
                             rect.shrink(2.5),
                             CornerRadius::same(18),
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 24)),
                             StrokeKind::Inside,
                         );
 

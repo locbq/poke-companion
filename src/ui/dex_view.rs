@@ -320,10 +320,8 @@ impl DexViewState {
             KeyCode::PageUp => {
                 self.selected = self.selected.saturating_sub(12);
             }
-            KeyCode::PageDown => {
-                if total_len > 0 {
-                    self.selected = (self.selected + 12).min(total_len - 1);
-                }
+            KeyCode::PageDown if total_len > 0 => {
+                self.selected = (self.selected + 12).min(total_len - 1);
             }
             _ => {}
         }

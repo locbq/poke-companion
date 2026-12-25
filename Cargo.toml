@@ -6,7 +6,6 @@ description = "Cross-platform native Rust Pokemon companion (macOS & Windows GUI
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/locbq/poke-companion"
-homepage = "https://github.com/locbq/poke-companion"
 keywords = ["pokemon", "desktop-pet", "cli", "ai", "companion"]
 categories = ["command-line-utilities", "games"]
 

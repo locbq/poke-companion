@@ -265,7 +265,7 @@ pub fn render_speech_bubble(
                     painter.rect_stroke(
                         box_rect,
                         CornerRadius::same(13),
-                        Stroke::new(1.3, border_col),
+                        Stroke::new(1.3_f32, border_col),
                         StrokeKind::Inside,
                     );
 
@@ -275,8 +275,8 @@ pub fn render_speech_bubble(
                         fill_col,
                         Stroke::NONE,
                     ));
-                    painter.line_segment([p_left, p_tip], Stroke::new(1.3, border_col));
-                    painter.line_segment([p_right, p_tip], Stroke::new(1.3, border_col));
+                    painter.line_segment([p_left, p_tip], Stroke::new(1.3_f32, border_col));
+                    painter.line_segment([p_right, p_tip], Stroke::new(1.3_f32, border_col));
 
                     // Centered wrapped text inside the comic bubble
                     let text_rect = box_rect.shrink2(Vec2::new(pad_x - 2.0, pad_y - 2.0));
@@ -427,7 +427,7 @@ pub fn render_floating_pet(
                 painter.rect_stroke(
                     pill_rect,
                     CornerRadius::same(12),
-                    Stroke::new(1.2, Color32::from_rgb(255, 250, 210)),
+                    Stroke::new(1.2_f32, Color32::from_rgb(255, 250, 210)),
                     StrokeKind::Inside,
                 );
                 let arrow_col = Color32::from_rgb(20, 24, 34);
@@ -638,7 +638,7 @@ pub fn render_floating_pet(
                     w_rect,
                     CornerRadius::same(10),
                     Stroke::new(
-                        1.1,
+                        1.1_f32,
                         if wild.is_shiny {
                             Color32::from_rgb(255, 214, 74)
                         } else {
@@ -770,7 +770,7 @@ pub fn render_context_menu_viewport(
                     painter.rect_stroke(
                         card_rect,
                         CornerRadius::same(14),
-                        Stroke::new(1.2, Color32::from_rgb(64, 78, 110)),
+                        Stroke::new(1.2_f32, Color32::from_rgb(64, 78, 110)),
                         StrokeKind::Inside,
                     );
 
@@ -1103,7 +1103,7 @@ pub fn render_hover_card(
                     painter.rect_stroke(
                         card_rect,
                         CornerRadius::same(16),
-                        Stroke::new(1.5, Color32::from_rgba_unmultiplied(tr, tg, tb, 210)),
+                        Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(tr, tg, tb, 210)),
                         StrokeKind::Inside,
                     );
 
@@ -1291,7 +1291,7 @@ pub fn render_hover_card(
                             ui.add_space(8.0);
                             egui::Frame::NONE
                                 .fill(Color32::from_rgba_unmultiplied(28, 36, 56, 220))
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(255, 204, 72)))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(255, 204, 72)))
                                 .corner_radius(CornerRadius::same(10))
                                 .inner_margin(egui::Margin::same(8))
                                 .show(ui, |ui| {
@@ -1461,7 +1461,7 @@ pub fn draw_status_dot(ui: &mut egui::Ui, color: Color32, filled: bool) {
     if filled {
         ui.painter().circle_filled(center, 3.6, color);
     } else {
-        ui.painter().circle_stroke(center, 3.2, Stroke::new(1.3, color));
+        ui.painter().circle_stroke(center, 3.2, Stroke::new(1.3_f32, color));
     }
 }
 

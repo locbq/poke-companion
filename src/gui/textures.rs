@@ -263,11 +263,7 @@ pub fn decode_trimmed_gif_frames(bytes: &[u8]) -> Result<DecodedGifFrames> {
     let mut out = Vec::with_capacity(frames.len());
     for frame in frames {
         let (num, den) = frame.delay().numer_denom_ms();
-        let delay = if den == 0 {
-            90
-        } else {
-            (num / den).clamp(35, 600)
-        };
+        let delay = num.checked_div(den).map_or(90, |ms| ms.clamp(35, 600));
         let buf = frame.buffer();
         let (bw, bh) = buf.dimensions();
         let mut rgba = vec![0u8; (crop_w * crop_h * 4) as usize];
