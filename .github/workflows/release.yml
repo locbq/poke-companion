@@ -26,12 +26,12 @@ concurrency:
 
 jobs:
   prepare:
-    name: Verify, Bump Version & Generate Release Notes
+    name: Compute Release Version
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (!contains(github.event.head_commit.message, '[skip ci]') &&
        github.actor != 'github-actions[bot]')
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.bump.outputs.version }}
       tag: ${{ steps.bump.outputs.tag }}
@@ -43,6 +43,82 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Compute next SemVer version
+        id: bump
+        run: |
+          python3 scripts/bump_version.py \
+            --override "${{ inputs.bump_override || 'auto' }}" \
+            --dry-run
+
+  build-macos:
+    name: Verify & Package macOS (arm64 + x64)
+    needs: prepare
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout source commit
+        uses: actions/checkout@v4
+
+      - name: Set release version in Cargo.toml
+        run: |
+          python3 scripts/bump_version.py \
+            --set-version "${{ needs.prepare.outputs.version }}"
+
+      - name: Install Rust toolchain (arm64 + x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-all
+
+      - name: Run Clippy & unit tests
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --all-targets
+
+      - name: Build PokeCompanion.app, DMG & tar.gz (arm64)
+        run: |
+          chmod +x scripts/build_macos_app.sh
+          ./scripts/build_macos_app.sh \
+            --target aarch64-apple-darwin \
+            --dmg "dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-arm64.dmg" \
+            --tarball "dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz"
+
+      - name: Build PokeCompanion.app, DMG & tar.gz (x64)
+        run: |
+          ./scripts/build_macos_app.sh \
+            --target x86_64-apple-darwin \
+            --dmg "dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-x64.dmg" \
+            --tarball "dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-x64.tar.gz"
+
+      - name: Upload macOS release packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-macos
+          path: |
+            dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-arm64.dmg
+            dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz
+            dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-x64.dmg
+            dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-x64.tar.gz
+
+  build-windows:
+    name: Verify & Package Windows (x64)
+    needs: prepare
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout source commit
+        uses: actions/checkout@v4
+
+      - name: Set release version in Cargo.toml
+        run: |
+          python scripts/bump_version.py \
+            --set-version "${{ needs.prepare.outputs.version }}"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -50,113 +126,12 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
-
-      - name: Run Clippy & unit tests before releasing
-        run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test --all-targets
-
-      - name: Compute & apply SemVer bump
-        id: bump
-        run: |
-          python3 scripts/bump_version.py \
-            --override "${{ inputs.bump_override || 'auto' }}"
-
-      - name: Generate human-readable release notes & update CHANGELOG.md
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-        run: |
-          python3 scripts/generate_release_notes.py \
-            --version "${{ steps.bump.outputs.version }}" \
-            --prev-tag "${{ steps.bump.outputs.prev_tag }}" \
-            --output release_notes.md \
-            --changelog CHANGELOG.md
-
-      - name: Commit bumped version, CHANGELOG & push release tag
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add Cargo.toml CHANGELOG.md
-          if ! git diff --cached --quiet; then
-            git commit -m "chore(release): ${{ steps.bump.outputs.tag }} [skip ci]"
-            git push origin HEAD:master
-          fi
-          git tag -a "${{ steps.bump.outputs.tag }}" -m "Poke Companion ${{ steps.bump.outputs.tag }}"
-          git push origin "${{ steps.bump.outputs.tag }}"
-
-      - name: Upload release notes artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-notes
-          path: release_notes.md
-
-  build-macos:
-    name: Package macOS (${{ matrix.arch }})
-    needs: prepare
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x64
-            target: x86_64-apple-darwin
-
-    steps:
-      - name: Checkout release tag
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.tag }}
-
-      - name: Install Rust target (${{ matrix.target }})
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-${{ matrix.arch }}
-
-      - name: Build PokeCompanion.app, DMG & tar.gz
-        run: |
-          chmod +x scripts/build_macos_app.sh
-          ./scripts/build_macos_app.sh \
-            --target "${{ matrix.target }}" \
-            --dmg "dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-${{ matrix.arch }}.dmg" \
-            --tarball "dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-${{ matrix.arch }}.tar.gz"
-
-      - name: Upload macOS release packages
-        uses: actions/upload-artifact@v4
-        with:
-          name: pkg-macos-${{ matrix.arch }}
-          path: |
-            dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-${{ matrix.arch }}.dmg
-            dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-${{ matrix.arch }}.tar.gz
-
-  build-windows:
-    name: Package Windows (x64)
-    needs: prepare
-    runs-on: windows-latest
-
-    steps:
-      - name: Checkout release tag
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.prepare.outputs.tag }}
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
         with:
           key: windows-x64
 
-      - name: Run Windows tests & build release binaries
+      - name: Run Windows Clippy, tests & build release binaries
         run: |
+          cargo clippy --all-targets -- -D warnings
           cargo test --all-targets
           cargo build --release
 
@@ -179,11 +154,16 @@ jobs:
           path: dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-windows-x64.zip
 
   publish-release:
-    name: Publish GitHub Release
+    name: Tag, Update Changelog & Publish GitHub Release
     needs: [prepare, build-macos, build-windows]
     runs-on: ubuntu-latest
 
     steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download all release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -195,6 +175,39 @@ jobs:
         run: |
           sha256sum PokeCompanion-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+
+      - name: Apply version bump, generate release notes & update CHANGELOG.md
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 scripts/bump_version.py \
+            --set-version "${{ needs.prepare.outputs.version }}"
+          python3 scripts/generate_release_notes.py \
+            --version "${{ needs.prepare.outputs.version }}" \
+            --prev-tag "${{ needs.prepare.outputs.prev_tag }}" \
+            --output artifacts/release_notes.md \
+            --changelog CHANGELOG.md
+
+      - name: Commit bumped version, CHANGELOG & push release tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          TAG="${{ needs.prepare.outputs.tag }}"
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists on origin; skipping release commit and tag push."
+          else
+            git add Cargo.toml CHANGELOG.md
+            if ! git diff --cached --quiet; then
+              git commit -m "chore(release): ${TAG} [skip ci]"
+              if ! git push origin HEAD:master; then
+                git pull --rebase origin master
+                git push origin HEAD:master
+              fi
+            fi
+            git tag -a "${TAG}" -m "Poke Companion ${TAG}"
+            git push origin "${TAG}"
+          fi
 
       - name: Create GitHub Release
         env:
