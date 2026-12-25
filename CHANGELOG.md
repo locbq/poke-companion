@@ -21,3 +21,10 @@ This release brings new improvements and refinements to **Poke Companion v0.2.1*
 
 ### 🔧 Improvements & Bug Fixes
 - Enable DWM per-pixel transparency on Windows overlay popups.
+
+## [v0.2.2] — 2026-12-25
+
+This release brings new improvements and refinements to **Poke Companion v0.2.2**.
+
+### 🔧 Improvements & Bug Fixes
+- Allow unused_mut on non-macOS NativeOptions.
