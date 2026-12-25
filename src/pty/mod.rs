@@ -95,25 +95,58 @@ impl EmbeddedPty {
             .context("Failed to acquire PTY writer")?;
 
         let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let mut buf = [0u8; 8192];
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if tx.send(PtyEvent::Output(buf[..n].to_vec())).is_err() {
-                            break;
+        #[cfg(target_os = "windows")]
+        {
+            let (done_tx, done_rx) = mpsc::channel();
+            let tx_out = tx.clone();
+            thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tx_out.send(PtyEvent::Output(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
                         }
+                        Err(_) => break,
                     }
-                    Err(_) => break,
                 }
-            }
-            let code = child
-                .wait()
-                .map(|st| st.exit_code() as i32)
-                .unwrap_or(0);
-            let _ = tx.send(PtyEvent::Exited(code));
-        });
+                let _ = done_tx.send(());
+            });
+            thread::spawn(move || {
+                let code = child
+                    .wait()
+                    .map(|st| st.exit_code() as i32)
+                    .unwrap_or(0);
+                // Windows ConPTY can keep the output pipe open while MasterPty is alive;
+                // allow a brief window for trailing output to flush before reporting exit.
+                let _ = done_rx.recv_timeout(std::time::Duration::from_millis(250));
+                let _ = tx.send(PtyEvent::Exited(code));
+            });
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if tx.send(PtyEvent::Output(buf[..n].to_vec())).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let code = child
+                    .wait()
+                    .map(|st| st.exit_code() as i32)
+                    .unwrap_or(0);
+                let _ = tx.send(PtyEvent::Exited(code));
+            });
+        }
 
         Ok(Self {
             master: pair.master,
