@@ -107,6 +107,11 @@ def main() -> int:
         help="Optional manual bump override (default: auto).",
     )
     parser.add_argument(
+        "--set-version",
+        default="",
+        help="Apply an explicit SemVer version (e.g. 0.2.3 or v0.2.3) directly to Cargo.toml.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Compute version without modifying Cargo.toml.",
@@ -117,6 +122,17 @@ def main() -> int:
         help="Optional path to append GitHub Actions key=value outputs.",
     )
     args = parser.parse_args()
+
+    if args.set_version:
+        target_str = args.set_version.strip().lstrip("v")
+        if not re.fullmatch(r"\d+\.\d+\.\d+", target_str):
+            raise RuntimeError(f"Invalid SemVer version for --set-version: {args.set_version!r}")
+        cur_tuple = read_cargo_version()
+        cur_str = f"{cur_tuple[0]}.{cur_tuple[1]}.{cur_tuple[2]}"
+        if not args.dry_run and target_str != cur_str:
+            write_cargo_version(target_str)
+        print(f"version={target_str}")
+        return 0
 
     cur_tuple = read_cargo_version()
     cur_str = f"{cur_tuple[0]}.{cur_tuple[1]}.{cur_tuple[2]}"
