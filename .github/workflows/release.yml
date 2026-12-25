@@ -115,9 +115,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set release version in Cargo.toml
-        run: |
-          python scripts/bump_version.py \
-            --set-version "${{ needs.prepare.outputs.version }}"
+        run: python scripts/bump_version.py --set-version "${{ needs.prepare.outputs.version }}"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
