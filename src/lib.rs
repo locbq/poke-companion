@@ -1,0 +1,20 @@
+pub mod audio;
+pub mod cli;
+pub mod config;
+pub mod data;
+pub mod db;
+pub mod game;
+pub mod gui;
+pub mod pet;
+pub mod pty;
+pub mod signals;
+pub mod sprites;
+pub mod ui;
+#[cfg(test)]
+mod tests;
+
+use anyhow::Result;
+
+pub fn run_gui_app() -> Result<()> {
+    gui::run_native_gui()
+}

@@ -1,0 +1,1117 @@
+pub mod ceremony;
+pub mod hub;
+pub mod macos_overlay;
+pub mod pet_viewport;
+pub mod textures;
+pub mod tray;
+
+use crate::audio::{SfxKind, play_sfx};
+use crate::config::{AppConfig, AppPaths, ConnectionsConfig, PacingPreset};
+use crate::data::Pokedex;
+use crate::data::packs::{
+    fetch_and_cache_pack, find_missing_pack_sprites, is_pack_cached, repair_missing_pack_sprites,
+};
+use crate::db::Store;
+use crate::db::models::TrainerSnapshot;
+use crate::game::GameEngine;
+use crate::game::evolution::PendingEvolution;
+use crate::gui::ceremony::{CeremonyOutcome, EvolutionCeremony};
+use crate::gui::hub::{HubState, HubTab, PackDownloadProgress, render_trainer_hub_viewport};
+use crate::gui::macos_overlay::{OverlaySync, screen_bounds_for_point};
+use crate::gui::pet_viewport::{
+    ContextMenuState, ContextSubmenu, GuiCatchAnim, PetRenderCtx, pet_window_size,
+    render_context_menu_viewport, render_floating_pet, render_hover_card,
+};
+use crate::gui::textures::{TextureBank, build_pokeball_rgba};
+use crate::gui::tray::{AppTray, TrayAction};
+use crate::pet::{self, PetPos};
+use crate::signals::CompanionMood;
+use crate::signals::connectors::{ConnectorUpdate, spawn_connector_daemon};
+use crate::signals::hooks::{install_hooks, uninstall_hooks};
+use crate::sprites::SpriteBank;
+use anyhow::Result;
+use eframe::egui::{self, Pos2, Rect};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, RwLock};
+use std::thread;
+use std::time::{Duration, Instant};
+
+pub struct HeartParticle {
+    pub born: Instant,
+    pub dx: f32,
+}
+
+pub enum GuiAction {
+    OpenHub(HubTab),
+    OpenResetModal,
+    ToggleContextMenu,
+    HidePet,
+    Quit,
+    PetPartner,
+    StartEvolution(PendingEvolution),
+    ThrowBall(String),
+    DismissWild,
+    SwitchPartner(i64),
+    SetNickname(i64, Option<String>),
+    ToggleEverstone(i64),
+    ChooseStarter {
+        species_id: u16,
+        nickname: Option<String>,
+    },
+    BuyItem {
+        key: String,
+        qty: u32,
+    },
+    SetPetSize(String),
+    SetPacing(PacingPreset),
+    ToggleAudio,
+    TestChime,
+    ToggleGentleRoam,
+    SetTrainerName(String),
+    ToggleConnector {
+        id: String,
+        enabled: bool,
+    },
+    TogglePresenceFallback(bool),
+    InstallHook(String),
+    UninstallHook(String),
+    EnablePack(u8),
+    DisablePack(u8),
+    RepairPacks,
+    ResetSave {
+        full_factory: bool,
+    },
+}
+
+enum PackMsg {
+    Progress {
+        gen_num: u8,
+        current: usize,
+        total: usize,
+        label: String,
+    },
+    Done(u8),
+    Repaired {
+        gen_num: u8,
+        count: usize,
+    },
+    RepairAllDone,
+    Error(u8, String),
+}
+
+struct PokeGuiApp {
+    paths: AppPaths,
+    config: AppConfig,
+    pokedex: Pokedex,
+    sprites: SpriteBank,
+    store: Store,
+    snapshot: TrainerSnapshot,
+    known_revision: i64,
+    textures: TextureBank,
+    tray: AppTray,
+
+    // Background desktop app connector daemon
+    conn_cfg: Arc<RwLock<ConnectionsConfig>>,
+    conn_stop: Arc<AtomicBool>,
+    conn_rx: Receiver<ConnectorUpdate>,
+    active_app: Option<&'static str>,
+
+    // Live mood & CLI sync
+    booted_at: Instant,
+    last_db_poll: Instant,
+    last_cli_toast_id: i64,
+    celebrating_until: Option<Instant>,
+    last_activity_at: Instant,
+    cli_thinking_until: Option<Instant>,
+
+    // Floating Pet, Hover Card, Ceremony, and Hub state
+    pet_visible: bool,
+    pet_outer_rect: Rect,
+    last_observed_pos: Option<Pos2>,
+    last_pos_changed_at: Instant,
+    last_saved_pos: Option<Pos2>,
+    roam_dir: f32,
+    roam_last_tick: Instant,
+
+    hover_active_until: Option<Instant>,
+    context_menu: ContextMenuState,
+    toast: Option<(String, Instant)>,
+    hearts: Vec<HeartParticle>,
+    catch_anim: Option<GuiCatchAnim>,
+    ceremony: Option<EvolutionCeremony>,
+
+    hub_open: bool,
+    hub_just_opened: bool,
+    hub: HubState,
+    overlay_sync: OverlaySync,
+
+    // Async Gen 2-9 pack downloader
+    pack_rx: Option<Receiver<PackMsg>>,
+    pack_progress: Option<PackDownloadProgress>,
+}
+
+impl PokeGuiApp {
+    fn new(
+        paths: AppPaths,
+        config: AppConfig,
+        pokedex: Pokedex,
+        sprites: SpriteBank,
+        store: Store,
+        snapshot: TrainerSnapshot,
+    ) -> Self {
+        let needs_starter = snapshot.active_partner.is_none();
+        let known_revision = snapshot.profile.revision;
+        let conn_cfg = Arc::new(RwLock::new(config.connections.clone()));
+        let conn_stop = Arc::new(AtomicBool::new(false));
+        let conn_rx = spawn_connector_daemon(conn_cfg.clone(), conn_stop.clone());
+        let tray = AppTray::init();
+        let init_sz = pet_window_size(&config.hud.pet_size);
+        let init_pos = pet::load_pet_pos(&paths)
+            .map(|p| Pos2::new(p.x, p.y))
+            .unwrap_or(Pos2::new(1080.0, 620.0));
+        let last_cli_toast_id = pet::read_cli_mood(&paths)
+            .map(|m| m.toast_id)
+            .unwrap_or(0);
+        let hub = HubState::new(&config.trainer_name, needs_starter);
+
+        let mut overlay_sync = OverlaySync::default();
+        overlay_sync.sync(false);
+
+        let mut app = Self {
+            paths,
+            config,
+            pokedex,
+            sprites,
+            store,
+            snapshot,
+            known_revision,
+            textures: TextureBank::default(),
+            tray,
+            conn_cfg,
+            conn_stop,
+            conn_rx,
+            active_app: None,
+            booted_at: Instant::now(),
+            last_db_poll: Instant::now(),
+            last_cli_toast_id,
+            celebrating_until: None,
+            last_activity_at: Instant::now(),
+            cli_thinking_until: None,
+            pet_visible: true,
+            pet_outer_rect: Rect::from_min_size(init_pos, init_sz),
+            last_observed_pos: Some(init_pos),
+            last_pos_changed_at: Instant::now(),
+            last_saved_pos: Some(init_pos),
+            roam_dir: 1.0,
+            roam_last_tick: Instant::now(),
+            hover_active_until: None,
+            context_menu: ContextMenuState::default(),
+            toast: None,
+            hearts: Vec::new(),
+            catch_anim: None,
+            ceremony: None,
+            hub_open: needs_starter,
+            hub_just_opened: needs_starter,
+            hub,
+            overlay_sync,
+            pack_rx: None,
+            pack_progress: None,
+        };
+        app.start_missing_sprite_repair();
+        app
+    }
+
+    /// Automatically detects any missing sprites in already-cached Gen 2–9 packs and repairs
+    /// them in the background without forcing a full re-download.
+    fn start_missing_sprite_repair(&mut self) {
+        if self.pack_rx.is_some() {
+            return;
+        }
+        let missing_by_gen = find_missing_pack_sprites(
+            &self.paths.packs_dir,
+            &self.config.gameplay.enabled_generations,
+            &self.sprites,
+        );
+        if missing_by_gen.is_empty() {
+            return;
+        }
+        let total_missing: usize = missing_by_gen.iter().map(|(_, m)| m.len()).sum();
+        let (tx, rx) = mpsc::channel();
+        let packs_dir = self.paths.packs_dir.clone();
+        self.pack_rx = Some(rx);
+        self.pack_progress = Some(PackDownloadProgress {
+            gen_num: missing_by_gen[0].0,
+            current: 0,
+            total: total_missing,
+            label: "Repairing missing sprites...".to_string(),
+            error: None,
+        });
+        thread::spawn(move || {
+            for (gen_num, missing) in missing_by_gen {
+                let tx_p = tx.clone();
+                match repair_missing_pack_sprites(&packs_dir, gen_num, &missing, |cur, tot| {
+                    let _ = tx_p.send(PackMsg::Progress {
+                        gen_num,
+                        current: cur,
+                        total: tot,
+                        label: "Repairing missing sprites".to_string(),
+                    });
+                }) {
+                    Ok(count) if count > 0 => {
+                        let _ = tx.send(PackMsg::Repaired { gen_num, count });
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let _ = tx.send(PackMsg::Error(gen_num, e.to_string()));
+                    }
+                }
+            }
+            let _ = tx.send(PackMsg::RepairAllDone);
+        });
+    }
+
+    fn current_mood(&self) -> CompanionMood {
+        if self.celebrating_until.is_some_and(|u| Instant::now() < u) {
+            return CompanionMood::Celebrating;
+        }
+        if self.active_app.is_some()
+            || self.cli_thinking_until.is_some_and(|u| Instant::now() < u)
+        {
+            return CompanionMood::Thinking;
+        }
+        if self.last_activity_at.elapsed() >= Duration::from_secs(300) {
+            return CompanionMood::Napping;
+        }
+        CompanionMood::Idle
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn reload_snapshot(&mut self) {
+        if let Ok(fresh) = self.store.load_snapshot() {
+            self.known_revision = fresh.profile.revision;
+            self.snapshot = fresh;
+        }
+    }
+
+    fn reload_packs(&mut self) {
+        if let Ok(dex) = Pokedex::load(
+            &self.paths.packs_dir,
+            &self.config.gameplay.enabled_generations,
+        ) {
+            self.pokedex = dex;
+        }
+        if let Ok(sp) = SpriteBank::load(
+            &self.paths.packs_dir,
+            &self.config.gameplay.enabled_generations,
+        ) {
+            self.sprites = sp;
+            self.textures.clear();
+        }
+    }
+
+    fn poll_background_events(&mut self, ctx: &egui::Context) {
+        // 1. Native Menu Bar / System Tray actions
+        for action in self.tray.poll_actions() {
+            match action {
+                TrayAction::OpenHub => {
+                    self.hub_open = true;
+                    self.hub_just_opened = true;
+                }
+                TrayAction::TogglePet => {
+                    self.pet_visible = !self.pet_visible;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.pet_visible));
+                    if !self.pet_visible {
+                        self.hover_active_until = None;
+                        self.context_menu.open = false;
+                    }
+                }
+                TrayAction::PetPartner => {
+                    self.apply_action(ctx, GuiAction::PetPartner);
+                }
+                TrayAction::Quit => {
+                    self.apply_action(ctx, GuiAction::Quit);
+                }
+            }
+        }
+
+        // 2. Desktop AI app connectors (Antigravity, Codex, ChatGPT Desktop, Claude Code/Desktop, Gemini)
+        while let Ok(update) = self.conn_rx.try_recv() {
+            match update {
+                ConnectorUpdate::ActiveApp(app) => {
+                    self.active_app = app;
+                    if app.is_some() {
+                        self.last_activity_at = Instant::now();
+                    }
+                }
+                ConnectorUpdate::Signal(sig) => {
+                    self.last_activity_at = Instant::now();
+                    if let Ok(res) = GameEngine::award_signal(
+                        &mut self.store,
+                        &self.pokedex,
+                        &self.config,
+                        &sig.provider,
+                        sig.kind,
+                        &sig.summary,
+                    ) && res.exp_gained > 0
+                    {
+                        self.reload_snapshot();
+                        let (toast, mood) =
+                            pet::toast_from_award(&res, &self.pokedex, &self.config);
+                        if mood == CompanionMood::Celebrating {
+                            self.celebrating_until = Some(Instant::now() + Duration::from_secs(5));
+                        }
+                        if let Some(txt) = toast {
+                            self.set_toast(txt);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Async Gen 2-9 pack downloads
+        let mut pack_msgs = Vec::new();
+        if let Some(ref rx) = self.pack_rx {
+            while let Ok(msg) = rx.try_recv() {
+                pack_msgs.push(msg);
+            }
+        }
+        let mut finish_pack = false;
+        for msg in pack_msgs {
+            match msg {
+                PackMsg::Progress {
+                    gen_num,
+                    current,
+                    total,
+                    label,
+                } => {
+                    self.pack_progress = Some(PackDownloadProgress {
+                        gen_num,
+                        current,
+                        total,
+                        label,
+                        error: None,
+                    });
+                }
+                PackMsg::Done(gen_num) => {
+                    if !self.config.gameplay.enabled_generations.contains(&gen_num) {
+                        self.config.gameplay.enabled_generations.push(gen_num);
+                        self.config.gameplay.enabled_generations.sort();
+                        let _ = self.config.save(&self.paths);
+                    }
+                    self.reload_packs();
+                    self.hub.status_banner =
+                        Some(format!("Generation {gen_num} pack downloaded and enabled!"));
+                    finish_pack = true;
+                }
+                PackMsg::Repaired { gen_num, count } => {
+                    self.reload_packs();
+                    self.hub.status_banner = Some(format!(
+                        "Repaired {count} missing Gen {gen_num} sprites!"
+                    ));
+                }
+                PackMsg::RepairAllDone => {
+                    self.reload_packs();
+                    finish_pack = true;
+                }
+                PackMsg::Error(gen_num, err) => {
+                    self.pack_progress = Some(PackDownloadProgress {
+                        gen_num,
+                        current: 0,
+                        total: 1,
+                        label: String::new(),
+                        error: Some(err),
+                    });
+                    finish_pack = true;
+                }
+            }
+        }
+        if finish_pack {
+            self.pack_rx = None;
+            if self.pack_progress.as_ref().is_some_and(|p| p.error.is_none()) {
+                self.pack_progress = None;
+            }
+        }
+
+        // 4. SQLite WAL multi-process sync & wrapped CLI mood signal (~250ms)
+        if self.last_db_poll.elapsed() >= Duration::from_millis(250) {
+            self.last_db_poll = Instant::now();
+            if let Ok(rev) = self.store.revision()
+                && rev != self.known_revision
+            {
+                self.reload_snapshot();
+                self.last_activity_at = Instant::now();
+                if self.snapshot.active_partner.is_none() {
+                    self.hub_open = true;
+                    self.hub.active_tab = HubTab::Starter;
+                }
+            }
+            if let Some(sig) = pet::read_cli_mood(&self.paths) {
+                let age_ms = pet::now_ms().saturating_sub(sig.updated_at_ms);
+                if age_ms < 8_000 {
+                    if sig.mood == "thinking" {
+                        self.cli_thinking_until = Some(Instant::now() + Duration::from_secs(6));
+                        self.last_activity_at = Instant::now();
+                    } else if sig.mood == "celebrating" {
+                        self.celebrating_until = Some(Instant::now() + Duration::from_secs(4));
+                        self.last_activity_at = Instant::now();
+                    }
+                    if sig.toast_id > self.last_cli_toast_id {
+                        self.last_cli_toast_id = sig.toast_id;
+                        if let Some(t) = sig.toast_text {
+                            self.set_toast(t);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_action(&mut self, ctx: &egui::Context, action: GuiAction) {
+        self.last_activity_at = Instant::now();
+        match action {
+            GuiAction::OpenHub(tab) => {
+                self.hub.active_tab = tab;
+                self.hub_open = true;
+                self.hub_just_opened = true;
+            }
+            GuiAction::OpenResetModal => {
+                self.hub.active_tab = HubTab::Settings;
+                self.hub.reset_full_factory = false;
+                self.hub.reset_modal_open = true;
+                self.hub_open = true;
+                self.hub_just_opened = true;
+            }
+            GuiAction::ToggleContextMenu => {
+                let now = Instant::now();
+                self.context_menu.open = !self.context_menu.open;
+                self.context_menu.opened_at = now;
+                self.context_menu.last_inside_at = now;
+                self.context_menu.last_applied_rect = None;
+                self.context_menu.submenu = ContextSubmenu::None;
+                if self.context_menu.open {
+                    self.hover_active_until = None;
+                }
+            }
+            GuiAction::HidePet => {
+                self.pet_visible = false;
+                self.hover_active_until = None;
+                self.context_menu.open = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+            GuiAction::Quit => {
+                self.conn_stop.store(true, Ordering::Relaxed);
+                pet::clear_gui_pid(&self.paths);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            GuiAction::PetPartner => {
+                self.context_menu.open = false;
+                if let Ok(fr) = GameEngine::pet_active_partner(&mut self.store) {
+                    self.reload_snapshot();
+                    self.celebrating_until = Some(Instant::now() + Duration::from_secs(3));
+                    let now = Instant::now();
+                    for dx in [-14.0, 0.0, 14.0] {
+                        self.hearts.push(HeartParticle { born: now, dx });
+                    }
+                    self.set_toast(format!("♥ Happy! ({fr}/255)"));
+                }
+            }
+            GuiAction::StartEvolution(pending) => {
+                let is_shiny = self
+                    .snapshot
+                    .box_pokemon
+                    .iter()
+                    .find(|p| p.id == pending.pokemon_id)
+                    .map(|p| p.is_shiny)
+                    .unwrap_or(false);
+                self.hover_active_until = None;
+                self.context_menu.open = false;
+                self.ceremony = Some(EvolutionCeremony::new(pending, &self.pokedex, is_shiny));
+            }
+            GuiAction::ThrowBall(ball_key) => {
+                match GameEngine::throw_ball(&mut self.store, &self.pokedex, &ball_key) {
+                    Ok(outcome) => {
+                        let name = self
+                            .pokedex
+                            .get(outcome.species_id)
+                            .map(|s| s.name.clone())
+                            .unwrap_or_else(|| "Pokemon".to_string());
+                        if outcome.caught {
+                            play_sfx(&self.config.audio, SfxKind::Catch);
+                            self.celebrating_until = Some(Instant::now() + Duration::from_secs(5));
+                            self.set_toast(format!("★ Caught {name}!"));
+                        } else if outcome.fled {
+                            self.set_toast(format!("Wild {name} fled!"));
+                        } else {
+                            self.set_toast(format!("{name} broke free!"));
+                        }
+                        self.catch_anim = Some(GuiCatchAnim {
+                            outcome,
+                            species_name: name,
+                            started_at: Instant::now(),
+                        });
+                        self.reload_snapshot();
+                    }
+                    Err(e) => {
+                        self.set_toast(e.to_string());
+                    }
+                }
+            }
+            GuiAction::DismissWild => {
+                let _ = GameEngine::dismiss_wild_encounter(&mut self.store);
+                self.reload_snapshot();
+                self.set_toast("Got away safely!");
+            }
+            GuiAction::SwitchPartner(id) => {
+                if GameEngine::switch_partner(&mut self.store, id).is_ok() {
+                    self.reload_snapshot();
+                    self.set_toast("Switched active partner!");
+                }
+            }
+            GuiAction::SetNickname(id, nick) => {
+                if GameEngine::set_nickname(&mut self.store, id, nick.as_deref()).is_ok() {
+                    self.reload_snapshot();
+                    self.hub.status_banner = Some("Saved nickname!".to_string());
+                }
+            }
+            GuiAction::ToggleEverstone(id) => {
+                if let Ok(held) = GameEngine::toggle_everstone(&mut self.store, id) {
+                    self.reload_snapshot();
+                    self.hub.status_banner = Some(if held {
+                        "Everstone equipped (hides Evolve indicator).".to_string()
+                    } else {
+                        "Everstone removed.".to_string()
+                    });
+                }
+            }
+            GuiAction::ChooseStarter {
+                species_id,
+                nickname,
+            } => {
+                if let Ok(mon) = GameEngine::choose_starter(
+                    &mut self.store,
+                    &self.pokedex,
+                    species_id,
+                    nickname,
+                    self.config.gameplay.shiny_odds_denom,
+                ) {
+                    self.reload_snapshot();
+                    let display_name = {
+                        let sp_name = self
+                            .pokedex
+                            .get(mon.species_id)
+                            .map(|s| s.name.as_str())
+                            .unwrap_or("Pokemon");
+                        mon.display_name(sp_name).to_string()
+                    };
+                    play_sfx(&self.config.audio, SfxKind::Catch);
+                    self.celebrating_until = Some(Instant::now() + Duration::from_secs(5));
+                    self.set_toast(format!(
+                        "Welcome, {}{}!",
+                        display_name,
+                        if mon.is_shiny { " ★SHINY" } else { "" }
+                    ));
+                    self.hub.status_banner = Some(format!(
+                        "Partner chosen: {display_name}! Look for them floating on your desktop."
+                    ));
+                    if !self.pet_visible {
+                        self.pet_visible = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    }
+                }
+            }
+            GuiAction::BuyItem { key, qty } => {
+                match GameEngine::buy_item(&mut self.store, &key, qty) {
+                    Ok(rem) => {
+                        self.reload_snapshot();
+                        let msg = format!("Purchased {qty}x {} ({rem}P left)", crate::data::species::pretty_item_key(&key));
+                        self.set_toast(msg.clone());
+                        self.hub.status_banner = Some(msg);
+                    }
+                    Err(e) => {
+                        self.hub.status_banner = Some(e.to_string());
+                        self.set_toast(e.to_string());
+                    }
+                }
+            }
+            GuiAction::SetPetSize(sz) => {
+                self.config.hud.pet_size = sz.clone();
+                let _ = self.config.save(&self.paths);
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(pet_window_size(&sz)));
+                self.hub.status_banner = Some(format!("Floating pet size set to {sz}."));
+            }
+            GuiAction::SetPacing(pacing) => {
+                self.config.gameplay.pacing = pacing;
+                let _ = self.config.save(&self.paths);
+                self.hub.status_banner = Some(format!("EXP pacing set to {}.", pacing.label()));
+            }
+            GuiAction::ToggleAudio => {
+                self.config.audio.enabled = !self.config.audio.enabled;
+                let _ = self.config.save(&self.paths);
+                if self.config.audio.enabled {
+                    play_sfx(&self.config.audio, SfxKind::LevelUp);
+                }
+            }
+            GuiAction::TestChime => {
+                let mut tmp = self.config.audio.clone();
+                tmp.enabled = true;
+                play_sfx(&tmp, SfxKind::LevelUp);
+            }
+            GuiAction::ToggleGentleRoam => {
+                self.config.hud.gentle_roam = !self.config.hud.gentle_roam;
+                let _ = self.config.save(&self.paths);
+            }
+            GuiAction::SetTrainerName(name) => {
+                self.config.trainer_name = name.clone();
+                let _ = self.config.save(&self.paths);
+                let _ = self.store.transact(|tx| {
+                    crate::db::set_meta(tx, "trainer_name", &name)?;
+                    Ok(())
+                });
+                self.reload_snapshot();
+                self.hub.status_banner = Some("Updated trainer name!".to_string());
+            }
+            GuiAction::ToggleConnector { id, enabled } => {
+                match id.as_str() {
+                    "antigravity" => self.config.connections.antigravity = enabled,
+                    "codex" => self.config.connections.codex = enabled,
+                    "chatgpt_desktop" => self.config.connections.chatgpt_desktop = enabled,
+                    "claude_code" => self.config.connections.claude_code = enabled,
+                    "claude_desktop" => self.config.connections.claude_desktop = enabled,
+                    "gemini" => self.config.connections.gemini = enabled,
+                    _ => {}
+                }
+                let _ = self.config.save(&self.paths);
+                if let Ok(mut g) = self.conn_cfg.write() {
+                    *g = self.config.connections.clone();
+                }
+                self.hub.status_banner = Some(format!(
+                    "{} {}",
+                    crate::signals::connectors::app_display_name(&id),
+                    if enabled { "connected." } else { "paused." }
+                ));
+            }
+            GuiAction::TogglePresenceFallback(enabled) => {
+                self.config.connections.desktop_presence_fallback = enabled;
+                let _ = self.config.save(&self.paths);
+                if let Ok(mut g) = self.conn_cfg.write() {
+                    *g = self.config.connections.clone();
+                }
+            }
+            GuiAction::InstallHook(prov) => match install_hooks(Some(&prov)) {
+                Ok(()) => {
+                    self.hub.status_banner = Some(format!(
+                        "Installed global hook for {prov} (original config backed up to .poke.bak)."
+                    ));
+                }
+                Err(e) => {
+                    self.hub.status_banner = Some(format!("Hook install failed: {e}"));
+                }
+            },
+            GuiAction::UninstallHook(prov) => match uninstall_hooks(Some(&prov)) {
+                Ok(()) => {
+                    self.hub.status_banner = Some(format!("Removed global hook for {prov}."));
+                }
+                Err(e) => {
+                    self.hub.status_banner = Some(format!("Hook uninstall failed: {e}"));
+                }
+            },
+            GuiAction::EnablePack(gen_num) => {
+                if is_pack_cached(&self.paths.packs_dir, gen_num) {
+                    if !self.config.gameplay.enabled_generations.contains(&gen_num) {
+                        self.config.gameplay.enabled_generations.push(gen_num);
+                        self.config.gameplay.enabled_generations.sort();
+                        let _ = self.config.save(&self.paths);
+                    }
+                    self.reload_packs();
+                    self.start_missing_sprite_repair();
+                    self.hub.status_banner =
+                        Some(format!("Enabled cached Generation {gen_num} pack!"));
+                } else {
+                    let (tx, rx) = mpsc::channel();
+                    let packs_dir = self.paths.packs_dir.clone();
+                    self.pack_rx = Some(rx);
+                    self.pack_progress = Some(PackDownloadProgress {
+                        gen_num,
+                        current: 0,
+                        total: 1,
+                        label: "Starting...".to_string(),
+                        error: None,
+                    });
+                    thread::spawn(move || {
+                        let res = fetch_and_cache_pack(&packs_dir, gen_num, |cur, total, lbl| {
+                            let _ = tx.send(PackMsg::Progress {
+                                gen_num,
+                                current: cur,
+                                total,
+                                label: lbl.to_string(),
+                            });
+                        });
+                        match res {
+                            Ok(()) => {
+                                let _ = tx.send(PackMsg::Done(gen_num));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(PackMsg::Error(gen_num, e.to_string()));
+                            }
+                        }
+                    });
+                }
+            }
+            GuiAction::DisablePack(gen_num) => {
+                if gen_num != 1 {
+                    self.config
+                        .gameplay
+                        .enabled_generations
+                        .retain(|&g| g != gen_num);
+                    let _ = self.config.save(&self.paths);
+                    self.reload_packs();
+                    self.hub.status_banner = Some(format!("Disabled Generation {gen_num} pack."));
+                }
+            }
+            GuiAction::RepairPacks => {
+                let missing = find_missing_pack_sprites(
+                    &self.paths.packs_dir,
+                    &self.config.gameplay.enabled_generations,
+                    &self.sprites,
+                );
+                if missing.is_empty() {
+                    self.hub.status_banner =
+                        Some("All enabled generation sprites are already complete!".to_string());
+                } else {
+                    self.start_missing_sprite_repair();
+                }
+            }
+            GuiAction::ResetSave { full_factory } => {
+                if let Ok(()) = GameEngine::reset_save(
+                    &mut self.store,
+                    &self.paths,
+                    &mut self.config,
+                    full_factory,
+                ) {
+                    if let Ok(mut g) = self.conn_cfg.write() {
+                        *g = self.config.connections.clone();
+                    }
+                    self.reload_packs();
+                    self.reload_snapshot();
+                    self.ceremony = None;
+                    self.catch_anim = None;
+                    self.hover_active_until = None;
+                    self.context_menu.open = false;
+                    self.hub.trainer_name_buf = self.config.trainer_name.clone();
+                    self.hub.box_selected_id = None;
+                    self.hub.box_nickname_loaded_for = None;
+                    self.hub.active_tab = HubTab::Starter;
+                    self.hub_open = true;
+                    self.hub.status_banner = Some(
+                        "Save reset complete! Choose your brand new first-stage starter below."
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for PokeGuiApp {
+    fn drop(&mut self) {
+        self.conn_stop.store(true, Ordering::Relaxed);
+        pet::clear_gui_pid(&self.paths);
+    }
+}
+
+impl eframe::App for PokeGuiApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background_events(ctx);
+
+        // Track floating pet outer rect, detect active dragging, & persist position after settling
+        let mut is_dragging_pet = false;
+        if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
+            self.pet_outer_rect = outer;
+            let cur_pos = outer.min;
+            if self
+                .last_observed_pos
+                .is_none_or(|p| (p.x - cur_pos.x).abs() > 1.5 || (p.y - cur_pos.y).abs() > 1.5)
+            {
+                self.last_observed_pos = Some(cur_pos);
+                self.last_pos_changed_at = Instant::now();
+                is_dragging_pet = true;
+            } else if self.last_pos_changed_at.elapsed() < Duration::from_millis(220) {
+                is_dragging_pet = true;
+            } else if self.last_pos_changed_at.elapsed() >= Duration::from_millis(450)
+                && self
+                    .last_saved_pos
+                    .is_none_or(|p| (p.x - cur_pos.x).abs() > 2.0 || (p.y - cur_pos.y).abs() > 2.0)
+            {
+                self.last_saved_pos = Some(cur_pos);
+                let _ = pet::save_pet_pos(
+                    &self.paths,
+                    PetPos {
+                        x: cur_pos.x,
+                        y: cur_pos.y,
+                    },
+                );
+            }
+        }
+        if is_dragging_pet && !self.config.hud.gentle_roam {
+            self.hover_active_until = None;
+            self.context_menu.open = false;
+        }
+
+        // Optional Gentle Roam stays smoothly inside whichever monitor the pet is currently on
+        let hover_shown = self.hover_active_until.is_some_and(|u| Instant::now() < u);
+        if self.config.hud.gentle_roam
+            && self.pet_visible
+            && !hover_shown
+            && !self.context_menu.open
+            && self.ceremony.is_none()
+            && self.snapshot.active_partner.is_some()
+            && self.roam_last_tick.elapsed() >= Duration::from_millis(40)
+        {
+            self.roam_last_tick = Instant::now();
+            let fallback_mon = ctx
+                .input(|i| i.viewport().monitor_size)
+                .unwrap_or(egui::Vec2::new(1440.0, 900.0));
+            let screen = screen_bounds_for_point(self.pet_outer_rect.center(), fallback_mon);
+            let min_x = screen.left() + 40.0;
+            let max_x = (screen.right() - 40.0 - self.pet_outer_rect.width()).max(min_x);
+            let mut nx = self.pet_outer_rect.min.x + self.roam_dir * 0.65;
+            if nx <= min_x {
+                nx = min_x;
+                self.roam_dir = 1.0;
+            } else if nx >= max_x {
+                nx = max_x;
+                self.roam_dir = -1.0;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
+                nx,
+                self.pet_outer_rect.min.y,
+            )));
+        }
+
+        // Prune expired toast, hearts, catch anim
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|(_, born)| born.elapsed() >= Duration::from_millis(3800))
+        {
+            self.toast = None;
+        }
+        self.hearts.retain(|h| h.born.elapsed().as_secs_f32() < 1.4);
+        if self.catch_anim.as_ref().is_some_and(|c| c.is_finished()) {
+            self.catch_anim = None;
+        }
+
+        let elapsed_ms = self.booted_at.elapsed().as_millis() as u64;
+        let mood = self.current_mood();
+        let toast_view = self
+            .toast
+            .as_ref()
+            .map(|(txt, born)| (txt.as_str(), born.elapsed().as_secs_f32()));
+
+        let rctx = PetRenderCtx {
+            snapshot: &self.snapshot,
+            pokedex: &self.pokedex,
+            sprites: &self.sprites,
+            config: &self.config,
+            paths: &self.paths,
+            mood,
+            active_app: self.active_app,
+            toast: toast_view,
+            hearts: &self.hearts,
+            catch_anim: self.catch_anim.as_ref(),
+            elapsed_ms,
+            pet_visible: self.pet_visible,
+        };
+
+        // 1. Render Floating Pet (Root Viewport)
+        let (pet_hovered, pin_hover, mut pending_actions) =
+            render_floating_pet(ctx, &rctx, &mut self.textures);
+
+        if pin_hover {
+            self.hover_active_until = Some(Instant::now() + Duration::from_secs(6));
+        } else if pet_hovered && !is_dragging_pet && !self.context_menu.open {
+            self.hover_active_until = Some(Instant::now() + Duration::from_millis(340));
+        }
+
+        // 2. Render Hover Stats Card Viewport (suppressed while dragging, Context Menu, or Ceremony)
+        let show_hover = self.pet_visible
+            && !is_dragging_pet
+            && !self.context_menu.open
+            && self.ceremony.is_none()
+            && self.snapshot.active_partner.is_some()
+            && self.hover_active_until.is_some_and(|u| Instant::now() < u);
+        if show_hover {
+            let (card_hovered, card_actions) =
+                render_hover_card(ctx, &rctx, &mut self.textures, self.pet_outer_rect);
+            if card_hovered {
+                self.hover_active_until = Some(Instant::now() + Duration::from_millis(340));
+            }
+            pending_actions.extend(card_actions);
+        }
+
+        // 2b. Render Dedicated Unclipped Right-Click Context Menu Viewport
+        if self.pet_visible && self.context_menu.open {
+            let ctx_actions = render_context_menu_viewport(
+                ctx,
+                &rctx,
+                &mut self.context_menu,
+                self.pet_outer_rect,
+                pet_hovered,
+            );
+            pending_actions.extend(ctx_actions);
+        }
+
+        // 3. Render Centered Frosted Evolution Ceremony Viewport (centered on pet's current monitor)
+        if let Some(ref mut ceremony) = self.ceremony {
+            ceremony.render_viewport(
+                ctx,
+                &self.paths,
+                &self.sprites,
+                &mut self.textures,
+                self.pet_outer_rect,
+                elapsed_ms,
+            );
+            match ceremony.tick_outcome() {
+                CeremonyOutcome::CommitNow => {
+                    if let Ok(new_name) = GameEngine::complete_evolution(
+                        &mut self.store,
+                        &self.pokedex,
+                        &ceremony.pending,
+                    ) {
+                        ceremony.committed = true;
+                        play_sfx(&self.config.audio, SfxKind::Evolution);
+                        self.celebrating_until = Some(Instant::now() + Duration::from_secs(6));
+                        self.set_toast(format!("★ Evolved into {new_name}!"));
+                        self.reload_snapshot();
+                    } else {
+                        ceremony.committed = true;
+                    }
+                }
+                CeremonyOutcome::Cancelled => {
+                    self.set_toast("Evolution cancelled!");
+                    self.ceremony = None;
+                }
+                CeremonyOutcome::Finished => {
+                    self.ceremony = None;
+                }
+                CeremonyOutcome::Running => {}
+            }
+        }
+
+        // 4. Render 6-Tab Trainer Hub Secondary Viewport (when open)
+        if self.hub_open {
+            let hub_actions = render_trainer_hub_viewport(
+                ctx,
+                &mut self.hub,
+                &mut self.hub_open,
+                &self.snapshot,
+                &self.pokedex,
+                &self.sprites,
+                &self.config,
+                &self.paths,
+                &mut self.textures,
+                self.active_app,
+                self.pack_progress.as_ref(),
+                elapsed_ms,
+            );
+            pending_actions.extend(hub_actions);
+        }
+
+        // Apply all queued actions cleanly in-process
+        for act in pending_actions {
+            self.apply_action(ctx, act);
+        }
+
+        // Enforce macOS Full-Screen Space overlay flags (Accessory policy + FullScreenAuxiliary
+        // + CanJoinAllSpaces + Status/PopUp levels) across root & newly spawned secondary windows
+        let bring_hub = std::mem::take(&mut self.hub_just_opened);
+        self.overlay_sync.sync(bring_hub);
+
+        // Smooth repaint cadence: 30fps while animating, ~5Hz when hidden/static
+        let animating = self.pet_visible
+            || self.ceremony.is_some()
+            || self.catch_anim.is_some()
+            || !self.hearts.is_empty()
+            || self.pack_rx.is_some();
+        ctx.request_repaint_after(if animating {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(200)
+        });
+    }
+}
+
+/// Launches the pure native Rust cross-platform GUI (Floating Pet + System Tray + Ceremony + Trainer Hub).
+pub fn run_native_gui() -> Result<()> {
+    let paths = AppPaths::resolve()?;
+    let config = AppConfig::load_or_create(&paths)?;
+    let pokedex = Pokedex::load(&paths.packs_dir, &config.gameplay.enabled_generations)?;
+    let sprites = SpriteBank::load(&paths.packs_dir, &config.gameplay.enabled_generations)?;
+    let store = Store::open(&paths.db_file, &config.trainer_name)?;
+    let snapshot = store.load_snapshot()?;
+
+    let _ = pet::register_gui_pid(&paths);
+
+    let init_sz = pet_window_size(&config.hud.pet_size);
+    let init_pos = pet::load_pet_pos(&paths)
+        .map(|p| Pos2::new(p.x, p.y))
+        .unwrap_or(Pos2::new(1080.0, 620.0));
+
+    let icon_rgba = build_pokeball_rgba(64);
+    let app_icon = egui::IconData {
+        rgba: icon_rgba,
+        width: 64,
+        height: 64,
+    };
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Poke Companion")
+        .with_inner_size(init_sz)
+        .with_position(init_pos)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top()
+        .with_resizable(false)
+        .with_taskbar(false)
+        .with_icon(Arc::new(app_icon));
+
+    let mut options = eframe::NativeOptions {
+        viewport,
+        ..Default::default()
+    };
+
+    // On macOS, boot winit's NSApplication directly in Accessory policy (Menu Bar only, no Dock)
+    // and without stealing activation on launch — required by macOS WindowServer so floating
+    // overlay windows bind cleanly onto native Full-Screen Spaces (e.g. full-screen Antigravity/VS Code).
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        options.event_loop_builder = Some(Box::new(|builder| {
+            builder.with_activation_policy(ActivationPolicy::Accessory);
+            builder.with_activate_ignoring_other_apps(false);
+        }));
+    }
+
+    let res = eframe::run_native(
+        "Poke Companion",
+        options,
+        Box::new(move |_cc| {
+            Ok(Box::new(PokeGuiApp::new(
+                paths, config, pokedex, sprites, store, snapshot,
+            )))
+        }),
+    );
+
+    if let Err(err) = res {
+        anyhow::bail!("Native GUI exited with error: {err}");
+    }
+    Ok(())
+}

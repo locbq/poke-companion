@@ -1,0 +1,52 @@
+# Contributing to Poke Companion
+
+Thanks for your interest in contributing to **Poke Companion**! Contributions from both developers and Pokémon fans—bug fixes, new AI app connectors, UI polish, documentation, and cross-platform testing—are welcome.
+
+## Development Setup
+
+### Prerequisites
+- **Rust (stable, edition 2024):** Install via [rustup.rs](https://rustup.rs/)
+- **macOS 12+** or **Windows 10/11** (Linux also builds for CLI & desktop testing)
+- **Python 3** (optional, used by `scripts/build_macos_app.sh` to generate the `.icns` icon)
+
+### Building & Running Locally
+```bash
+git clone https://github.com/locbq/poke-companion.git
+cd poke-companion
+
+# Run strict linter and full unit/integration test suite
+cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
+
+# Launch the native GUI
+cargo run --bin poke-gui
+
+# Or run the clean CLI dashboard
+cargo run --bin poke -- --cli
+```
+
+### Building the macOS `.app` / `.dmg` Bundle Locally
+```bash
+./scripts/build_macos_app.sh
+open dist/PokeCompanion.app
+```
+
+## Commit Conventions & Automatic Releases
+
+Every push/merge to `master` automatically runs the Release CI, which **bumps the semantic version** based on commit messages since the previous tag and generates human-readable release notes:
+
+| Commit Prefix | SemVer Bump | Example |
+| --- | --- | --- |
+| `feat!:` or `BREAKING CHANGE` | **Major** (`0.2.0` → `1.0.0`) | `feat!: redesign save database schema` |
+| `feat:` or `feat(scope):` | **Minor** (`0.2.0` → `0.3.0`) | `feat(gui): add dark/light theme selector` |
+| `fix:`, `perf:`, `docs:`, `refactor:`, `chore:`, etc. | **Patch** (`0.2.0` → `0.2.1`) | `fix(macos): keep hover card inside portrait monitor` |
+
+Writing clear, descriptive commit subjects (and optional bodies describing the *user-visible* change) helps the automated release notes generator produce great summaries for end users.
+
+## Pull Request Checklist
+
+- [ ] `cargo clippy --all-targets -- -D warnings` passes with zero warnings.
+- [ ] `cargo test --all-targets` passes cleanly.
+- [ ] New GUI text avoids glyphs missing from `egui`'s default font (verified automatically by `egui_default_fonts_support_all_gui_unicode_symbols`).
+- [ ] Platform-specific code is cleanly gated with `#[cfg(target_os = "...")]` so both macOS and Windows CI jobs stay green.
+- [ ] Privacy guarantee preserved: no API keys, no keystroke logging, and no OS Accessibility/Screen Recording permission prompts.

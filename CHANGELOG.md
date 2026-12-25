@@ -1,0 +1,16 @@
+# Changelog
+
+All notable user-facing changes to **Poke Companion** are documented here. Releases are automatically generated on pushes to `master`.
+
+## [v0.2.0] — 2026-12-25
+
+Welcome to the initial open-source release of **Poke Companion** — a pure native Rust, cross-platform (macOS & Windows) floating Pokémon companion for desktop AI apps and developer CLIs.
+
+### ✨ New Features
+- **Zero-Terminal Native GUI (macOS & Windows):** Floating transparent desktop pet, Menu Bar / System Tray icon, frosted hover stats card, right-click quick menu, and 6-tab Trainer Hub built purely in native Rust (no Electron or WebViews).
+- **Full-Screen & Multi-Monitor Support:** Floats cleanly above macOS native Full-Screen apps (Antigravity, VS Code, Chrome, Terminal) and tracks popups across arbitrary multi-monitor and portrait screen setups.
+- **Direct Desktop AI App Connections:** Privacy-first local integrations for Antigravity, OpenAI Codex, ChatGPT Desktop, Claude Code, Claude Desktop, and Gemini CLI—zero API keys, zero keystroke logging, and zero OS permissions.
+- **All First-Stage Starters + Gen 1–9 Packs:** Pick from all 74 Gen 1 first-stage Pokémon bundled offline, plus toggleable Gen 2–9 expansion packs with automatic multi-CDN sprite caching and self-healing repair.
+- **Legends-Style Manual Evolutions & Center Ceremony:** Evolutions never interrupt your work automatically—click the glowing **Evolve** pill above your pet to launch a centered frosted Evolution Ceremony with elemental aura, sparkles, 3×–4× pixel flash, mid-flash Cancel, and animated reveal.
+- **Wild Encounters, Shinies, PokéMart & Reset Save:** Spawn wild Pokémon (including 1/128 Shiny odds), catch them with Poké/Great/Ultra Balls, spend PokéCoins on Evolution Stones / Link Cable / Everstone, and reset your journey anytime.
+- **Clean Sprite-Free Developer CLI:** Full-width PTY wrapper for `claude`, `codex`, `agy`, `gemini`, or any command (`poke run ...`), sharing one live SQLite WAL save with the GUI.

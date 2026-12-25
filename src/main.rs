@@ -1,0 +1,446 @@
+use anyhow::{Context, Result, bail};
+use clap::Parser;
+use poke_core::cli::{Cli, Command, HooksAction, PacksAction};
+use poke_core::config::{AppConfig, AppPaths};
+use poke_core::data::Pokedex;
+use poke_core::data::packs::{
+    GENERATIONS, fetch_and_cache_pack, find_missing_pack_sprites, is_pack_cached,
+    repair_missing_pack_sprites,
+};
+use poke_core::sprites::SpriteBank;
+use poke_core::db::Store;
+use poke_core::game::{GameEngine, TaskSignalKind, exp_progress_in_level};
+use poke_core::pet;
+use poke_core::signals::hooks::{
+    install_hooks, print_hooks_status, render_shell_init, uninstall_hooks,
+};
+use poke_core::ui::box_view::run_standalone_box;
+use poke_core::ui::card::render_trainer_card_ansi;
+use poke_core::ui::dex_view::run_standalone_dex;
+use poke_core::ui::launcher::{LauncherChoice, run_launcher};
+use poke_core::ui::mart_view::run_standalone_mart;
+use poke_core::ui::session::{run_floating_pet_session, run_wrapped_session};
+use poke_core::ui::starter::run_starter_picker;
+use std::io::{self, Write};
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    // Pure stdout commands that don't require reading or creating config files
+    if let Some(Command::Init { shell }) = &cli.command {
+        println!("{}", render_shell_init(*shell));
+        return Ok(());
+    }
+
+    // Bare `poke` (without `--cli`) or hidden `poke gui-internal` launches the pure native Rust GUI!
+    if matches!(cli.command, Some(Command::GuiInternal))
+        || (cli.command.is_none() && !cli.cli)
+    {
+        return poke_core::run_gui_app();
+    }
+
+    let paths = AppPaths::resolve()?;
+    let mut config = AppConfig::load_or_create(&paths)?;
+
+    match &cli.command {
+        Some(Command::Hooks { action }) => {
+            match action {
+                HooksAction::Status => print_hooks_status()?,
+                HooksAction::Install { provider } => install_hooks(provider.as_deref())?,
+                HooksAction::Uninstall { provider } => uninstall_hooks(provider.as_deref())?,
+            }
+            return Ok(());
+        }
+        Some(Command::Packs { action }) => {
+            return handle_packs_command(action, &mut config, &paths);
+        }
+        _ => {}
+    }
+
+    let pokedex = Pokedex::load(&paths.packs_dir, &config.gameplay.enabled_generations)?;
+    let mut store = Store::open(&paths.db_file, &config.trainer_name)?;
+
+    // Internal fast hook endpoint (`poke hook-emit --provider claude --event stop`)
+    if let Some(Command::HookEmit {
+        provider,
+        event,
+        detail,
+    }) = cli.command
+    {
+        let kind = match event.as_str() {
+            "tool" => TaskSignalKind::ToolBurst,
+            "commit" => TaskSignalKind::GitCommit,
+            _ => TaskSignalKind::AiTurn,
+        };
+        let summary = detail.unwrap_or_else(|| format!("{provider} {event} event"));
+        let res = GameEngine::award_signal(&mut store, &pokedex, &config, &provider, kind, &summary)?;
+        if res.exp_gained > 0 {
+            let (toast, mood) = pet::toast_from_award(&res, &pokedex, &config);
+            let _ = pet::write_cli_mood(&paths, &provider, mood, toast);
+        }
+        return Ok(());
+    }
+
+    // Launch or stop the native floating desktop pet & Menu Bar / System Tray GUI
+    if let Some(Command::Pet { stop }) = cli.command {
+        if stop {
+            pet::stop_gui_process(&paths)?;
+            println!("Closed native Poke Companion GUI.");
+        } else {
+            pet::ensure_gui_running(&paths)?;
+            println!(
+                "Native Poke Companion GUI launched! Look for the floating Pokemon pet and Menu Bar / System Tray icon."
+            );
+        }
+        return Ok(());
+    }
+
+    // Reset Everything (`poke reset [--all] [--yes]`)
+    if let Some(Command::Reset { all, yes }) = cli.command {
+        if !yes {
+            if all {
+                println!(
+                    "FULL FACTORY RESET: This will wipe all caught Pokemon, Pokedex, Inventory, EXP, Coins, Streak, Settings, App Connections, and cached Gen 2-9 packs."
+                );
+            } else {
+                println!(
+                    "RESET SAVE: This will wipe all caught Pokemon, Pokedex, Inventory, EXP, Coins, Streak, and Activity Log so you can choose a new starter."
+                );
+                println!("(Settings, App Connections, and cached Gen 2-9 packs are preserved. Pass --all for a full factory reset.)");
+            }
+            print!("Type 'y' to confirm reset [y/N]: ");
+            io::stdout().flush()?;
+            let mut input = String::new();
+            io::stdin().read_line(&mut input)?;
+            let ans = input.trim().to_ascii_lowercase();
+            if ans != "y" && ans != "yes" {
+                println!("Reset cancelled.");
+                return Ok(());
+            }
+        }
+        GameEngine::reset_save(&mut store, &paths, &mut config, all)?;
+        println!("Save reset complete! Ready to choose a brand new starter.");
+        if cli.cli {
+            let _ = run_starter_picker(&mut store, &pokedex, &config)?;
+        }
+        return Ok(());
+    }
+
+    // Non-interactive inspection commands
+    match &cli.command {
+        Some(Command::Status) => {
+            print_status(&store, &pokedex, &paths)?;
+            return Ok(());
+        }
+        Some(Command::Log { limit }) => {
+            print_activity_log(&store, *limit)?;
+            return Ok(());
+        }
+        Some(Command::Card) => {
+            let snap = store.load_snapshot()?;
+            print!("{}", render_trainer_card_ansi(&snap, &pokedex, &config));
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    // Ensure trainer has chosen a starter before interactive CLI screens
+    let snap = store.load_snapshot()?;
+    if snap.active_partner.is_none() {
+        let chosen = run_starter_picker(&mut store, &pokedex, &config)?;
+        if !chosen {
+            return Ok(());
+        }
+    }
+
+    let cwd = std::env::current_dir().context("Failed to get current working directory")?;
+    let use_floating = !cli.tui && config.hud.use_floating_pet && pet::is_floating_supported();
+
+    let mut run_cli = |provider: &str, program_override: Option<&str>, args: &[String]| -> Result<()> {
+        let program = program_override
+            .map(String::from)
+            .unwrap_or_else(|| config.resolve_cli_bin(provider));
+        let code = if use_floating {
+            run_floating_pet_session(
+                provider,
+                &program,
+                args,
+                cwd.clone(),
+                &mut store,
+                &pokedex,
+                &config,
+                &paths,
+            )?
+        } else {
+            run_wrapped_session(
+                provider,
+                &program,
+                args,
+                cwd.clone(),
+                &mut store,
+                &pokedex,
+                &mut config,
+                &paths,
+            )?
+        };
+        if code != 0 {
+            std::process::exit(code);
+        }
+        Ok(())
+    };
+
+    match cli.command {
+        None => loop {
+            match run_launcher(&mut store, &pokedex, &mut config, &paths)? {
+                LauncherChoice::LaunchGui => {
+                    drop(store);
+                    return poke_core::run_gui_app();
+                }
+                LauncherChoice::ResetRequested => {
+                    let chosen = run_starter_picker(&mut store, &pokedex, &config)?;
+                    if !chosen {
+                        break;
+                    }
+                }
+                LauncherChoice::LaunchCli {
+                    provider,
+                    program,
+                    args,
+                    cwd: chosen_cwd,
+                } => {
+                    let launch_floating =
+                        !cli.tui && config.hud.use_floating_pet && pet::is_floating_supported();
+                    let code = if launch_floating {
+                        run_floating_pet_session(
+                            &provider,
+                            &program,
+                            &args,
+                            chosen_cwd,
+                            &mut store,
+                            &pokedex,
+                            &config,
+                            &paths,
+                        )?
+                    } else {
+                        run_wrapped_session(
+                            &provider,
+                            &program,
+                            &args,
+                            chosen_cwd,
+                            &mut store,
+                            &pokedex,
+                            &mut config,
+                            &paths,
+                        )?
+                    };
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                    break;
+                }
+                LauncherChoice::PrintCard => {
+                    let snap = store.load_snapshot()?;
+                    print!("{}", render_trainer_card_ansi(&snap, &pokedex, &config));
+                    break;
+                }
+                LauncherChoice::Quit => break,
+            }
+        },
+        Some(Command::Claude { args }) => run_cli("claude", None, &args)?,
+        Some(Command::Codex { args }) => run_cli("codex", None, &args)?,
+        Some(Command::Agy { args }) => run_cli("agy", None, &args)?,
+        Some(Command::Gemini { args }) => run_cli("gemini", None, &args)?,
+        Some(Command::Run { cmd, args }) => run_cli(&cmd, Some(&cmd), &args)?,
+        Some(Command::Box) => run_standalone_box(&mut store, &pokedex, &config)?,
+        Some(Command::Dex) => run_standalone_dex(&mut store, &pokedex)?,
+        Some(Command::Mart) => run_standalone_mart(&mut store, &config)?,
+        Some(
+            Command::Card
+            | Command::Status
+            | Command::Log { .. }
+            | Command::Init { .. }
+            | Command::Hooks { .. }
+            | Command::Packs { .. }
+            | Command::HookEmit { .. }
+            | Command::Pet { .. }
+            | Command::Reset { .. }
+            | Command::GuiInternal,
+        ) => unreachable!(),
+    }
+
+    Ok(())
+}
+
+fn print_status(store: &Store, pokedex: &Pokedex, paths: &AppPaths) -> Result<()> {
+    let snap = store.load_snapshot()?;
+    let p = &snap.profile;
+    match &snap.active_partner {
+        Some(partner) => {
+            let sp_name = pokedex
+                .get(partner.species_id)
+                .map(|s| s.name.as_str())
+                .unwrap_or("Pokemon");
+            let (into, span) = exp_progress_in_level(partner);
+            println!(
+                "Partner : {} ({}){}  Lv.{}  ({into}/{span} XP)",
+                partner.display_name(sp_name),
+                sp_name,
+                if partner.is_shiny { " ★SHINY" } else { "" },
+                partner.level
+            );
+        }
+        None => println!("Partner : None (run `poke` to open the GUI Starter Picker!)"),
+    }
+    println!(
+        "Trainer : {}  |  Coins: {}P  |  Streak: {}d (best {}d)",
+        p.name, p.pokecoins, p.streak_days, p.best_streak
+    );
+    println!(
+        "Pokedex : {}/{} caught ({} seen, ★{} shiny)  |  Box: {} Pokemon",
+        snap.caught_species_count(),
+        pokedex.count(),
+        snap.seen_species_count(),
+        snap.shiny_species_count(),
+        snap.box_pokemon.len()
+    );
+    println!(
+        "GUI Pet : {}  (active CLI sessions: {})",
+        if pet::is_pet_running(paths) { "running" } else { "stopped" },
+        pet::SessionLease::active_count(paths)
+    );
+    if let Some(wild) = &snap.wild_encounter {
+        let wname = pokedex
+            .get(wild.species_id)
+            .map(|s| s.name.as_str())
+            .unwrap_or("Pokemon");
+        println!(
+            "Wild    : {}{wname} (Lv.{}) waiting in tall grass!",
+            if wild.is_shiny { "★SHINY " } else { "" },
+            wild.level
+        );
+    }
+    Ok(())
+}
+
+fn print_activity_log(store: &Store, limit: usize) -> Result<()> {
+    let records = store.load_activity(limit.clamp(1, 100))?;
+    if records.is_empty() {
+        println!(
+            "No activity recorded yet. Launch `poke` to connect desktop AI apps, or wrap a CLI with `poke claude`, `poke codex`, `poke agy`, or `poke gemini`!"
+        );
+        return Ok(());
+    }
+    println!(
+        "\x1b[1;33mRecent Poke Activity (latest {}):\x1b[0m",
+        records.len()
+    );
+    for rec in records {
+        let ts = rec
+            .created_at
+            .get(0..19)
+            .unwrap_or(&rec.created_at)
+            .replace('T', " ");
+        let xp = if rec.exp_awarded > 0 {
+            format!("\x1b[36m+{:<4}XP\x1b[0m", rec.exp_awarded)
+        } else {
+            "       ".to_string()
+        };
+        let coins = if rec.coins_awarded > 0 {
+            format!("\x1b[33m+{:<3}P\x1b[0m", rec.coins_awarded)
+        } else if rec.coins_awarded < 0 {
+            format!("\x1b[31m{:<4}P\x1b[0m", rec.coins_awarded)
+        } else {
+            "     ".to_string()
+        };
+        println!(
+            "  \x1b[90m{ts}\x1b[0m  [{:<14}]  {xp}  {coins}  {}",
+            rec.provider, rec.summary
+        );
+    }
+    Ok(())
+}
+
+fn handle_packs_command(
+    action: &PacksAction,
+    config: &mut AppConfig,
+    paths: &AppPaths,
+) -> Result<()> {
+    match action {
+        PacksAction::List => {
+            println!("Pokemon Generation Packs:");
+            for g in GENERATIONS {
+                let enabled = config.gameplay.enabled_generations.contains(&g.gen_num);
+                let cached = is_pack_cached(&paths.packs_dir, g.gen_num);
+                let state = if g.bundled {
+                    "bundled offline (always enabled)"
+                } else if enabled && cached {
+                    "enabled (cached locally)"
+                } else if cached {
+                    "disabled (cached locally)"
+                } else {
+                    "available (`poke packs enable <N>`)"
+                };
+                println!(
+                    "  Gen {} ({:<6} #{:03}-#{:04}): {}",
+                    g.gen_num, g.region, g.start_id, g.end_id, state
+                );
+            }
+        }
+        PacksAction::Enable { gen_num } => {
+            if !(2..=9).contains(gen_num) {
+                bail!("Generation pack must be between 2 and 9 (Gen 1 is bundled offline).");
+            }
+            if !is_pack_cached(&paths.packs_dir, *gen_num) {
+                println!("Fetching & caching Generation {gen_num} metadata and pixel sprites...");
+                fetch_and_cache_pack(&paths.packs_dir, *gen_num, |cur, total, label| {
+                    if cur % 15 == 0 || cur == total {
+                        println!("  [{cur}/{total}] cached {label}...");
+                    }
+                })?;
+            }
+            if !config.gameplay.enabled_generations.contains(gen_num) {
+                config.gameplay.enabled_generations.push(*gen_num);
+                config.gameplay.enabled_generations.sort();
+                config.save(paths)?;
+            }
+            println!("Generation {gen_num} pack enabled!");
+        }
+        PacksAction::Disable { gen_num } => {
+            if *gen_num == 1 {
+                bail!("Generation 1 is bundled offline and cannot be disabled.");
+            }
+            config
+                .gameplay
+                .enabled_generations
+                .retain(|&g| g != *gen_num);
+            config.save(paths)?;
+            println!("Generation {gen_num} pack disabled (cached files preserved).");
+        }
+        PacksAction::Repair => {
+            let sprites = SpriteBank::load(&paths.packs_dir, &config.gameplay.enabled_generations)?;
+            let missing_by_gen = find_missing_pack_sprites(
+                &paths.packs_dir,
+                &config.gameplay.enabled_generations,
+                &sprites,
+            );
+            if missing_by_gen.is_empty() {
+                println!("All enabled generation packs have 100% of their sprites cached!");
+            } else {
+                for (gen_num, missing) in missing_by_gen {
+                    println!(
+                        "Repairing {} missing sprite variants in Generation {gen_num}...",
+                        missing.len()
+                    );
+                    let fixed =
+                        repair_missing_pack_sprites(&paths.packs_dir, gen_num, &missing, |c, t| {
+                            if c % 15 == 0 || c == t {
+                                println!("  [{c}/{t}] fetched missing sprites...");
+                            }
+                        })?;
+                    println!("Repaired {fixed} sprites in Generation {gen_num}!");
+                }
+            }
+        }
+    }
+    Ok(())
+}

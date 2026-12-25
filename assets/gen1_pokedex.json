@@ -1,0 +1,2462 @@
+[
+  {
+    "id": 1,
+    "name": "Bulbasaur",
+    "generation": 1,
+    "types": [
+      "grass",
+      "poison"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 2,
+        "trigger": "level",
+        "level": 16
+      }
+    ],
+    "flavor": "A strange seed was planted on its back at birth."
+  },
+  {
+    "id": 2,
+    "name": "Ivysaur",
+    "generation": 1,
+    "types": [
+      "grass",
+      "poison"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 3,
+        "trigger": "level",
+        "level": 32
+      }
+    ],
+    "flavor": "When the bulb on its back grows large, it blooms."
+  },
+  {
+    "id": 3,
+    "name": "Venusaur",
+    "generation": 1,
+    "types": [
+      "grass",
+      "poison"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Its plant blooms when it is absorbing solar energy."
+  },
+  {
+    "id": 4,
+    "name": "Charmander",
+    "generation": 1,
+    "types": [
+      "fire"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 5,
+        "trigger": "level",
+        "level": 16
+      }
+    ],
+    "flavor": "The flame on its tail indicates its life force."
+  },
+  {
+    "id": 5,
+    "name": "Charmeleon",
+    "generation": 1,
+    "types": [
+      "fire"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 6,
+        "trigger": "level",
+        "level": 36
+      }
+    ],
+    "flavor": "When it swings its burning tail, it raises the heat."
+  },
+  {
+    "id": 6,
+    "name": "Charizard",
+    "generation": 1,
+    "types": [
+      "fire",
+      "flying"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Spits fire that is hot enough to melt boulders."
+  },
+  {
+    "id": 7,
+    "name": "Squirtle",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 8,
+        "trigger": "level",
+        "level": 16
+      }
+    ],
+    "flavor": "Shoots water at prey while hiding in its shell."
+  },
+  {
+    "id": 8,
+    "name": "Wartortle",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 9,
+        "trigger": "level",
+        "level": 36
+      }
+    ],
+    "flavor": "Often hides in water to stalk unwary prey."
+  },
+  {
+    "id": 9,
+    "name": "Blastoise",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "A brutal Pokemon with pressurized water jets."
+  },
+  {
+    "id": 10,
+    "name": "Caterpie",
+    "generation": 1,
+    "types": [
+      "bug"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 11,
+        "trigger": "level",
+        "level": 7
+      }
+    ],
+    "flavor": "Its short feet are tipped with suction pads."
+  },
+  {
+    "id": 11,
+    "name": "Metapod",
+    "generation": 1,
+    "types": [
+      "bug"
+    ],
+    "catch_rate": 120,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 12,
+        "trigger": "level",
+        "level": 10
+      }
+    ],
+    "flavor": "This Pokemon is vulnerable while its shell is soft."
+  },
+  {
+    "id": 12,
+    "name": "Butterfree",
+    "generation": 1,
+    "types": [
+      "bug",
+      "flying"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "In battle, it flaps its wings at high speed."
+  },
+  {
+    "id": 13,
+    "name": "Weedle",
+    "generation": 1,
+    "types": [
+      "bug",
+      "poison"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 14,
+        "trigger": "level",
+        "level": 7
+      }
+    ],
+    "flavor": "Often found in forests, eating leaves."
+  },
+  {
+    "id": 14,
+    "name": "Kakuna",
+    "generation": 1,
+    "types": [
+      "bug",
+      "poison"
+    ],
+    "catch_rate": 120,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 15,
+        "trigger": "level",
+        "level": 10
+      }
+    ],
+    "flavor": "Almost incapable of moving, it hardens its shell."
+  },
+  {
+    "id": 15,
+    "name": "Beedrill",
+    "generation": 1,
+    "types": [
+      "bug",
+      "poison"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Flies at high speed and attacks with toxic stingers."
+  },
+  {
+    "id": 16,
+    "name": "Pidgey",
+    "generation": 1,
+    "types": [
+      "normal",
+      "flying"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 17,
+        "trigger": "level",
+        "level": 18
+      }
+    ],
+    "flavor": "A common sight in forests and woods."
+  },
+  {
+    "id": 17,
+    "name": "Pidgeotto",
+    "generation": 1,
+    "types": [
+      "normal",
+      "flying"
+    ],
+    "catch_rate": 120,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 18,
+        "trigger": "level",
+        "level": 36
+      }
+    ],
+    "flavor": "Very protective of its sprawling territorial area."
+  },
+  {
+    "id": 18,
+    "name": "Pidgeot",
+    "generation": 1,
+    "types": [
+      "normal",
+      "flying"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "When hunting, it skims the surface of water at Mach 2."
+  },
+  {
+    "id": 19,
+    "name": "Rattata",
+    "generation": 1,
+    "types": [
+      "normal"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 20,
+        "trigger": "level",
+        "level": 20
+      }
+    ],
+    "flavor": "Bites anything when it attacks; quick and scrappy."
+  },
+  {
+    "id": 20,
+    "name": "Raticate",
+    "generation": 1,
+    "types": [
+      "normal"
+    ],
+    "catch_rate": 127,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Uses its whiskers to maintain balance at high speed."
+  },
+  {
+    "id": 21,
+    "name": "Spearow",
+    "generation": 1,
+    "types": [
+      "normal",
+      "flying"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 22,
+        "trigger": "level",
+        "level": 20
+      }
+    ],
+    "flavor": "Eats bugs in grassy areas; flaps its short wings rapidly."
+  },
+  {
+    "id": 22,
+    "name": "Fearow",
+    "generation": 1,
+    "types": [
+      "normal",
+      "flying"
+    ],
+    "catch_rate": 90,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "With its huge and magnificent wings, it soars all day."
+  },
+  {
+    "id": 23,
+    "name": "Ekans",
+    "generation": 1,
+    "types": [
+      "poison"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 24,
+        "trigger": "level",
+        "level": 22
+      }
+    ],
+    "flavor": "Moves silently and stealthily through tall grass."
+  },
+  {
+    "id": 24,
+    "name": "Arbok",
+    "generation": 1,
+    "types": [
+      "poison"
+    ],
+    "catch_rate": 90,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "The frightening patterns on its belly intimidate foes."
+  },
+  {
+    "id": 25,
+    "name": "Pikachu",
+    "generation": 1,
+    "types": [
+      "electric"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 26,
+        "trigger": "item",
+        "item": "thunder_stone"
+      }
+    ],
+    "flavor": "Stores electricity in the pouches on its cheeks."
+  },
+  {
+    "id": 26,
+    "name": "Raichu",
+    "generation": 1,
+    "types": [
+      "electric"
+    ],
+    "catch_rate": 75,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Its long tail serves as a ground to protect itself."
+  },
+  {
+    "id": 27,
+    "name": "Sandshrew",
+    "generation": 1,
+    "types": [
+      "ground"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 28,
+        "trigger": "level",
+        "level": 22
+      }
+    ],
+    "flavor": "Burrows deep underground in arid locations."
+  },
+  {
+    "id": 28,
+    "name": "Sandslash",
+    "generation": 1,
+    "types": [
+      "ground"
+    ],
+    "catch_rate": 90,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Curls up into a spiny ball when threatened."
+  },
+  {
+    "id": 29,
+    "name": "Nidoran-F",
+    "generation": 1,
+    "types": [
+      "poison"
+    ],
+    "catch_rate": 235,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 30,
+        "trigger": "level",
+        "level": 16
+      }
+    ],
+    "flavor": "Although small, its venomous barbs make it dangerous."
+  },
+  {
+    "id": 30,
+    "name": "Nidorina",
+    "generation": 1,
+    "types": [
+      "poison"
+    ],
+    "catch_rate": 120,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 31,
+        "trigger": "item",
+        "item": "moon_stone"
+      }
+    ],
+    "flavor": "The female's horn develops slowly; prefers physical attacks."
+  },
+  {
+    "id": 31,
+    "name": "Nidoqueen",
+    "generation": 1,
+    "types": [
+      "poison",
+      "ground"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Its hard scales provide strong protection in battle."
+  },
+  {
+    "id": 32,
+    "name": "Nidoran-M",
+    "generation": 1,
+    "types": [
+      "poison"
+    ],
+    "catch_rate": 235,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 33,
+        "trigger": "level",
+        "level": 16
+      }
+    ],
+    "flavor": "Stiffens its ears to sense danger from afar."
+  },
+  {
+    "id": 33,
+    "name": "Nidorino",
+    "generation": 1,
+    "types": [
+      "poison"
+    ],
+    "catch_rate": 120,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 34,
+        "trigger": "item",
+        "item": "moon_stone"
+      }
+    ],
+    "flavor": "An aggressive Pokemon quick to attack with its horn."
+  },
+  {
+    "id": 34,
+    "name": "Nidoking",
+    "generation": 1,
+    "types": [
+      "poison",
+      "ground"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Uses its powerful tail in battle to smash foes."
+  },
+  {
+    "id": 35,
+    "name": "Clefairy",
+    "generation": 1,
+    "types": [
+      "fairy"
+    ],
+    "catch_rate": 150,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 36,
+        "trigger": "item",
+        "item": "moon_stone"
+      }
+    ],
+    "flavor": "Its magical and cute appeal has many admirers."
+  },
+  {
+    "id": 36,
+    "name": "Clefable",
+    "generation": 1,
+    "types": [
+      "fairy"
+    ],
+    "catch_rate": 25,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "A timid fairy Pokemon rarely seen by people."
+  },
+  {
+    "id": 37,
+    "name": "Vulpix",
+    "generation": 1,
+    "types": [
+      "fire"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 38,
+        "trigger": "item",
+        "item": "fire_stone"
+      }
+    ],
+    "flavor": "At the time of birth, it has just one white tail."
+  },
+  {
+    "id": 38,
+    "name": "Ninetales",
+    "generation": 1,
+    "types": [
+      "fire"
+    ],
+    "catch_rate": 75,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Very smart and vengeful; its nine tails hold mystic power."
+  },
+  {
+    "id": 39,
+    "name": "Jigglypuff",
+    "generation": 1,
+    "types": [
+      "normal",
+      "fairy"
+    ],
+    "catch_rate": 170,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 40,
+        "trigger": "item",
+        "item": "moon_stone"
+      }
+    ],
+    "flavor": "When its huge eyes light up, it sings a soothing lullaby."
+  },
+  {
+    "id": 40,
+    "name": "Wigglytuff",
+    "generation": 1,
+    "types": [
+      "normal",
+      "fairy"
+    ],
+    "catch_rate": 50,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "The body is soft and rubbery; inflates when angry."
+  },
+  {
+    "id": 41,
+    "name": "Zubat",
+    "generation": 1,
+    "types": [
+      "poison",
+      "flying"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 42,
+        "trigger": "level",
+        "level": 22
+      }
+    ],
+    "flavor": "Forms colonies in perpetually dark places using sonar."
+  },
+  {
+    "id": 42,
+    "name": "Golbat",
+    "generation": 1,
+    "types": [
+      "poison",
+      "flying"
+    ],
+    "catch_rate": 90,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Once it strikes, it will not stop draining energy."
+  },
+  {
+    "id": 43,
+    "name": "Oddish",
+    "generation": 1,
+    "types": [
+      "grass",
+      "poison"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 44,
+        "trigger": "level",
+        "level": 21
+      }
+    ],
+    "flavor": "During the day, it keeps its face buried in the ground."
+  },
+  {
+    "id": 44,
+    "name": "Gloom",
+    "generation": 1,
+    "types": [
+      "grass",
+      "poison"
+    ],
+    "catch_rate": 120,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 45,
+        "trigger": "item",
+        "item": "leaf_stone"
+      }
+    ],
+    "flavor": "The fluid oozing from its mouth is actually nectar."
+  },
+  {
+    "id": 45,
+    "name": "Vileplume",
+    "generation": 1,
+    "types": [
+      "grass",
+      "poison"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "The larger its petals, the more toxic pollen it carries."
+  },
+  {
+    "id": 46,
+    "name": "Paras",
+    "generation": 1,
+    "types": [
+      "bug",
+      "grass"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 47,
+        "trigger": "level",
+        "level": 24
+      }
+    ],
+    "flavor": "Burrows to suck tree roots; mushrooms grow on its back."
+  },
+  {
+    "id": 47,
+    "name": "Parasect",
+    "generation": 1,
+    "types": [
+      "bug",
+      "grass"
+    ],
+    "catch_rate": 75,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "A host-parasite pair in which the mushroom has taken over."
+  },
+  {
+    "id": 48,
+    "name": "Venonat",
+    "generation": 1,
+    "types": [
+      "bug",
+      "poison"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 49,
+        "trigger": "level",
+        "level": 31
+      }
+    ],
+    "flavor": "Lives in the shadows of tall trees; radar-like eyes."
+  },
+  {
+    "id": 49,
+    "name": "Venomoth",
+    "generation": 1,
+    "types": [
+      "bug",
+      "poison"
+    ],
+    "catch_rate": 75,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "The dust-like scales covering its wings scatter spores."
+  },
+  {
+    "id": 50,
+    "name": "Diglett",
+    "generation": 1,
+    "types": [
+      "ground"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 51,
+        "trigger": "level",
+        "level": 26
+      }
+    ],
+    "flavor": "Lives about one yard underground, feeding on roots."
+  },
+  {
+    "id": 51,
+    "name": "Dugtrio",
+    "generation": 1,
+    "types": [
+      "ground"
+    ],
+    "catch_rate": 50,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "A team of Diglett triplets that triggers earthquakes."
+  },
+  {
+    "id": 52,
+    "name": "Meowth",
+    "generation": 1,
+    "types": [
+      "normal"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 53,
+        "trigger": "level",
+        "level": 28
+      }
+    ],
+    "flavor": "Adores circular objects and wanders streets for coins."
+  },
+  {
+    "id": 53,
+    "name": "Persian",
+    "generation": 1,
+    "types": [
+      "normal"
+    ],
+    "catch_rate": 90,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Although its fur has many admirers, it is tough to tame."
+  },
+  {
+    "id": 54,
+    "name": "Psyduck",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 55,
+        "trigger": "level",
+        "level": 33
+      }
+    ],
+    "flavor": "While lulling foes with its vacant look, headaches build power."
+  },
+  {
+    "id": 55,
+    "name": "Golduck",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 75,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Often seen swimming elegantly by lake shores at dusk."
+  },
+  {
+    "id": 56,
+    "name": "Mankey",
+    "generation": 1,
+    "types": [
+      "fighting"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 57,
+        "trigger": "level",
+        "level": 28
+      }
+    ],
+    "flavor": "Extremely quick to anger; docile one moment, thrashing next."
+  },
+  {
+    "id": 57,
+    "name": "Primeape",
+    "generation": 1,
+    "types": [
+      "fighting"
+    ],
+    "catch_rate": 75,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Always furious and tenacious to boot."
+  },
+  {
+    "id": 58,
+    "name": "Growlithe",
+    "generation": 1,
+    "types": [
+      "fire"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 59,
+        "trigger": "item",
+        "item": "fire_stone"
+      }
+    ],
+    "flavor": "Very protective of its territory and fiercely loyal."
+  },
+  {
+    "id": 59,
+    "name": "Arcanine",
+    "generation": 1,
+    "types": [
+      "fire"
+    ],
+    "catch_rate": 75,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "A Pokemon admired since the past for its blazing speed."
+  },
+  {
+    "id": 60,
+    "name": "Poliwag",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 61,
+        "trigger": "level",
+        "level": 25
+      }
+    ],
+    "flavor": "Its newly grown legs prevent it from running well."
+  },
+  {
+    "id": 61,
+    "name": "Poliwhirl",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 120,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 62,
+        "trigger": "item",
+        "item": "water_stone"
+      }
+    ],
+    "flavor": "Capable of living in or out of water with a hypnotic swirl."
+  },
+  {
+    "id": 62,
+    "name": "Poliwrath",
+    "generation": 1,
+    "types": [
+      "water",
+      "fighting"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "An adept swimmer at both the front crawl and breaststroke."
+  },
+  {
+    "id": 63,
+    "name": "Abra",
+    "generation": 1,
+    "types": [
+      "psychic"
+    ],
+    "catch_rate": 200,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 64,
+        "trigger": "level",
+        "level": 16
+      }
+    ],
+    "flavor": "Sleeps 18 hours a day and teleports at the first sign of danger."
+  },
+  {
+    "id": 64,
+    "name": "Kadabra",
+    "generation": 1,
+    "types": [
+      "psychic"
+    ],
+    "catch_rate": 100,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 65,
+        "trigger": "link_cable",
+        "item": "link_cable"
+      }
+    ],
+    "flavor": "Emits special alpha waves from its body that bend spoons."
+  },
+  {
+    "id": 65,
+    "name": "Alakazam",
+    "generation": 1,
+    "types": [
+      "psychic"
+    ],
+    "catch_rate": 50,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Its brain can outperform a supercomputer; IQ of 5,000."
+  },
+  {
+    "id": 66,
+    "name": "Machop",
+    "generation": 1,
+    "types": [
+      "fighting"
+    ],
+    "catch_rate": 180,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 67,
+        "trigger": "level",
+        "level": 28
+      }
+    ],
+    "flavor": "Loves to build its muscles; trains in all martial arts."
+  },
+  {
+    "id": 67,
+    "name": "Machoke",
+    "generation": 1,
+    "types": [
+      "fighting"
+    ],
+    "catch_rate": 90,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 68,
+        "trigger": "link_cable",
+        "item": "link_cable"
+      }
+    ],
+    "flavor": "Its muscular body is so powerful it wears a power-save belt."
+  },
+  {
+    "id": 68,
+    "name": "Machamp",
+    "generation": 1,
+    "types": [
+      "fighting"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Using its heavy muscles, it throws four-armed punches."
+  },
+  {
+    "id": 69,
+    "name": "Bellsprout",
+    "generation": 1,
+    "types": [
+      "grass",
+      "poison"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 70,
+        "trigger": "level",
+        "level": 21
+      }
+    ],
+    "flavor": "A carnivorous Pokemon that traps and eats bugs."
+  },
+  {
+    "id": 70,
+    "name": "Weepinbell",
+    "generation": 1,
+    "types": [
+      "grass",
+      "poison"
+    ],
+    "catch_rate": 120,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 71,
+        "trigger": "item",
+        "item": "leaf_stone"
+      }
+    ],
+    "flavor": "It spits out poison powder to immobilize the enemy."
+  },
+  {
+    "id": 71,
+    "name": "Victreebel",
+    "generation": 1,
+    "types": [
+      "grass",
+      "poison"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Lives in huge colonies deep in jungles."
+  },
+  {
+    "id": 72,
+    "name": "Tentacool",
+    "generation": 1,
+    "types": [
+      "water",
+      "poison"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 73,
+        "trigger": "level",
+        "level": 30
+      }
+    ],
+    "flavor": "Drifts in shallow seas; fires beams from crystal eyes."
+  },
+  {
+    "id": 73,
+    "name": "Tentacruel",
+    "generation": 1,
+    "types": [
+      "water",
+      "poison"
+    ],
+    "catch_rate": 60,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Its 80 tentacles extend freely to ensnare prey."
+  },
+  {
+    "id": 74,
+    "name": "Geodude",
+    "generation": 1,
+    "types": [
+      "rock",
+      "ground"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 75,
+        "trigger": "level",
+        "level": 25
+      }
+    ],
+    "flavor": "Found in fields and mountains; often mistaken for rocks."
+  },
+  {
+    "id": 75,
+    "name": "Graveler",
+    "generation": 1,
+    "types": [
+      "rock",
+      "ground"
+    ],
+    "catch_rate": 120,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 76,
+        "trigger": "link_cable",
+        "item": "link_cable"
+      }
+    ],
+    "flavor": "Rolls down slopes to move over any obstacle."
+  },
+  {
+    "id": 76,
+    "name": "Golem",
+    "generation": 1,
+    "types": [
+      "rock",
+      "ground"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Its boulder-like body is extremely hard."
+  },
+  {
+    "id": 77,
+    "name": "Ponyta",
+    "generation": 1,
+    "types": [
+      "fire"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 78,
+        "trigger": "level",
+        "level": 40
+      }
+    ],
+    "flavor": "Its hooves are ten times harder than diamonds."
+  },
+  {
+    "id": 78,
+    "name": "Rapidash",
+    "generation": 1,
+    "types": [
+      "fire"
+    ],
+    "catch_rate": 60,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Very competitive, it chases anything that moves fast."
+  },
+  {
+    "id": 79,
+    "name": "Slowpoke",
+    "generation": 1,
+    "types": [
+      "water",
+      "psychic"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 80,
+        "trigger": "level",
+        "level": 37
+      }
+    ],
+    "flavor": "Incredibly slow and dopey; takes five seconds to feel pain."
+  },
+  {
+    "id": 80,
+    "name": "Slowbro",
+    "generation": 1,
+    "types": [
+      "water",
+      "psychic"
+    ],
+    "catch_rate": 75,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "The Shellder latched onto its tail grants sharp focus."
+  },
+  {
+    "id": 81,
+    "name": "Magnemite",
+    "generation": 1,
+    "types": [
+      "electric",
+      "steel"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 82,
+        "trigger": "level",
+        "level": 30
+      }
+    ],
+    "flavor": "Uses anti-gravity to stay suspended in midair."
+  },
+  {
+    "id": 82,
+    "name": "Magneton",
+    "generation": 1,
+    "types": [
+      "electric",
+      "steel"
+    ],
+    "catch_rate": 60,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Formed by several Magnemite linked together."
+  },
+  {
+    "id": 83,
+    "name": "Farfetch'd",
+    "generation": 1,
+    "types": [
+      "normal",
+      "flying"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "The sprig of green onions it holds is its weapon."
+  },
+  {
+    "id": 84,
+    "name": "Doduo",
+    "generation": 1,
+    "types": [
+      "normal",
+      "flying"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 85,
+        "trigger": "level",
+        "level": 31
+      }
+    ],
+    "flavor": "A bird that makes up for poor flying with blistering speed."
+  },
+  {
+    "id": 85,
+    "name": "Dodrio",
+    "generation": 1,
+    "types": [
+      "normal",
+      "flying"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Uses its three brains to execute complex plans."
+  },
+  {
+    "id": 86,
+    "name": "Seel",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 87,
+        "trigger": "level",
+        "level": 34
+      }
+    ],
+    "flavor": "The protruding horn on its head breaks through thick ice."
+  },
+  {
+    "id": 87,
+    "name": "Dewgong",
+    "generation": 1,
+    "types": [
+      "water",
+      "ice"
+    ],
+    "catch_rate": 75,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Stores thermal energy in its body and swims in frigid seas."
+  },
+  {
+    "id": 88,
+    "name": "Grimer",
+    "generation": 1,
+    "types": [
+      "poison"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 89,
+        "trigger": "level",
+        "level": 38
+      }
+    ],
+    "flavor": "Appears in filthy areas; thrives by sucking up sludge."
+  },
+  {
+    "id": 89,
+    "name": "Muk",
+    "generation": 1,
+    "types": [
+      "poison"
+    ],
+    "catch_rate": 75,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Thickly covered with a vile, toxic sludge."
+  },
+  {
+    "id": 90,
+    "name": "Shellder",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 91,
+        "trigger": "item",
+        "item": "water_stone"
+      }
+    ],
+    "flavor": "Its hard shell repels any kind of attack."
+  },
+  {
+    "id": 91,
+    "name": "Cloyster",
+    "generation": 1,
+    "types": [
+      "water",
+      "ice"
+    ],
+    "catch_rate": 60,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "When attacked, it launches its horns in quick volleys."
+  },
+  {
+    "id": 92,
+    "name": "Gastly",
+    "generation": 1,
+    "types": [
+      "ghost",
+      "poison"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 93,
+        "trigger": "level",
+        "level": 25
+      }
+    ],
+    "flavor": "Almost invisible, this gaseous Pokemon cloaks targets."
+  },
+  {
+    "id": 93,
+    "name": "Haunter",
+    "generation": 1,
+    "types": [
+      "ghost",
+      "poison"
+    ],
+    "catch_rate": 90,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 94,
+        "trigger": "link_cable",
+        "item": "link_cable"
+      }
+    ],
+    "flavor": "Because of its ability to slip through walls, it lurks unseen."
+  },
+  {
+    "id": 94,
+    "name": "Gengar",
+    "generation": 1,
+    "types": [
+      "ghost",
+      "poison"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Under a full moon, it mimics shadows and laughs softly."
+  },
+  {
+    "id": 95,
+    "name": "Onix",
+    "generation": 1,
+    "types": [
+      "rock",
+      "ground"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "As it grows, the stone portions of its body harden like diamond."
+  },
+  {
+    "id": 96,
+    "name": "Drowzee",
+    "generation": 1,
+    "types": [
+      "psychic"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 97,
+        "trigger": "level",
+        "level": 26
+      }
+    ],
+    "flavor": "Puts enemies to sleep and feasts on their dreams."
+  },
+  {
+    "id": 97,
+    "name": "Hypno",
+    "generation": 1,
+    "types": [
+      "psychic"
+    ],
+    "catch_rate": 75,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "When it locks eyes with an enemy, it swings its pendulum."
+  },
+  {
+    "id": 98,
+    "name": "Krabby",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 225,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 99,
+        "trigger": "level",
+        "level": 28
+      }
+    ],
+    "flavor": "Its pincers are not only powerful weapons, they balance it."
+  },
+  {
+    "id": 99,
+    "name": "Kingler",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 60,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Its large pincer has 10,000 horsepower crushing force."
+  },
+  {
+    "id": 100,
+    "name": "Voltorb",
+    "generation": 1,
+    "types": [
+      "electric"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 101,
+        "trigger": "level",
+        "level": 30
+      }
+    ],
+    "flavor": "Usually found in power plants; easily mistaken for a Poke Ball."
+  },
+  {
+    "id": 101,
+    "name": "Electrode",
+    "generation": 1,
+    "types": [
+      "electric"
+    ],
+    "catch_rate": 60,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Stores electric energy under very high pressure."
+  },
+  {
+    "id": 102,
+    "name": "Exeggcute",
+    "generation": 1,
+    "types": [
+      "grass",
+      "psychic"
+    ],
+    "catch_rate": 90,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 103,
+        "trigger": "item",
+        "item": "leaf_stone"
+      }
+    ],
+    "flavor": "Often mistaken for eggs; these six seeds gather tightly."
+  },
+  {
+    "id": 103,
+    "name": "Exeggutor",
+    "generation": 1,
+    "types": [
+      "grass",
+      "psychic"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Legend has it that on rare occasions one of its heads drops off."
+  },
+  {
+    "id": 104,
+    "name": "Cubone",
+    "generation": 1,
+    "types": [
+      "ground"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 105,
+        "trigger": "level",
+        "level": 28
+      }
+    ],
+    "flavor": "Because it never removes its skull helmet, none know its face."
+  },
+  {
+    "id": 105,
+    "name": "Marowak",
+    "generation": 1,
+    "types": [
+      "ground"
+    ],
+    "catch_rate": 75,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "The bone it holds is its key weapon, thrown like a boomerang."
+  },
+  {
+    "id": 106,
+    "name": "Hitmonlee",
+    "generation": 1,
+    "types": [
+      "fighting"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "When in a hurry, its legs lengthen progressively."
+  },
+  {
+    "id": 107,
+    "name": "Hitmonchan",
+    "generation": 1,
+    "types": [
+      "fighting"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "While apparently doing nothing, it fires lightning-fast punches."
+  },
+  {
+    "id": 108,
+    "name": "Lickitung",
+    "generation": 1,
+    "types": [
+      "normal"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Its tongue can be extended like a chameleon's."
+  },
+  {
+    "id": 109,
+    "name": "Koffing",
+    "generation": 1,
+    "types": [
+      "poison"
+    ],
+    "catch_rate": 190,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 110,
+        "trigger": "level",
+        "level": 35
+      }
+    ],
+    "flavor": "Because it stores several kinds of toxic gases, it floats."
+  },
+  {
+    "id": 110,
+    "name": "Weezing",
+    "generation": 1,
+    "types": [
+      "poison"
+    ],
+    "catch_rate": 60,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Where two kinds of poison gases meet, two Koffing fuse."
+  },
+  {
+    "id": 111,
+    "name": "Rhyhorn",
+    "generation": 1,
+    "types": [
+      "ground",
+      "rock"
+    ],
+    "catch_rate": 120,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 112,
+        "trigger": "level",
+        "level": 42
+      }
+    ],
+    "flavor": "Its massive bones are 1,000 times harder than human bones."
+  },
+  {
+    "id": 112,
+    "name": "Rhydon",
+    "generation": 1,
+    "types": [
+      "ground",
+      "rock"
+    ],
+    "catch_rate": 60,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Protected by an armor-like hide, it can live in molten lava."
+  },
+  {
+    "id": 113,
+    "name": "Chansey",
+    "generation": 1,
+    "types": [
+      "normal"
+    ],
+    "catch_rate": 30,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "A rare and elusive Pokemon said to bring happiness."
+  },
+  {
+    "id": 114,
+    "name": "Tangela",
+    "generation": 1,
+    "types": [
+      "grass"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Its whole body is swathed with wide vines."
+  },
+  {
+    "id": 115,
+    "name": "Kangaskhan",
+    "generation": 1,
+    "types": [
+      "normal"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Raises its young in its belly pouch and fiercely defends it."
+  },
+  {
+    "id": 116,
+    "name": "Horsea",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 225,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 117,
+        "trigger": "level",
+        "level": 32
+      }
+    ],
+    "flavor": "Known to shoot down flying bugs with precision blasts of ink."
+  },
+  {
+    "id": 117,
+    "name": "Seadra",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 75,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Capable of swimming backwards by rapidly flapping its fins."
+  },
+  {
+    "id": 118,
+    "name": "Goldeen",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 225,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 119,
+        "trigger": "level",
+        "level": 33
+      }
+    ],
+    "flavor": "Its tail fin billows like an elegant ballroom dress."
+  },
+  {
+    "id": 119,
+    "name": "Seaking",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 60,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "In autumn, it swims powerfully up rivers and waterfalls."
+  },
+  {
+    "id": 120,
+    "name": "Staryu",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 225,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 121,
+        "trigger": "item",
+        "item": "water_stone"
+      }
+    ],
+    "flavor": "An enigmatic Pokemon that effortlessly regenerates limbs."
+  },
+  {
+    "id": 121,
+    "name": "Starmie",
+    "generation": 1,
+    "types": [
+      "water",
+      "psychic"
+    ],
+    "catch_rate": 60,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Its central core glows with the seven colors of the rainbow."
+  },
+  {
+    "id": 122,
+    "name": "Mr. Mime",
+    "generation": 1,
+    "types": [
+      "psychic",
+      "fairy"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "If interrupted while miming, it creates invisible walls."
+  },
+  {
+    "id": 123,
+    "name": "Scyther",
+    "generation": 1,
+    "types": [
+      "bug",
+      "flying"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "With ninja-like agility and speed, it creates afterimages."
+  },
+  {
+    "id": 124,
+    "name": "Jynx",
+    "generation": 1,
+    "types": [
+      "ice",
+      "psychic"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Seductively wiggles its hips as it walks in rhythmic dance."
+  },
+  {
+    "id": 125,
+    "name": "Electabuzz",
+    "generation": 1,
+    "types": [
+      "electric"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Normally found near power plants, causing major blackouts."
+  },
+  {
+    "id": 126,
+    "name": "Magmar",
+    "generation": 1,
+    "types": [
+      "fire"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Its body always burns with an orange glow like molten magma."
+  },
+  {
+    "id": 127,
+    "name": "Pinsir",
+    "generation": 1,
+    "types": [
+      "bug"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "If it fails to crush the victim in its pincers, it tosses it."
+  },
+  {
+    "id": 128,
+    "name": "Tauros",
+    "generation": 1,
+    "types": [
+      "normal"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "When it targets an enemy, it charges furiously whipping its tails."
+  },
+  {
+    "id": 129,
+    "name": "Magikarp",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 255,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 130,
+        "trigger": "level",
+        "level": 20
+      }
+    ],
+    "flavor": "Famous for being terribly weak, yet holds legendary potential."
+  },
+  {
+    "id": 130,
+    "name": "Gyarados",
+    "generation": 1,
+    "types": [
+      "water",
+      "flying"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Rarely seen in the wild; huge and vicious when enraged."
+  },
+  {
+    "id": 131,
+    "name": "Lapras",
+    "generation": 1,
+    "types": [
+      "water",
+      "ice"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "A gentle Pokemon that loves ferrying people across the sea."
+  },
+  {
+    "id": 132,
+    "name": "Ditto",
+    "generation": 1,
+    "types": [
+      "normal"
+    ],
+    "catch_rate": 35,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Capable of copying an enemy's genetic code on sight."
+  },
+  {
+    "id": 133,
+    "name": "Eevee",
+    "generation": 1,
+    "types": [
+      "normal"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 134,
+        "trigger": "item",
+        "item": "water_stone"
+      },
+      {
+        "to": 135,
+        "trigger": "item",
+        "item": "thunder_stone"
+      },
+      {
+        "to": 136,
+        "trigger": "item",
+        "item": "fire_stone"
+      }
+    ],
+    "flavor": "Its genetic code is irregular; it may evolve in many ways."
+  },
+  {
+    "id": 134,
+    "name": "Vaporeon",
+    "generation": 1,
+    "types": [
+      "water"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Lives close to water; its cells mirror water molecules."
+  },
+  {
+    "id": 135,
+    "name": "Jolteon",
+    "generation": 1,
+    "types": [
+      "electric"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Accumulates negative ions to blast 10,000-volt bolts."
+  },
+  {
+    "id": 136,
+    "name": "Flareon",
+    "generation": 1,
+    "types": [
+      "fire"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Stores thermal energy in an internal flame sac."
+  },
+  {
+    "id": 137,
+    "name": "Porygon",
+    "generation": 1,
+    "types": [
+      "normal"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "A Pokemon made entirely of programming code."
+  },
+  {
+    "id": 138,
+    "name": "Omanyte",
+    "generation": 1,
+    "types": [
+      "rock",
+      "water"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 139,
+        "trigger": "level",
+        "level": 40
+      }
+    ],
+    "flavor": "Although long extinct, it was resurrected from an ancient fossil."
+  },
+  {
+    "id": 139,
+    "name": "Omastar",
+    "generation": 1,
+    "types": [
+      "rock",
+      "water"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "A prehistoric Pokemon with a heavy, spiked spiral shell."
+  },
+  {
+    "id": 140,
+    "name": "Kabuto",
+    "generation": 1,
+    "types": [
+      "rock",
+      "water"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 141,
+        "trigger": "level",
+        "level": 40
+      }
+    ],
+    "flavor": "A Pokemon resurrected from a fossil found on an ancient seabed."
+  },
+  {
+    "id": 141,
+    "name": "Kabutops",
+    "generation": 1,
+    "types": [
+      "rock",
+      "water"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Its sleek shape is perfect for swimming and slicing prey."
+  },
+  {
+    "id": 142,
+    "name": "Aerodactyl",
+    "generation": 1,
+    "types": [
+      "rock",
+      "flying"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "A ferocious prehistoric Pokemon restored from amber DNA."
+  },
+  {
+    "id": 143,
+    "name": "Snorlax",
+    "generation": 1,
+    "types": [
+      "normal"
+    ],
+    "catch_rate": 25,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "Very lazy; just eats and sleeps, growing steadily larger."
+  },
+  {
+    "id": 144,
+    "name": "Articuno",
+    "generation": 1,
+    "types": [
+      "ice",
+      "flying"
+    ],
+    "catch_rate": 3,
+    "first_stage": false,
+    "is_legendary": true,
+    "evolutions": [],
+    "flavor": "A legendary bird Pokemon said to appear to doomed travelers in snow."
+  },
+  {
+    "id": 145,
+    "name": "Zapdos",
+    "generation": 1,
+    "types": [
+      "electric",
+      "flying"
+    ],
+    "catch_rate": 3,
+    "first_stage": false,
+    "is_legendary": true,
+    "evolutions": [],
+    "flavor": "A legendary bird Pokemon said to appear from storm clouds."
+  },
+  {
+    "id": 146,
+    "name": "Moltres",
+    "generation": 1,
+    "types": [
+      "fire",
+      "flying"
+    ],
+    "catch_rate": 3,
+    "first_stage": false,
+    "is_legendary": true,
+    "evolutions": [],
+    "flavor": "Known as the legendary bird of fire; every flap creates embers."
+  },
+  {
+    "id": 147,
+    "name": "Dratini",
+    "generation": 1,
+    "types": [
+      "dragon"
+    ],
+    "catch_rate": 45,
+    "first_stage": true,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 148,
+        "trigger": "level",
+        "level": 30
+      }
+    ],
+    "flavor": "Long considered a mythical Pokemon until a colony was found."
+  },
+  {
+    "id": 148,
+    "name": "Dragonair",
+    "generation": 1,
+    "types": [
+      "dragon"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [
+      {
+        "to": 149,
+        "trigger": "level",
+        "level": 55
+      }
+    ],
+    "flavor": "A mystical Pokemon that exudes a gentle aura and shifts weather."
+  },
+  {
+    "id": 149,
+    "name": "Dragonite",
+    "generation": 1,
+    "types": [
+      "dragon",
+      "flying"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": false,
+    "evolutions": [],
+    "flavor": "An extremely rarely seen marine Pokemon able to circle the globe."
+  },
+  {
+    "id": 150,
+    "name": "Mewtwo",
+    "generation": 1,
+    "types": [
+      "psychic"
+    ],
+    "catch_rate": 3,
+    "first_stage": false,
+    "is_legendary": true,
+    "evolutions": [],
+    "flavor": "Created by a scientist after years of horrific gene splicing."
+  },
+  {
+    "id": 151,
+    "name": "Mew",
+    "generation": 1,
+    "types": [
+      "psychic"
+    ],
+    "catch_rate": 45,
+    "first_stage": false,
+    "is_legendary": true,
+    "evolutions": [],
+    "flavor": "So rare it is still said to be a mirage; holds all Pokemon DNA."
+  }
+]
