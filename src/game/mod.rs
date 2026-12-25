@@ -11,11 +11,13 @@ use crate::db::{
 };
 use anyhow::{Result, bail};
 use chrono::{Local, NaiveDate};
-use encounter::{CatchOutcome, evaluate_catch_attempt, roll_wild_encounter};
+use encounter::{
+    CatchOutcome, evaluate_catch_attempt, roll_wild_encounter, wild_remaining_secs,
+};
 use evolution::{PendingEvolution, check_level_evolution};
 use rand::Rng;
 use rusqlite::params;
-use shop::{EVOLUTION_DROP_KEYS, find_shop_item};
+use shop::{EVOLUTION_DROP_KEYS, find_shop_item, format_coins};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskSignalKind {
@@ -46,10 +48,10 @@ impl TaskSignalKind {
 
     pub fn base_coins(self) -> i64 {
         match self {
-            Self::AiTurn => 8,
-            Self::ToolBurst => 3,
-            Self::GitCommit => 30,
-            Self::GitDiff => 8,
+            Self::AiTurn => 40,
+            Self::ToolBurst => 15,
+            Self::GitCommit => 150,
+            Self::GitDiff => 40,
         }
     }
 
@@ -73,6 +75,7 @@ pub struct AwardResult {
     pub leveled_up: bool,
     pub pending_evolution: Option<PendingEvolution>,
     pub spawned_encounter: Option<WildEncounter>,
+    pub fled_encounter_name: Option<String>,
     pub dropped_items: Vec<(String, u32)>,
     pub streak_days: u32,
 }
@@ -193,7 +196,11 @@ impl GameEngine {
         };
         let partner = partner.clone();
         let caught_count = snap_before.caught_species_count();
-        let has_existing_encounter = snap_before.wild_encounter.is_some();
+        let existing_wild = snap_before.wild_encounter.clone();
+        let existing_expired = existing_wild
+            .as_ref()
+            .is_some_and(|w| wild_remaining_secs(w, pokedex).is_some_and(|rem| rem <= 0));
+        let has_existing_encounter = existing_wild.is_some() && !existing_expired;
 
         let mut rng = rand::thread_rng();
         let mut out = AwardResult {
@@ -316,6 +323,26 @@ impl GameEngine {
                 }
             }
 
+            // Sweep expired unattended wild encounter so it never blocks new spawns
+            if existing_expired
+                && let Some(ref expired_wild) = existing_wild
+            {
+                let expired_name = pokedex
+                    .get(expired_wild.species_id)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| "Pokemon".to_string());
+                tx.execute("DELETE FROM wild_encounter WHERE id = 1", [])?;
+                log_activity(
+                    tx,
+                    "poke",
+                    "flee",
+                    0,
+                    0,
+                    &format!("Wild {expired_name} wandered off!"),
+                )?;
+                out.fled_encounter_name = Some(expired_name);
+            }
+
             // Milestone counter -> wild Pokemon encounter roll
             let mut milestone = get_meta(tx, "milestone_counter")?
                 .and_then(|s| s.parse::<u32>().ok())
@@ -422,17 +449,50 @@ impl GameEngine {
                 "poke",
                 "evolve",
                 0,
-                25,
+                125,
                 &format!("{from_name} evolved into {}!", to_sp.name),
             )?;
             let cur_coins = get_meta(tx, "pokecoins")?
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
-            set_meta(tx, "pokecoins", &(cur_coins + 25).to_string())?;
+            set_meta(tx, "pokecoins", &(cur_coins + 125).to_string())?;
             Ok(())
         })?;
 
         Ok(to_sp.name.clone())
+    }
+
+    /// Expires the currently active wild encounter if its 8m (or 16m Shiny/Legendary)
+    /// unattended timer has elapsed, returning `(species_id, name, is_shiny)` when it fled.
+    pub fn expire_wild_encounter_if_needed(
+        store: &mut Store,
+        pokedex: &Pokedex,
+    ) -> Result<Option<(u16, String, bool)>> {
+        let snap = store.load_snapshot()?;
+        let Some(ref wild) = snap.wild_encounter else {
+            return Ok(None);
+        };
+        if wild_remaining_secs(wild, pokedex).is_none_or(|rem| rem > 0) {
+            return Ok(None);
+        }
+        let wild = wild.clone();
+        let name = pokedex
+            .get(wild.species_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| "Pokemon".to_string());
+        store.transact(|tx| {
+            tx.execute("DELETE FROM wild_encounter WHERE id = 1", [])?;
+            log_activity(
+                tx,
+                "poke",
+                "flee",
+                0,
+                0,
+                &format!("Wild {name} wandered off!"),
+            )?;
+            Ok(())
+        })?;
+        Ok(Some((wild.species_id, name, wild.is_shiny)))
     }
 
     /// Throws a Poké Ball / Great Ball / Ultra Ball at the active wild encounter.
@@ -446,13 +506,31 @@ impl GameEngine {
             bail!("No wild Pokemon is currently nearby.");
         };
         let wild = wild.clone();
-        if snap.item_qty(ball_key) == 0 {
-            bail!("Out of {}! Visit the PokeMart to buy more.", pretty_item_key(ball_key));
-        }
-
         let species = pokedex
             .get(wild.species_id)
             .ok_or_else(|| anyhow::anyhow!("Unknown wild species #{}", wild.species_id))?;
+
+        // Strict encounter deadline: no extra throws allowed once the countdown hits 0:00.
+        if wild_remaining_secs(&wild, pokedex).is_some_and(|rem| rem <= 0) {
+            let sp_name = species.name.clone();
+            store.transact(|tx| {
+                tx.execute("DELETE FROM wild_encounter WHERE id = 1", [])?;
+                log_activity(
+                    tx,
+                    "poke",
+                    "flee",
+                    0,
+                    0,
+                    &format!("Wild {sp_name} wandered off!"),
+                )?;
+                Ok(())
+            })?;
+            bail!("Wild {sp_name} already wandered off!");
+        }
+
+        if snap.item_qty(ball_key) == 0 {
+            bail!("Out of {}! Visit the PokeMart to buy more.", pretty_item_key(ball_key));
+        }
 
         let mut rng = rand::thread_rng();
         let mut outcome = evaluate_catch_attempt(&wild, species.catch_rate, ball_key, &mut rng);
@@ -496,14 +574,14 @@ impl GameEngine {
                 let coins = get_meta(tx, "pokecoins")?
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(0)
-                    + 15;
+                    + 75;
                 set_meta(tx, "pokecoins", &coins.to_string())?;
                 log_activity(
                     tx,
                     "poke",
                     "catch",
                     outcome.bonus_exp as i64,
-                    15,
+                    75,
                     &format!(
                         "Caught {}{} (Lv {})!",
                         if wild.is_shiny { "SHINY " } else { "" },
@@ -627,7 +705,9 @@ impl GameEngine {
                 .unwrap_or(0);
             if coins < cost {
                 bail!(
-                    "Not enough PokeCoins ({coins} available, need {cost} for {qty}x {})",
+                    "Not enough PokeCoins ({}P available, need {}P for {qty}x {})",
+                    format_coins(coins),
+                    format_coins(cost),
                     item.name
                 );
             }
@@ -672,7 +752,8 @@ impl GameEngine {
                 "DELETE FROM meta WHERE key IN ('active_pokemon_id', 'last_active_date')",
                 [],
             )?;
-            set_meta(tx, "pokecoins", "100")?;
+            set_meta(tx, "pokecoins", "500")?;
+            set_meta(tx, "economy_v2_scaled", "1")?;
             set_meta(tx, "streak_days", "0")?;
             set_meta(tx, "best_streak", "0")?;
             set_meta(tx, "total_tasks", "0")?;

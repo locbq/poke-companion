@@ -85,6 +85,9 @@ pub struct HudConfig {
     /// Optional gentle desktop roaming when idle (off by default).
     #[serde(default)]
     pub gentle_roam: bool,
+    /// Show event-driven comic speech bubbles above the floating pet (on by default).
+    #[serde(default = "default_true")]
+    pub pet_speech: bool,
     pub mode: HudLayoutMode,
     /// Minimum terminal columns required for the right sidebar in Adaptive mode.
     pub sidebar_min_cols: u16,
@@ -102,6 +105,7 @@ impl Default for HudConfig {
             use_floating_pet: default_floating_pet(),
             pet_size: default_pet_size(),
             gentle_roam: false,
+            pet_speech: true,
             mode: HudLayoutMode::Adaptive,
             sidebar_min_cols: 110,
             sidebar_width: 34,

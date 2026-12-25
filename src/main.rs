@@ -9,6 +9,8 @@ use poke_core::data::packs::{
 };
 use poke_core::sprites::SpriteBank;
 use poke_core::db::Store;
+use poke_core::game::encounter::{format_countdown, wild_remaining_secs};
+use poke_core::game::shop::format_price;
 use poke_core::game::{GameEngine, TaskSignalKind, exp_progress_in_level};
 use poke_core::pet;
 use poke_core::signals::hooks::{
@@ -75,7 +77,14 @@ fn main() -> Result<()> {
         let summary = detail.unwrap_or_else(|| format!("{provider} {event} event"));
         let res = GameEngine::award_signal(&mut store, &pokedex, &config, &provider, kind, &summary)?;
         if res.exp_gained > 0 {
-            let (toast, mood) = pet::toast_from_award(&res, &pokedex, &config);
+            let ptype = store
+                .load_snapshot()
+                .ok()
+                .and_then(|s| s.active_partner)
+                .and_then(|p| pokedex.get(p.species_id))
+                .map(|s| s.primary_type());
+            let (toast, mood) =
+                pet::speech_from_award(&res, Some(kind), ptype, &pokedex, &config);
             let _ = pet::write_cli_mood(&paths, &provider, mood, toast);
         }
         return Ok(());
@@ -129,7 +138,7 @@ fn main() -> Result<()> {
     // Non-interactive inspection commands
     match &cli.command {
         Some(Command::Status) => {
-            print_status(&store, &pokedex, &paths)?;
+            print_status(&mut store, &pokedex, &paths)?;
             return Ok(());
         }
         Some(Command::Log { limit }) => {
@@ -271,7 +280,8 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn print_status(store: &Store, pokedex: &Pokedex, paths: &AppPaths) -> Result<()> {
+fn print_status(store: &mut Store, pokedex: &Pokedex, paths: &AppPaths) -> Result<()> {
+    let _ = GameEngine::expire_wild_encounter_if_needed(store, pokedex);
     let snap = store.load_snapshot()?;
     let p = &snap.profile;
     match &snap.active_partner {
@@ -292,8 +302,11 @@ fn print_status(store: &Store, pokedex: &Pokedex, paths: &AppPaths) -> Result<()
         None => println!("Partner : None (run `poke` to open the GUI Starter Picker!)"),
     }
     println!(
-        "Trainer : {}  |  Coins: {}P  |  Streak: {}d (best {}d)",
-        p.name, p.pokecoins, p.streak_days, p.best_streak
+        "Trainer : {}  |  Coins: {}  |  Streak: {}d (best {}d)",
+        p.name,
+        format_price(p.pokecoins),
+        p.streak_days,
+        p.best_streak
     );
     println!(
         "Pokedex : {}/{} caught ({} seen, ★{} shiny)  |  Box: {} Pokemon",
@@ -313,8 +326,11 @@ fn print_status(store: &Store, pokedex: &Pokedex, paths: &AppPaths) -> Result<()
             .get(wild.species_id)
             .map(|s| s.name.as_str())
             .unwrap_or("Pokemon");
+        let rem_str = wild_remaining_secs(wild, pokedex)
+            .map(|s| format!(" — flees in {}", format_countdown(s)))
+            .unwrap_or_default();
         println!(
-            "Wild    : {}{wname} (Lv.{}) waiting in tall grass!",
+            "Wild    : {}{wname} (Lv.{}) waiting in tall grass{rem_str}!",
             if wild.is_shiny { "★SHINY " } else { "" },
             wild.level
         );
@@ -346,11 +362,11 @@ fn print_activity_log(store: &Store, limit: usize) -> Result<()> {
             "       ".to_string()
         };
         let coins = if rec.coins_awarded > 0 {
-            format!("\x1b[33m+{:<3}P\x1b[0m", rec.coins_awarded)
+            format!("\x1b[33m+{:<6}\x1b[0m", format_price(rec.coins_awarded))
         } else if rec.coins_awarded < 0 {
-            format!("\x1b[31m{:<4}P\x1b[0m", rec.coins_awarded)
+            format!("\x1b[31m{:<7}\x1b[0m", format_price(rec.coins_awarded))
         } else {
-            "     ".to_string()
+            "       ".to_string()
         };
         println!(
             "  \x1b[90m{ts}\x1b[0m  [{:<14}]  {xp}  {coins}  {}",

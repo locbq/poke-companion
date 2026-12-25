@@ -8,22 +8,26 @@ pub mod tray;
 use crate::audio::{SfxKind, play_sfx};
 use crate::config::{AppConfig, AppPaths, ConnectionsConfig, PacingPreset};
 use crate::data::Pokedex;
+use crate::data::species::PokemonType;
 use crate::data::packs::{
     fetch_and_cache_pack, find_missing_pack_sprites, is_pack_cached, repair_missing_pack_sprites,
 };
 use crate::db::Store;
 use crate::db::models::TrainerSnapshot;
-use crate::game::GameEngine;
+use crate::game::encounter::{THROW_RESULT_GRACE_SECS, wild_remaining_secs};
 use crate::game::evolution::PendingEvolution;
+use crate::game::shop::format_price;
+use crate::game::{GameEngine, TaskSignalKind};
 use crate::gui::ceremony::{CeremonyOutcome, EvolutionCeremony};
 use crate::gui::hub::{HubState, HubTab, PackDownloadProgress, render_trainer_hub_viewport};
 use crate::gui::macos_overlay::{OverlaySync, screen_bounds_for_point};
 use crate::gui::pet_viewport::{
     ContextMenuState, ContextSubmenu, GuiCatchAnim, PetRenderCtx, pet_window_size,
-    render_context_menu_viewport, render_floating_pet, render_hover_card,
+    render_context_menu_viewport, render_floating_pet, render_hover_card, render_speech_bubble,
 };
 use crate::gui::textures::{TextureBank, build_pokeball_rgba};
 use crate::gui::tray::{AppTray, TrayAction};
+use crate::pet::speech::{SpeechEvent, random_speech};
 use crate::pet::{self, PetPos};
 use crate::signals::CompanionMood;
 use crate::signals::connectors::{ConnectorUpdate, spawn_connector_daemon};
@@ -68,6 +72,7 @@ pub enum GuiAction {
     ToggleAudio,
     TestChime,
     ToggleGentleRoam,
+    TogglePetSpeech,
     SetTrainerName(String),
     ToggleConnector {
         id: String,
@@ -124,6 +129,9 @@ struct PokeGuiApp {
     celebrating_until: Option<Instant>,
     last_activity_at: Instant,
     cli_thinking_until: Option<Instant>,
+    prev_mood: CompanionMood,
+    last_working_speech_at: Option<Instant>,
+    catch_anim_settled_at: Option<Instant>,
 
     // Floating Pet, Hover Card, Ceremony, and Hub state
     pet_visible: bool,
@@ -198,6 +206,9 @@ impl PokeGuiApp {
             celebrating_until: None,
             last_activity_at: Instant::now(),
             cli_thinking_until: None,
+            prev_mood: CompanionMood::Idle,
+            last_working_speech_at: None,
+            catch_anim_settled_at: None,
             pet_visible: true,
             pet_outer_rect: Rect::from_min_size(init_pos, init_sz),
             last_observed_pos: Some(init_pos),
@@ -286,8 +297,73 @@ impl PokeGuiApp {
         CompanionMood::Idle
     }
 
+    fn partner_primary_type(&self) -> Option<PokemonType> {
+        self.snapshot
+            .active_partner
+            .as_ref()
+            .and_then(|p| self.pokedex.get(p.species_id))
+            .map(|s| s.primary_type())
+    }
+
+    /// Shows direct user-action feedback (e.g. purchases, errors, evolutions) regardless of speech toggle.
     fn set_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    /// Emits an event-driven partner speech bubble when `Pet Speech` is enabled.
+    fn emit_speech(&mut self, event: SpeechEvent<'_>) {
+        if !self.config.hud.pet_speech {
+            return;
+        }
+        let line = random_speech(event, self.partner_primary_type());
+        self.set_toast(line);
+    }
+
+    /// Emits a throttled "working on task" speech line (at most once every 45s).
+    fn emit_working_speech(&mut self) {
+        if !self.config.hud.pet_speech || self.snapshot.active_partner.is_none() {
+            return;
+        }
+        let ready = self
+            .last_working_speech_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(45));
+        if ready {
+            self.last_working_speech_at = Some(Instant::now());
+            self.emit_speech(SpeechEvent::Working);
+        }
+    }
+
+    /// Checks whether the unattended wild encounter timer (8m / 16m Shiny or Legendary) has
+    /// elapsed, holding off while an active ball throw finishes settling (up to 15s ceiling).
+    fn check_wild_encounter_expiry(&mut self) {
+        let Some(ref wild) = self.snapshot.wild_encounter else {
+            self.catch_anim_settled_at = None;
+            return;
+        };
+        let Some(rem) = wild_remaining_secs(wild, &self.pokedex) else {
+            return;
+        };
+        if rem > 0 {
+            return;
+        }
+        // Hold off fleeing while an active catch animation is resolving (capped at 15s ceiling)
+        if self.catch_anim.is_some() && rem > -THROW_RESULT_GRACE_SECS {
+            return;
+        }
+        // Give a brief 1.2s beat after the throw animation finishes so the trainer sees "Broke free!"
+        if let Some(settled_at) = self.catch_anim_settled_at
+            && settled_at.elapsed() < Duration::from_millis(1200)
+            && rem > -THROW_RESULT_GRACE_SECS
+        {
+            return;
+        }
+        self.catch_anim_settled_at = None;
+        if let Ok(Some((_sp_id, name, _shiny))) =
+            GameEngine::expire_wild_encounter_if_needed(&mut self.store, &self.pokedex)
+        {
+            self.reload_snapshot();
+            self.emit_speech(SpeechEvent::WildFled { name: &name });
+        }
     }
 
     fn reload_snapshot(&mut self) {
@@ -359,12 +435,27 @@ impl PokeGuiApp {
                     ) && res.exp_gained > 0
                     {
                         self.reload_snapshot();
-                        let (toast, mood) =
-                            pet::toast_from_award(&res, &self.pokedex, &self.config);
+                        let ptype = self.partner_primary_type();
+                        let (toast, mood) = pet::speech_from_award(
+                            &res,
+                            Some(sig.kind),
+                            ptype,
+                            &self.pokedex,
+                            &self.config,
+                        );
                         if mood == CompanionMood::Celebrating {
                             self.celebrating_until = Some(Instant::now() + Duration::from_secs(5));
                         }
-                        if let Some(txt) = toast {
+                        if sig.kind == TaskSignalKind::ToolBurst
+                            && !res.leveled_up
+                            && res.pending_evolution.is_none()
+                            && res.spawned_encounter.is_none()
+                            && res.dropped_items.is_empty()
+                        {
+                            self.emit_working_speech();
+                        } else if self.config.hud.pet_speech
+                            && let Some(txt) = toast
+                        {
                             self.set_toast(txt);
                         }
                     }
@@ -461,12 +552,15 @@ impl PokeGuiApp {
                     }
                     if sig.toast_id > self.last_cli_toast_id {
                         self.last_cli_toast_id = sig.toast_id;
-                        if let Some(t) = sig.toast_text {
+                        if self.config.hud.pet_speech
+                            && let Some(t) = sig.toast_text
+                        {
                             self.set_toast(t);
                         }
                     }
                 }
             }
+            self.check_wild_encounter_expiry();
         }
     }
 
@@ -516,7 +610,11 @@ impl PokeGuiApp {
                     for dx in [-14.0, 0.0, 14.0] {
                         self.hearts.push(HeartParticle { born: now, dx });
                     }
-                    self.set_toast(format!("♥ Happy! ({fr}/255)"));
+                    if self.config.hud.pet_speech {
+                        self.emit_speech(SpeechEvent::Petted { friendship: fr });
+                    } else {
+                        self.set_toast(format!("♥ Happy! ({fr}/255)"));
+                    }
                 }
             }
             GuiAction::StartEvolution(pending) => {
@@ -542,12 +640,17 @@ impl PokeGuiApp {
                         if outcome.caught {
                             play_sfx(&self.config.audio, SfxKind::Catch);
                             self.celebrating_until = Some(Instant::now() + Duration::from_secs(5));
-                            self.set_toast(format!("★ Caught {name}!"));
-                        } else if outcome.fled {
-                            self.set_toast(format!("Wild {name} fled!"));
+                            self.set_toast(random_speech(
+                                SpeechEvent::WildCaught { name: &name },
+                                self.partner_primary_type(),
+                            ));
                         } else {
-                            self.set_toast(format!("{name} broke free!"));
+                            self.set_toast(random_speech(
+                                SpeechEvent::BrokeFree { name: &name },
+                                self.partner_primary_type(),
+                            ));
                         }
+                        self.catch_anim_settled_at = None;
                         self.catch_anim = Some(GuiCatchAnim {
                             outcome,
                             species_name: name,
@@ -556,6 +659,7 @@ impl PokeGuiApp {
                         self.reload_snapshot();
                     }
                     Err(e) => {
+                        self.reload_snapshot();
                         self.set_toast(e.to_string());
                     }
                 }
@@ -627,7 +731,11 @@ impl PokeGuiApp {
                 match GameEngine::buy_item(&mut self.store, &key, qty) {
                     Ok(rem) => {
                         self.reload_snapshot();
-                        let msg = format!("Purchased {qty}x {} ({rem}P left)", crate::data::species::pretty_item_key(&key));
+                        let msg = format!(
+                            "Purchased {qty}x {} ({} left)",
+                            crate::data::species::pretty_item_key(&key),
+                            format_price(rem)
+                        );
                         self.set_toast(msg.clone());
                         self.hub.status_banner = Some(msg);
                     }
@@ -663,6 +771,13 @@ impl PokeGuiApp {
             GuiAction::ToggleGentleRoam => {
                 self.config.hud.gentle_roam = !self.config.hud.gentle_roam;
                 let _ = self.config.save(&self.paths);
+            }
+            GuiAction::TogglePetSpeech => {
+                self.config.hud.pet_speech = !self.config.hud.pet_speech;
+                let _ = self.config.save(&self.paths);
+                if !self.config.hud.pet_speech {
+                    self.toast = None;
+                }
             }
             GuiAction::SetTrainerName(name) => {
                 self.config.trainer_name = name.clone();
@@ -896,21 +1011,38 @@ impl eframe::App for PokeGuiApp {
             )));
         }
 
-        // Prune expired toast, hearts, catch anim
+        // Prune expired speech bubble, hearts, catch anim
         if self
             .toast
             .as_ref()
-            .is_some_and(|(_, born)| born.elapsed() >= Duration::from_millis(3800))
+            .is_some_and(|(_, born)| born.elapsed() >= Duration::from_millis(4600))
         {
             self.toast = None;
         }
         self.hearts.retain(|h| h.born.elapsed().as_secs_f32() < 1.4);
         if self.catch_anim.as_ref().is_some_and(|c| c.is_finished()) {
+            let broke_free = self
+                .catch_anim
+                .as_ref()
+                .is_some_and(|c| !c.outcome.caught);
             self.catch_anim = None;
+            if broke_free && self.snapshot.wild_encounter.is_some() {
+                self.catch_anim_settled_at = Some(Instant::now());
+            }
+        }
+
+        // Event-driven mood transition speech (entering Thinking or Napping)
+        let mood = self.current_mood();
+        if mood != self.prev_mood {
+            match mood {
+                CompanionMood::Thinking => self.emit_working_speech(),
+                CompanionMood::Napping => self.emit_speech(SpeechEvent::Napping),
+                _ => {}
+            }
+            self.prev_mood = mood;
         }
 
         let elapsed_ms = self.booted_at.elapsed().as_millis() as u64;
-        let mood = self.current_mood();
         let toast_view = self
             .toast
             .as_ref()
@@ -957,6 +1089,18 @@ impl eframe::App for PokeGuiApp {
             pending_actions.extend(card_actions);
         }
 
+        // 2a. Render Floating Comic Speech Bubble Viewport (hidden while Hover Card, Context Menu, Ceremony, or Dragging)
+        let show_speech = self.pet_visible
+            && !show_hover
+            && !is_dragging_pet
+            && !self.context_menu.open
+            && self.ceremony.is_none()
+            && self.snapshot.active_partner.is_some()
+            && rctx.toast.is_some();
+        if show_speech {
+            render_speech_bubble(ctx, &rctx, self.pet_outer_rect);
+        }
+
         // 2b. Render Dedicated Unclipped Right-Click Context Menu Viewport
         if self.pet_visible && self.context_menu.open {
             let ctx_actions = render_context_menu_viewport(
@@ -989,7 +1133,12 @@ impl eframe::App for PokeGuiApp {
                         ceremony.committed = true;
                         play_sfx(&self.config.audio, SfxKind::Evolution);
                         self.celebrating_until = Some(Instant::now() + Duration::from_secs(6));
-                        self.set_toast(format!("★ Evolved into {new_name}!"));
+                        self.set_toast(random_speech(
+                            SpeechEvent::Evolved {
+                                new_name: &new_name,
+                            },
+                            self.partner_primary_type(),
+                        ));
                         self.reload_snapshot();
                     } else {
                         ceremony.committed = true;

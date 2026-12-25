@@ -314,7 +314,7 @@ fn reset_save_game_only_and_full_factory() {
     assert!(after_soft.active_partner.is_none());
     assert!(after_soft.box_pokemon.is_empty());
     assert!(after_soft.pokedex.is_empty());
-    assert_eq!(after_soft.profile.pokecoins, 100);
+    assert_eq!(after_soft.profile.pokecoins, 500);
     assert_eq!(after_soft.profile.streak_days, 0);
     assert_eq!(after_soft.item_qty("poke_ball"), 0);
     assert!(after_soft.recent_activity.is_empty());
@@ -820,19 +820,23 @@ fn legends_manual_evolution_ready_list_everstone_and_eevee_branches() {
 #[test]
 fn egui_default_fonts_support_all_gui_unicode_symbols() {
     let ctx = eframe::egui::Context::default();
-    // Scan every GUI source file's non-comment lines to ensure zero missing-glyph `□` boxes!
+    // Scan every GUI source file & pet speech catalog to ensure zero missing-glyph `□` boxes!
     let gui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/gui");
+    let mut scan_files: Vec<std::path::PathBuf> = std::fs::read_dir(&gui_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+        .collect();
+    scan_files.push(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/pet/speech.rs"));
     let mut used_non_ascii = std::collections::BTreeSet::new();
-    for entry in std::fs::read_dir(&gui_dir).unwrap().flatten() {
-        let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("rs") {
-            let content = std::fs::read_to_string(&p).unwrap();
-            for line in content.lines() {
-                let code_part = line.split("//").next().unwrap_or("");
-                for ch in code_part.chars() {
-                    if !ch.is_ascii() {
-                        used_non_ascii.insert(ch);
-                    }
+    for p in scan_files {
+        let content = std::fs::read_to_string(&p).unwrap();
+        for line in content.lines() {
+            let code_part = line.split("//").next().unwrap_or("");
+            for ch in code_part.chars() {
+                if !ch.is_ascii() {
+                    used_non_ascii.insert(ch);
                 }
             }
         }
@@ -957,4 +961,268 @@ fn incomplete_gen_pack_detects_missing_sprites_and_merges_repairs_atomically() {
     let urls = crate::data::packs::sprite_candidate_urls(152, false, None);
     assert!(urls[0].starts_with("https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/"));
     assert!(urls[1].starts_with("https://raw.githubusercontent.com/PokeAPI/sprites/master/"));
+}
+
+#[test]
+fn classic_pokemart_prices_formatting_and_one_time_coin_migration() {
+    use crate::game::shop::{QUICK_BUY_KEYS, SHOP_CATALOG, format_coins, format_price};
+
+    assert_eq!(SHOP_CATALOG.len(), 12);
+    assert_eq!(find_shop_item("poke_ball").unwrap().price, 200);
+    assert_eq!(find_shop_item("great_ball").unwrap().price, 600);
+    assert_eq!(find_shop_item("ultra_ball").unwrap().price, 1200);
+    for stone in [
+        "fire_stone",
+        "water_stone",
+        "thunder_stone",
+        "leaf_stone",
+        "moon_stone",
+        "sun_stone",
+    ] {
+        assert_eq!(find_shop_item(stone).unwrap().price, 2100);
+    }
+    assert_eq!(find_shop_item("prism_stone").unwrap().price, 2400);
+    assert_eq!(find_shop_item("link_cable").unwrap().price, 2500);
+    assert_eq!(find_shop_item("everstone").unwrap().price, 500);
+
+    // Quick-Buy keys resolve directly from SHOP_CATALOG
+    for &key in QUICK_BUY_KEYS {
+        assert!(find_shop_item(key).is_some());
+    }
+
+    // Coin formatting with thousands separators
+    assert_eq!(format_coins(0), "0");
+    assert_eq!(format_coins(500), "500");
+    assert_eq!(format_price(1200), "1,200P");
+    assert_eq!(format_price(2500), "2,500P");
+    assert_eq!(format_price(1234567), "1,234,567P");
+    assert_eq!(format_price(-2500), "-2,500P");
+
+    // 5x earn rates
+    assert_eq!(TaskSignalKind::ToolBurst.base_coins(), 15);
+    assert_eq!(TaskSignalKind::AiTurn.base_coins(), 40);
+    assert_eq!(TaskSignalKind::GitDiff.base_coins(), 40);
+    assert_eq!(TaskSignalKind::GitCommit.base_coins(), 150);
+
+    // Brand-new save starts at 500P and does not re-multiply on reopen
+    let tmp = TempDir::new().unwrap();
+    let fresh_path = tmp.path().join("fresh.db");
+    {
+        let s = Store::open(&fresh_path, "Red").unwrap();
+        assert_eq!(s.load_snapshot().unwrap().profile.pokecoins, 500);
+    }
+    {
+        let s = Store::open(&fresh_path, "Red").unwrap();
+        assert_eq!(s.load_snapshot().unwrap().profile.pokecoins, 500);
+    }
+
+    // Existing v1 save with 256P migrates once to 1,280P and stays at 1,280P thereafter
+    let legacy_path = tmp.path().join("legacy.db");
+    {
+        let mut s = Store::open(&legacy_path, "Loc").unwrap();
+        s.transact(|tx| {
+            tx.execute("DELETE FROM meta WHERE key = 'economy_v2_scaled'", [])?;
+            crate::db::set_meta(tx, "pokecoins", "256")?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    {
+        let s = Store::open(&legacy_path, "Loc").unwrap();
+        assert_eq!(s.load_snapshot().unwrap().profile.pokecoins, 1280);
+    }
+    {
+        let s = Store::open(&legacy_path, "Loc").unwrap();
+        assert_eq!(s.load_snapshot().unwrap().profile.pokecoins, 1280);
+    }
+}
+
+#[test]
+fn wild_encounter_rarity_tiers_timeout_flee_and_no_flee_on_miss() {
+    use crate::db::models::WildEncounter;
+    use crate::game::encounter::{
+        RarityTier, WILD_TIMEOUT_NORMAL_SECS, WILD_TIMEOUT_SPECIAL_SECS, evaluate_catch_attempt,
+        format_countdown, roll_wild_encounter, species_rarity, stage_spawn_weight,
+        wild_remaining_secs_at, wild_timeout_secs,
+    };
+    use chrono::{Duration as ChronoDuration, Utc};
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    let tmp = TempDir::new().unwrap();
+    let dex = Pokedex::load(tmp.path(), &[1]).unwrap();
+
+    // Rarity classification & stage weights
+    assert_eq!(species_rarity(dex.get(16).unwrap()), RarityTier::Common); // Pidgey (255)
+    assert_eq!(species_rarity(dex.get(25).unwrap()), RarityTier::Uncommon); // Pikachu (190)
+    assert_eq!(species_rarity(dex.get(26).unwrap()), RarityTier::Rare); // Raichu (75)
+    assert_eq!(species_rarity(dex.get(147).unwrap()), RarityTier::VeryRare); // Dratini (45)
+    assert_eq!(species_rarity(dex.get(150).unwrap()), RarityTier::Legendary); // Mewtwo
+    assert_eq!(stage_spawn_weight(dex.get(4).unwrap()), 1.0); // Charmander
+    assert_eq!(stage_spawn_weight(dex.get(5).unwrap()), 0.45); // Charmeleon
+    assert_eq!(stage_spawn_weight(dex.get(6).unwrap()), 0.20); // Charizard
+
+    // Early level (<14): never spawns Legendaries or evolved forms
+    let mut rng = StdRng::seed_from_u64(42);
+    for _ in 0..300 {
+        let w = roll_wild_encounter(&dex, 8, 2, 128, "test", &mut rng).unwrap();
+        let sp = dex.get(w.species_id).unwrap();
+        assert!(!sp.is_legendary);
+        assert!(sp.first_stage);
+    }
+
+    // High level (>=25): explicit rarity tier distribution matches Common > Uncommon > Rare > VeryRare, ~3% Legendary
+    let mut counts = [0usize; 5];
+    let n = 4000;
+    for _ in 0..n {
+        let w = roll_wild_encounter(&dex, 30, 20, 128, "test", &mut rng).unwrap();
+        let sp = dex.get(w.species_id).unwrap();
+        match species_rarity(sp) {
+            RarityTier::Common => counts[0] += 1,
+            RarityTier::Uncommon => counts[1] += 1,
+            RarityTier::Rare => counts[2] += 1,
+            RarityTier::VeryRare => counts[3] += 1,
+            RarityTier::Legendary => counts[4] += 1,
+        }
+    }
+    assert!(counts[0] > counts[1] && counts[1] > counts[2] && counts[2] > counts[3]);
+    assert!(counts[4] >= 70 && counts[4] <= 190, "expected ~3% Legendary, got {}", counts[4]);
+
+    // Mainline catching: missed throws NEVER flee
+    let mewtwo_wild = WildEncounter {
+        species_id: 150,
+        level: 40,
+        is_shiny: false,
+        spawned_at: Utc::now().to_rfc3339(),
+        source_reason: "test".into(),
+    };
+    for _ in 0..200 {
+        let out = evaluate_catch_attempt(&mewtwo_wild, 3, "poke_ball", &mut rng);
+        assert!(!out.fled, "wild Pokemon must never flee on a missed ball throw");
+    }
+
+    // Timeout durations: 8 min normal, 16 min Shiny or Legendary
+    let now = Utc::now();
+    let normal_w = WildEncounter {
+        species_id: 16,
+        level: 5,
+        is_shiny: false,
+        spawned_at: (now - ChronoDuration::seconds(500)).to_rfc3339(),
+        source_reason: "test".into(),
+    };
+    let shiny_w = WildEncounter {
+        species_id: 16,
+        level: 5,
+        is_shiny: true,
+        spawned_at: (now - ChronoDuration::seconds(600)).to_rfc3339(),
+        source_reason: "test".into(),
+    };
+    assert_eq!(wild_timeout_secs(&normal_w, &dex), WILD_TIMEOUT_NORMAL_SECS);
+    assert_eq!(wild_timeout_secs(&shiny_w, &dex), WILD_TIMEOUT_SPECIAL_SECS);
+    assert_eq!(wild_timeout_secs(&mewtwo_wild, &dex), WILD_TIMEOUT_SPECIAL_SECS);
+    assert!(wild_remaining_secs_at(&normal_w, &dex, now).unwrap() < 0);
+    assert!(wild_remaining_secs_at(&shiny_w, &dex, now).unwrap() > 300);
+    assert_eq!(format_countdown(402), "6m 42s");
+    assert_eq!(format_countdown(42), "42s");
+    assert_eq!(format_countdown(-5), "0s");
+
+    // DB expiration & strict throw_ball deadline (does not consume a ball when expired!)
+    let mut store = Store::open(&tmp.path().join("wild.db"), "Brock").unwrap();
+    GameEngine::choose_starter(&mut store, &dex, 1, None, 99999).unwrap();
+    let old_ts = (Utc::now() - ChronoDuration::seconds(WILD_TIMEOUT_NORMAL_SECS + 10)).to_rfc3339();
+    store
+        .transact(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO wild_encounter (id, species_id, level, is_shiny, spawned_at, source_reason)
+                 VALUES (1, 16, 5, 0, ?1, 'test')",
+                rusqlite::params![old_ts],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let balls_before = store.load_snapshot().unwrap().item_qty("poke_ball");
+    let throw_res = GameEngine::throw_ball(&mut store, &dex, "poke_ball");
+    assert!(throw_res.is_err(), "throw_ball must reject an already-expired encounter");
+    let after = store.load_snapshot().unwrap();
+    assert_eq!(after.item_qty("poke_ball"), balls_before, "no ball consumed on expired encounter");
+    assert!(after.wild_encounter.is_none());
+
+    // Direct expire_wild_encounter_if_needed sweeps expired encounter and returns its name
+    store
+        .transact(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO wild_encounter (id, species_id, level, is_shiny, spawned_at, source_reason)
+                 VALUES (1, 25, 10, 0, ?1, 'test')",
+                rusqlite::params![old_ts],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let fled = GameEngine::expire_wild_encounter_if_needed(&mut store, &dex).unwrap();
+    assert_eq!(fled, Some((25, "Pikachu".to_string(), false)));
+    assert!(store.load_snapshot().unwrap().wild_encounter.is_none());
+}
+
+#[test]
+fn pet_speech_hybrid_dialog_type_flair_and_bubble_positioning() {
+    use crate::data::species::PokemonType;
+    use crate::gui::pet_viewport::position_speech_bubble;
+    use crate::pet::speech::{SpeechEvent, pick_speech};
+    use eframe::egui::{Pos2, Rect, Vec2};
+
+    // Hybrid Working speech: type-flavored seed (0 % 20 < 7) vs generic dev-buddy seed (10 % 20 >= 7)
+    let fire_line = pick_speech(SpeechEvent::Working, Some(PokemonType::Fire), 0);
+    assert!(fire_line.contains("Fired up"));
+    let generic_line = pick_speech(SpeechEvent::Working, Some(PokemonType::Fire), 10);
+    assert!(!generic_line.contains("Fired up"));
+
+    // TaskDone & GitCommit include formatted XP + comma-formatted coins
+    let done = pick_speech(SpeechEvent::TaskDone { exp: 28, coins: 40 }, Some(PokemonType::Electric), 0);
+    assert!(done.contains("+28 XP") && done.contains("+40P"));
+    let commit = pick_speech(SpeechEvent::GitCommit { exp: 90, coins: 1200 }, None, 1);
+    assert!(commit.contains("+90 XP") && commit.contains("+1,200P"));
+
+    // Wild flee & EvolveReady formatting
+    assert!(pick_speech(SpeechEvent::WildFled { name: "Eevee" }, None, 0).contains("Eevee"));
+    assert!(pick_speech(SpeechEvent::EvolveReady { level: 16 }, None, 0).contains("Ready to Evolve"));
+
+    // All 18 PokemonType variants produce non-empty Working & TaskDone lines
+    let all_types = [
+        PokemonType::Normal,
+        PokemonType::Fire,
+        PokemonType::Water,
+        PokemonType::Electric,
+        PokemonType::Grass,
+        PokemonType::Ice,
+        PokemonType::Fighting,
+        PokemonType::Poison,
+        PokemonType::Ground,
+        PokemonType::Flying,
+        PokemonType::Psychic,
+        PokemonType::Bug,
+        PokemonType::Rock,
+        PokemonType::Ghost,
+        PokemonType::Dragon,
+        PokemonType::Dark,
+        PokemonType::Steel,
+        PokemonType::Fairy,
+    ];
+    for ty in all_types {
+        assert!(!pick_speech(SpeechEvent::Working, Some(ty), 0).is_empty());
+        assert!(!pick_speech(SpeechEvent::TaskDone { exp: 20, coins: 40 }, Some(ty), 0).is_empty());
+    }
+
+    // Speech bubble positioning: sits above pet normally, flips below when pet is at top edge
+    let screen = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1440.0, 900.0));
+    let bubble_sz = Vec2::new(220.0, 56.0);
+    let pet_mid = Rect::from_min_size(Pos2::new(600.0, 400.0), Vec2::new(158.0, 174.0));
+    let (pos_above, tail_bottom) = position_speech_bubble(pet_mid, bubble_sz, screen);
+    assert!(tail_bottom);
+    assert!(pos_above.y < pet_mid.top());
+
+    let pet_top = Rect::from_min_size(Pos2::new(600.0, 12.0), Vec2::new(158.0, 174.0));
+    let (pos_below, tail_bottom_top) = position_speech_bubble(pet_top, bubble_sz, screen);
+    assert!(!tail_bottom_top);
+    assert!(pos_below.y >= pet_top.bottom());
 }

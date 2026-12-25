@@ -2,7 +2,7 @@ use crate::config::AppConfig;
 use crate::db::Store;
 use crate::db::models::TrainerSnapshot;
 use crate::game::GameEngine;
-use crate::game::shop::SHOP_CATALOG;
+use crate::game::shop::{SHOP_CATALOG, format_coins, format_price};
 use crate::ui::{EXP_CYAN, GB_GOLD, HP_GREEN, MUTED, POKE_RED, SOFT_WHITE, TerminalGuard};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
@@ -35,7 +35,10 @@ impl MartViewState {
             .borders(Borders::ALL)
             .border_style(Style::default().fg(EXP_CYAN))
             .title(Span::styled(
-                format!(" POKEMART — Balance: {} PokeCoins ", snap.profile.pokecoins),
+                format!(
+                    " POKEMART — Balance: {} PokeCoins ",
+                    format_coins(snap.profile.pokecoins)
+                ),
                 Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
             ));
         let inner = outer.inner(area);
@@ -57,7 +60,7 @@ impl MartViewState {
                         Style::default().fg(SOFT_WHITE).add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!("{:>4}P  ", item.price),
+                        format!("{:>6}  ", format_price(item.price)),
                         Style::default().fg(if afford { GB_GOLD } else { POKE_RED }),
                     ),
                     Span::styled(
@@ -132,7 +135,11 @@ impl MartViewState {
                 if let Some(item) = SHOP_CATALOG.get(self.selected) {
                     match GameEngine::buy_item(store, item.key, 1) {
                         Ok(rem) => {
-                            self.message = Some(format!("Bought 1x {}! ({rem}P left)", item.name));
+                            self.message = Some(format!(
+                                "Bought 1x {}! ({} left)",
+                                item.name,
+                                format_price(rem)
+                            ));
                             return (false, true);
                         }
                         Err(e) => self.message = Some(e.to_string()),
@@ -143,7 +150,11 @@ impl MartViewState {
                 if let Some(item) = SHOP_CATALOG.get(self.selected) {
                     match GameEngine::buy_item(store, item.key, 5) {
                         Ok(rem) => {
-                            self.message = Some(format!("Bought 5x {}! ({rem}P left)", item.name));
+                            self.message = Some(format!(
+                                "Bought 5x {}! ({} left)",
+                                item.name,
+                                format_price(rem)
+                            ));
                             return (false, true);
                         }
                         Err(e) => self.message = Some(e.to_string()),

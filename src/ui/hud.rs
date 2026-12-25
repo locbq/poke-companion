@@ -1,6 +1,8 @@
 use crate::data::Pokedex;
 use crate::db::models::TrainerSnapshot;
+use crate::game::encounter::{format_countdown, wild_remaining_secs};
 use crate::game::evolution::all_ready_evolutions;
+use crate::game::shop::format_price;
 use crate::game::{exp_progress_in_level, streak_multiplier};
 use crate::signals::CompanionMood;
 use crate::ui::animations::{CatchAnimation, EvolutionAnimation};
@@ -201,7 +203,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>)
             Span::styled(format!("({streak_mult:.2}x)"), Style::default().fg(MUTED)),
             Span::raw("  "),
             Span::styled(
-                format!("{}P", p.pokecoins),
+                format_price(p.pokecoins),
                 Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
             ),
         ]),
@@ -303,6 +305,15 @@ fn render_wild_box(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>) {
             .map(|s| s.name.as_str())
             .unwrap_or("Wild Pokemon");
         let shiny = if wild.is_shiny { "★ SHINY " } else { "" };
+        let timer = wild_remaining_secs(wild, state.pokedex)
+            .map(|s| {
+                if s <= 0 {
+                    " (0s)".to_string()
+                } else {
+                    format!(" ({})", format_countdown(s))
+                }
+            })
+            .unwrap_or_default();
         let hint = if state.hud_focused {
             "[c] Throw Ball  [r] Run"
         } else {
@@ -316,7 +327,7 @@ fn render_wild_box(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>) {
                         .fg(if wild.is_shiny { SHINY_GOLD } else { SOFT_WHITE })
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!(" Lv.{}", wild.level), Style::default().fg(EXP_CYAN)),
+                Span::styled(format!(" Lv.{}{timer}", wild.level), Style::default().fg(EXP_CYAN)),
             ]),
             Line::from(Span::styled(hint, Style::default().fg(MUTED))),
         ])
@@ -376,9 +387,9 @@ pub fn render_bar(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>) {
         ),
         Span::styled(
             format!(
-                "│ {}d │ {}P │ Dex {}/{} ",
+                "│ {}d │ {} │ Dex {}/{} ",
                 state.snapshot.profile.streak_days,
-                state.snapshot.profile.pokecoins,
+                format_price(state.snapshot.profile.pokecoins),
                 state.snapshot.caught_species_count(),
                 state.pokedex.count()
             ),

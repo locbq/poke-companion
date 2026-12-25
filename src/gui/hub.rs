@@ -4,7 +4,7 @@ use crate::data::packs::{GENERATIONS, is_pack_cached};
 use crate::data::species::pretty_item_key;
 use crate::db::models::TrainerSnapshot;
 use crate::game::evolution::all_ready_evolutions;
-use crate::game::shop::SHOP_CATALOG;
+use crate::game::shop::{SHOP_CATALOG, format_coins, format_price};
 use crate::game::{exp_progress_in_level, streak_multiplier};
 use crate::gui::GuiAction;
 use crate::gui::pet_viewport::{draw_evolve_button, draw_status_dot, draw_type_pill};
@@ -132,9 +132,9 @@ pub fn render_trainer_hub_viewport(
                         let p = &snapshot.profile;
                         ui.label(
                             RichText::new(format!(
-                                "Trainer {}   •   {}P   •   Streak {}d ({:.2}x)   •   Dex {}/{}",
+                                "Trainer {}   •   {}   •   Streak {}d ({:.2}x)   •   Dex {}/{}",
                                 p.name,
-                                p.pokecoins,
+                                format_price(p.pokecoins),
                                 p.streak_days,
                                 streak_multiplier(p.streak_days),
                                 snapshot.caught_species_count(),
@@ -1133,7 +1133,7 @@ fn render_mart_tab(
     let coins = snapshot.profile.pokecoins;
     ui.horizontal_wrapped(|ui| {
         ui.label(
-            RichText::new(format!("PokéMart Balance: {coins} PokeCoins"))
+            RichText::new(format!("PokéMart Balance: {} PokeCoins", format_coins(coins)))
                 .size(16.0)
                 .strong()
                 .color(Color32::from_rgb(255, 214, 74)),
@@ -1188,7 +1188,7 @@ fn render_mart_tab(
                                                 .color(Color32::from_rgb(242, 246, 255)),
                                         );
                                         ui.label(
-                                            RichText::new(format!("{}P", item.price))
+                                            RichText::new(format_price(item.price))
                                                 .size(13.0)
                                                 .strong()
                                                 .color(Color32::from_rgb(255, 214, 74)),
@@ -1521,6 +1521,14 @@ fn render_settings_tab(
                             }
                             if ui.small_button("Test Chime").clicked() {
                                 actions.push(GuiAction::TestChime);
+                            }
+                            ui.add_space(16.0);
+                            let mut speech = config.hud.pet_speech;
+                            if ui
+                                .checkbox(&mut speech, "Pet Speech Bubbles")
+                                .changed()
+                            {
+                                actions.push(GuiAction::TogglePetSpeech);
                             }
                             ui.add_space(16.0);
                             let mut roam = config.hud.gentle_roam;

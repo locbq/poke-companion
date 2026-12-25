@@ -1,6 +1,7 @@
 use crate::config::AppConfig;
 use crate::data::Pokedex;
 use crate::db::models::TrainerSnapshot;
+use crate::game::shop::format_price;
 use crate::game::{exp_progress_in_level, streak_multiplier};
 
 /// Renders a clean, sprite-free ANSI Trainer Card for terminal stdout (`poke card`).
@@ -69,9 +70,9 @@ pub fn render_trainer_card_ansi(
             snap.shiny_species_count()
         ),
         format!(
-            "Box     : {} Pokemon   PokeCoins: \x1b[1;33m{}P\x1b[0m",
+            "Box     : {} Pokemon   PokeCoins: \x1b[1;33m{}\x1b[0m",
             snap.box_pokemon.len(),
-            p.pokecoins
+            format_price(p.pokecoins)
         ),
         format!(
             "Streak  : {} days (best {}d, {:.2}x XP)",

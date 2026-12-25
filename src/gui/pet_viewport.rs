@@ -2,8 +2,11 @@ use crate::config::{AppConfig, AppPaths, PacingPreset};
 use crate::data::Pokedex;
 use crate::data::species::{PokemonType, pretty_item_key};
 use crate::db::models::TrainerSnapshot;
-use crate::game::encounter::CatchOutcome;
+use crate::game::encounter::{
+    CatchOutcome, format_countdown, wild_remaining_secs,
+};
 use crate::game::evolution::all_ready_evolutions;
+use crate::game::shop::{QUICK_BUY_KEYS, find_shop_item, format_price};
 use crate::game::{exp_progress_in_level, streak_multiplier};
 use crate::gui::ceremony::draw_sparkle_star;
 use crate::gui::hub::HubTab;
@@ -96,6 +99,203 @@ pub fn position_context_menu(pet_rect: Rect, menu_size: Vec2, screen: Rect) -> P
     let max_y = (screen.bottom() - menu_size.y - margin).max(screen.top() + margin);
     let y = pet_rect.top().clamp(screen.top() + margin, max_y);
     Pos2::new(x, y)
+}
+
+/// Computes the multi-monitor-safe position for the Floating Comic Speech Bubble right above
+/// (or below if near the top edge) `pet_rect`, clamped strictly inside `screen`.
+/// Returns `(bubble_top_left, tail_at_bottom)`.
+pub fn position_speech_bubble(pet_rect: Rect, bubble_size: Vec2, screen: Rect) -> (Pos2, bool) {
+    let margin = 10.0;
+    let max_x = (screen.right() - bubble_size.x - margin).max(screen.left() + margin);
+    let x = (pet_rect.center().x - bubble_size.x * 0.5).clamp(screen.left() + margin, max_x);
+
+    let above_y = pet_rect.top() - bubble_size.y - 2.0;
+    let max_y = (screen.bottom() - bubble_size.y - margin).max(screen.top() + margin);
+    if above_y >= screen.top() + margin {
+        (Pos2::new(x, above_y), true)
+    } else {
+        let below_y = (pet_rect.bottom() + 2.0).clamp(screen.top() + margin, max_y);
+        (Pos2::new(x, below_y), false)
+    }
+}
+
+/// Renders a dedicated transparent, click-through comic-style speech bubble viewport above the pet.
+/// Never clips on Small/Medium pet sizes and automatically flips below near the top screen edge.
+pub fn render_speech_bubble(
+    root_ctx: &egui::Context,
+    rctx: &PetRenderCtx<'_>,
+    pet_outer_rect: Rect,
+) {
+    let Some((toast_txt, age)) = rctx.toast else {
+        return;
+    };
+    if !rctx.pet_visible {
+        return;
+    }
+
+    let lifetime = 4.6_f32;
+    let alpha = if age < 0.15 {
+        (age / 0.15).clamp(0.0, 1.0)
+    } else if age > lifetime - 0.7 {
+        ((lifetime - age) / 0.7).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if alpha <= 0.02 {
+        return;
+    }
+
+    let font_id = FontId::proportional(12.0);
+    let max_text_w = 212.0_f32;
+    let text_sz = root_ctx.fonts(|fonts| {
+        let galley = fonts.layout(
+            toast_txt.to_string(),
+            font_id.clone(),
+            Color32::WHITE,
+            max_text_w,
+        );
+        galley.size()
+    });
+
+    let tail_h = 8.0_f32;
+    let pad_x = 13.0_f32;
+    let pad_y = 8.0_f32;
+    let outer_pad = 3.0_f32;
+    let box_w = (text_sz.x + pad_x * 2.0).clamp(92.0, max_text_w + pad_x * 2.0);
+    let box_h = (text_sz.y + pad_y * 2.0).clamp(28.0, 74.0);
+    let vp_sz = Vec2::new(
+        (box_w + outer_pad * 2.0).ceil(),
+        (box_h + tail_h + outer_pad * 2.0).ceil(),
+    );
+
+    let fallback_mon = root_ctx
+        .input(|i| i.viewport().monitor_size)
+        .unwrap_or(Vec2::new(1440.0, 900.0));
+    let screen = screen_bounds_for_point(pet_outer_rect.center(), fallback_mon);
+    let (bubble_pos, tail_at_bottom) = position_speech_bubble(pet_outer_rect, vp_sz, screen);
+
+    let is_gold = toast_txt.contains('★');
+    let accent = if is_gold {
+        (255u8, 214u8, 74u8)
+    } else {
+        rctx.snapshot
+            .active_partner
+            .as_ref()
+            .and_then(|p| rctx.pokedex.get(p.species_id))
+            .map(|s| s.primary_type().rgb())
+            .unwrap_or((92, 220, 240))
+    };
+
+    let builder = egui::ViewportBuilder::default()
+        .with_title("Pet Speech")
+        .with_inner_size(vp_sz)
+        .with_position(bubble_pos)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top()
+        .with_resizable(false)
+        .with_taskbar(false)
+        .with_mouse_passthrough(true);
+
+    let txt_owned = toast_txt.to_string();
+    let pet_cx = pet_outer_rect.center().x;
+
+    root_ctx.show_viewport_immediate(
+        egui::ViewportId::from_hash_of("poke_pet_speech"),
+        builder,
+        |ctx, _class| {
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(bubble_pos));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vp_sz));
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    let full = ui.max_rect();
+                    let painter = ui.painter();
+
+                    let box_rect = if tail_at_bottom {
+                        Rect::from_min_max(
+                            Pos2::new(full.left() + outer_pad, full.top() + outer_pad),
+                            Pos2::new(
+                                full.right() - outer_pad,
+                                full.bottom() - outer_pad - tail_h,
+                            ),
+                        )
+                    } else {
+                        Rect::from_min_max(
+                            Pos2::new(
+                                full.left() + outer_pad,
+                                full.top() + outer_pad + tail_h,
+                            ),
+                            Pos2::new(full.right() - outer_pad, full.bottom() - outer_pad),
+                        )
+                    };
+
+                    let fill_col =
+                        Color32::from_rgba_unmultiplied(18, 24, 38, (242.0 * alpha) as u8);
+                    let border_col = Color32::from_rgba_unmultiplied(
+                        accent.0,
+                        accent.1,
+                        accent.2,
+                        (220.0 * alpha) as u8,
+                    );
+                    let text_col = if is_gold {
+                        Color32::from_rgba_unmultiplied(255, 234, 138, (255.0 * alpha) as u8)
+                    } else {
+                        Color32::from_rgba_unmultiplied(238, 244, 255, (255.0 * alpha) as u8)
+                    };
+
+                    // Speech pointer triangle aimed at the pet center
+                    let local_cx = (pet_cx - bubble_pos.x)
+                        .clamp(box_rect.left() + 18.0, box_rect.right() - 18.0);
+                    let (p_left, p_right, p_tip) = if tail_at_bottom {
+                        (
+                            Pos2::new(local_cx - 6.0, box_rect.bottom() - 1.5),
+                            Pos2::new(local_cx + 6.0, box_rect.bottom() - 1.5),
+                            Pos2::new(local_cx, box_rect.bottom() + tail_h - 1.0),
+                        )
+                    } else {
+                        (
+                            Pos2::new(local_cx - 6.0, box_rect.top() + 1.5),
+                            Pos2::new(local_cx + 6.0, box_rect.top() + 1.5),
+                            Pos2::new(local_cx, box_rect.top() - tail_h + 1.0),
+                        )
+                    };
+
+                    painter.rect_filled(box_rect, CornerRadius::same(13), fill_col);
+                    painter.rect_stroke(
+                        box_rect,
+                        CornerRadius::same(13),
+                        Stroke::new(1.3, border_col),
+                        StrokeKind::Inside,
+                    );
+
+                    // Draw tail fill on top of seam, plus its two outer stroke edges
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![p_left, p_right, p_tip],
+                        fill_col,
+                        Stroke::NONE,
+                    ));
+                    painter.line_segment([p_left, p_tip], Stroke::new(1.3, border_col));
+                    painter.line_segment([p_right, p_tip], Stroke::new(1.3, border_col));
+
+                    // Centered wrapped text inside the comic bubble
+                    let text_rect = box_rect.shrink2(Vec2::new(pad_x - 2.0, pad_y - 2.0));
+                    let galley = ui.fonts(|fonts| {
+                        fonts.layout(
+                            txt_owned.clone(),
+                            font_id.clone(),
+                            text_col,
+                            text_rect.width().max(40.0),
+                        )
+                    });
+                    let pos = Pos2::new(
+                        text_rect.center().x - galley.size().x * 0.5,
+                        text_rect.center().y - galley.size().y * 0.5,
+                    );
+                    painter.galley(pos, galley, text_col);
+                });
+        },
+    );
 }
 
 pub fn pet_window_size(pet_size: &str) -> Vec2 {
@@ -201,41 +401,9 @@ pub fn render_floating_pet(
             let ready_evos =
                 all_ready_evolutions(partner, rctx.pokedex, &rctx.snapshot.inventory);
 
-            // 1. Speech-bubble toast OR Legends Z-A glowing `↑ Evolve` pill at top
+            // 1. Legends Z-A glowing `↑ Evolve` pill at top (speech bubbles float in dedicated viewport above)
             let top_y = full.top() + 18.0;
-            if let Some((toast_txt, age)) = rctx.toast {
-                let alpha = if age > 3.1 {
-                    ((3.8 - age) / 0.7).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
-                let pill_w = (toast_txt.len() as f32 * 6.8 + 20.0).clamp(72.0, full.width() - 6.0);
-                let toast_rect = Rect::from_center_size(
-                    Pos2::new(full.center().x, top_y),
-                    Vec2::new(pill_w, 24.0),
-                );
-                painter.rect_filled(
-                    toast_rect,
-                    CornerRadius::same(12),
-                    Color32::from_rgba_unmultiplied(18, 24, 38, (238.0 * alpha) as u8),
-                );
-                painter.rect_stroke(
-                    toast_rect,
-                    CornerRadius::same(12),
-                    Stroke::new(
-                        1.2,
-                        Color32::from_rgba_unmultiplied(255, 214, 74, (220.0 * alpha) as u8),
-                    ),
-                    StrokeKind::Inside,
-                );
-                painter.text(
-                    toast_rect.center(),
-                    Align2::CENTER_CENTER,
-                    toast_txt,
-                    FontId::proportional(11.0),
-                    Color32::from_rgba_unmultiplied(255, 232, 130, (255.0 * alpha) as u8),
-                );
-            } else if !ready_evos.is_empty() {
+            if !ready_evos.is_empty() {
                 let pulse = 0.5 + 0.5 * (t * 4.2).sin();
                 let bob = (t * 3.6).sin() * 1.8;
                 let pill_center = Pos2::new(full.center().x, top_y + bob);
@@ -543,7 +711,7 @@ pub fn render_context_menu_viewport(
     }
 
     let menu_w = 240.0;
-    let menu_h = (404.0 + extra_rows as f32 * 27.0).min(580.0);
+    let menu_h = (428.0 + extra_rows as f32 * 27.0).min(604.0);
 
     let fallback_mon = root_ctx
         .input(|i| i.viewport().monitor_size)
@@ -696,17 +864,25 @@ pub fn render_context_menu_viewport(
                                     };
                                 }
                                 if qb_open {
-                                    for (key, lbl) in [
-                                        ("poke_ball", "   Poke Ball — 50P"),
-                                        ("great_ball", "   Great Ball — 120P"),
-                                        ("ultra_ball", "   Ultra Ball — 240P"),
-                                    ] {
-                                        if menu_row_button(ui, row_w, lbl, Color32::from_rgb(184, 198, 224)) {
-                                            actions.push(GuiAction::BuyItem {
-                                                key: key.to_string(),
-                                                qty: 1,
-                                            });
-                                            close_menu = true;
+                                    for &key in QUICK_BUY_KEYS {
+                                        if let Some(item) = find_shop_item(key) {
+                                            let lbl = format!(
+                                                "   {} — {}",
+                                                item.name,
+                                                format_price(item.price)
+                                            );
+                                            if menu_row_button(
+                                                ui,
+                                                row_w,
+                                                &lbl,
+                                                Color32::from_rgb(184, 198, 224),
+                                            ) {
+                                                actions.push(GuiAction::BuyItem {
+                                                    key: item.key.to_string(),
+                                                    qty: 1,
+                                                });
+                                                close_menu = true;
+                                            }
                                         }
                                     }
                                     if menu_row_button(ui, row_w, "   Open Full PokeMart...", Color32::from_rgb(92, 222, 242)) {
@@ -781,6 +957,10 @@ pub fn render_context_menu_viewport(
 
                                 // Clean native checkboxes (no missing Unicode checkmark glyphs!)
                                 ui.add_space(2.0);
+                                let mut speech = rctx.config.hud.pet_speech;
+                                if ui.checkbox(&mut speech, "Pet Speech").changed() {
+                                    actions.push(GuiAction::TogglePetSpeech);
+                                }
                                 let mut roam = rctx.config.hud.gentle_roam;
                                 if ui.checkbox(&mut roam, "Gentle Roam").changed() {
                                     actions.push(GuiAction::ToggleGentleRoam);
@@ -875,7 +1055,7 @@ pub fn render_hover_card(
         } else {
             0.0
         }
-        + if has_wild { 108.0 } else { 0.0 };
+        + if has_wild { 126.0 } else { 0.0 };
 
     let fallback_mon = root_ctx
         .input(|i| i.viewport().monitor_size)
@@ -1069,7 +1249,7 @@ pub fn render_hover_card(
                                 .color(Color32::from_rgb(255, 162, 86)),
                             );
                             ui.label(
-                                RichText::new(format!("• {}P", p.pokecoins))
+                                RichText::new(format!("• {}", format_price(p.pokecoins)))
                                     .size(11.5)
                                     .strong()
                                     .color(Color32::from_rgb(255, 214, 74)),
@@ -1142,14 +1322,40 @@ pub fn render_hover_card(
                                                 .strong()
                                                 .color(Color32::from_rgb(255, 220, 96)),
                                             );
+                                            let rem = wild_remaining_secs(wild, rctx.pokedex);
+                                            let expired = rem.is_some_and(|s| s <= 0);
+                                            if let Some(secs) = rem {
+                                                let (timer_txt, timer_col) = if secs <= 0 {
+                                                    (
+                                                        "0s — Fleeing...".to_string(),
+                                                        Color32::from_rgb(245, 126, 112),
+                                                    )
+                                                } else if secs < 60 {
+                                                    (
+                                                        format!("Flees in {}", format_countdown(secs)),
+                                                        Color32::from_rgb(255, 178, 86),
+                                                    )
+                                                } else {
+                                                    (
+                                                        format!("Flees in {}", format_countdown(secs)),
+                                                        Color32::from_rgb(154, 170, 198),
+                                                    )
+                                                };
+                                                ui.label(
+                                                    RichText::new(timer_txt)
+                                                        .size(10.5)
+                                                        .color(timer_col),
+                                                );
+                                            }
                                             ui.add_space(3.0);
                                             ui.horizontal_wrapped(|ui| {
+                                                let throw_ok = !expired && rctx.catch_anim.is_none();
                                                 let pb = rctx.snapshot.item_qty("poke_ball");
                                                 let gb = rctx.snapshot.item_qty("great_ball");
                                                 let ub = rctx.snapshot.item_qty("ultra_ball");
                                                 if ui
                                                     .add_enabled(
-                                                        pb > 0,
+                                                        throw_ok && pb > 0,
                                                         egui::Button::new(format!("Poke ({pb})"))
                                                             .small(),
                                                     )
@@ -1161,7 +1367,7 @@ pub fn render_hover_card(
                                                 }
                                                 if ui
                                                     .add_enabled(
-                                                        gb > 0,
+                                                        throw_ok && gb > 0,
                                                         egui::Button::new(format!("Great ({gb})"))
                                                             .small(),
                                                     )
@@ -1173,7 +1379,7 @@ pub fn render_hover_card(
                                                 }
                                                 if ui
                                                     .add_enabled(
-                                                        ub > 0,
+                                                        throw_ok && ub > 0,
                                                         egui::Button::new(format!("Ultra ({ub})"))
                                                             .small(),
                                                     )
@@ -1183,7 +1389,13 @@ pub fn render_hover_card(
                                                         "ultra_ball".into(),
                                                     ));
                                                 }
-                                                if ui.small_button("Run").clicked() {
+                                                if ui
+                                                    .add_enabled(
+                                                        rctx.catch_anim.is_none(),
+                                                        egui::Button::new("Run").small(),
+                                                    )
+                                                    .clicked()
+                                                {
                                                     actions.push(GuiAction::DismissWild);
                                                 }
                                             });

@@ -111,7 +111,7 @@ mod imp {
                 let is_hub = title == "Poke Companion — Trainer Hub";
                 let overlay_level = match title.as_str() {
                     "Poke Companion" => Some(NSPopUpMenuWindowLevel - 2),
-                    "Partner Stats" => Some(NSPopUpMenuWindowLevel - 1),
+                    "Partner Stats" | "Pet Speech" => Some(NSPopUpMenuWindowLevel - 1),
                     "Poke Menu" | "Evolution Ceremony" => Some(NSPopUpMenuWindowLevel),
                     _ => None,
                 };
@@ -151,12 +151,16 @@ mod imp {
                     | NSWindowCollectionBehavior::Stationary
                     | NSWindowCollectionBehavior::IgnoresCycle;
 
+                let is_borderless_no_shadow =
+                    title == "Poke Companion" || title == "Pet Speech";
+                let is_click_through = title == "Pet Speech";
                 let cur_behavior = win.collectionBehavior();
                 let needs_flags = !cur_behavior.contains(desired_behavior)
                     || cur_behavior.contains(NSWindowCollectionBehavior::FullScreenPrimary)
                     || win.level() != desired_level
                     || win.hidesOnDeactivate()
-                    || (title == "Poke Companion" && win.hasShadow());
+                    || (is_borderless_no_shadow && win.hasShadow())
+                    || (is_click_through && !win.ignoresMouseEvents());
                 let first_time_visible = is_visible && !self.bound_visible.contains(&ptr);
 
                 if needs_flags || first_time_visible {
@@ -167,8 +171,11 @@ mod imp {
                     win.setHidesOnDeactivate(false);
                     win.setCollectionBehavior(desired_behavior);
                     win.setLevel(desired_level);
-                    if title == "Poke Companion" {
+                    if is_borderless_no_shadow {
                         win.setHasShadow(false);
+                    }
+                    if is_click_through {
+                        win.setIgnoresMouseEvents(true);
                     }
                     if is_visible {
                         win.orderFrontRegardless();

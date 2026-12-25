@@ -94,7 +94,25 @@ impl Store {
         set_meta_if_absent(&tx, "schema_version", "1")?;
         set_meta_if_absent(&tx, "revision", "1")?;
         set_meta_if_absent(&tx, "trainer_name", default_trainer_name)?;
-        set_meta_if_absent(&tx, "pokecoins", "100")?;
+
+        // Classic 5x economy scale migration:
+        // - Brand-new saves start with 500P and mark `economy_v2_scaled = "1"`.
+        // - Existing v1 saves have their saved `pokecoins` multiplied by 5 exactly once.
+        let existing_coins = get_meta(&tx, "pokecoins")?;
+        let already_scaled = get_meta(&tx, "economy_v2_scaled")?.is_some();
+        match existing_coins {
+            None => {
+                set_meta(&tx, "pokecoins", "500")?;
+                set_meta(&tx, "economy_v2_scaled", "1")?;
+            }
+            Some(raw) if !already_scaled => {
+                let scaled = raw.parse::<i64>().unwrap_or(100).saturating_mul(5);
+                set_meta(&tx, "pokecoins", &scaled.to_string())?;
+                set_meta(&tx, "economy_v2_scaled", "1")?;
+            }
+            Some(_) => {}
+        }
+
         set_meta_if_absent(&tx, "streak_days", "0")?;
         set_meta_if_absent(&tx, "best_streak", "0")?;
         set_meta_if_absent(&tx, "total_tasks", "0")?;

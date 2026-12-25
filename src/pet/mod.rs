@@ -1,8 +1,11 @@
+pub mod speech;
+
 use crate::audio::{SfxKind, play_sfx};
 use crate::config::{AppConfig, AppPaths};
 use crate::data::Pokedex;
-use crate::data::species::pretty_item_key;
-use crate::game::AwardResult;
+use crate::data::species::{PokemonType, pretty_item_key};
+use crate::game::{AwardResult, TaskSignalKind};
+use crate::pet::speech::{SpeechEvent, random_speech};
 use crate::signals::CompanionMood;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -191,11 +194,13 @@ pub fn read_cli_mood(paths: &AppPaths) -> Option<CliMoodSignal> {
     serde_json::from_str(&raw).ok()
 }
 
-/// Formats an `AwardResult` into a crisp toast string, companion mood, and plays 8-bit SFX.
+/// Formats an `AwardResult` into a crisp speech-bubble string, companion mood, and plays 8-bit SFX.
 /// Evolutions are Legends-style manual: crossing an evolution level alerts the trainer
 /// without ever auto-evolving.
-pub fn toast_from_award(
+pub fn speech_from_award(
     res: &AwardResult,
+    kind: Option<TaskSignalKind>,
+    partner_type: Option<PokemonType>,
     pokedex: &Pokedex,
     config: &AppConfig,
 ) -> (Option<String>, CompanionMood) {
@@ -205,20 +210,33 @@ pub fn toast_from_award(
     if res.pending_evolution.is_some() {
         play_sfx(&config.audio, SfxKind::LevelUp);
         mood = CompanionMood::Celebrating;
-        toast = Some(format!("★ Lv.{}! Ready to Evolve!", res.new_level));
+        toast = Some(random_speech(
+            SpeechEvent::EvolveReady {
+                level: res.new_level,
+            },
+            partner_type,
+        ));
     } else if res.leveled_up {
         play_sfx(&config.audio, SfxKind::LevelUp);
         mood = CompanionMood::Celebrating;
-        toast = Some(format!("★ LEVEL UP! Lv.{}!", res.new_level));
+        toast = Some(random_speech(
+            SpeechEvent::LevelUp {
+                level: res.new_level,
+            },
+            partner_type,
+        ));
     } else if let Some(ref wild) = res.spawned_encounter {
         play_sfx(&config.audio, SfxKind::Encounter);
         let wname = pokedex
             .get(wild.species_id)
             .map(|s| s.name.as_str())
             .unwrap_or("Pokemon");
-        toast = Some(format!(
-            "Wild {}{wname} appeared!",
-            if wild.is_shiny { "★SHINY " } else { "" }
+        toast = Some(random_speech(
+            SpeechEvent::WildSpawn {
+                name: wname,
+                is_shiny: wild.is_shiny,
+            },
+            partner_type,
         ));
     } else if !res.dropped_items.is_empty() {
         let drops: Vec<String> = res
@@ -226,14 +244,47 @@ pub fn toast_from_award(
             .iter()
             .map(|(k, q)| format!("{q}x {}", pretty_item_key(k)))
             .collect();
-        toast = Some(format!("Drop: {}!", drops.join(", ")));
+        let label = drops.join(", ");
+        toast = Some(random_speech(SpeechEvent::ItemDrop { label: &label }, partner_type));
         mood = CompanionMood::Celebrating;
+    } else if matches!(kind, Some(TaskSignalKind::GitCommit)) {
+        mood = CompanionMood::Celebrating;
+        toast = Some(random_speech(
+            SpeechEvent::GitCommit {
+                exp: res.exp_gained,
+                coins: res.coins_gained,
+            },
+            partner_type,
+        ));
+    } else if matches!(kind, Some(TaskSignalKind::ToolBurst)) {
+        mood = CompanionMood::Thinking;
+        toast = Some(random_speech(SpeechEvent::Working, partner_type));
     } else if res.exp_gained >= 15 {
         mood = CompanionMood::Celebrating;
-        toast = Some(format!("+{} XP  (+{}P)", res.exp_gained, res.coins_gained));
+        toast = Some(random_speech(
+            SpeechEvent::TaskDone {
+                exp: res.exp_gained,
+                coins: res.coins_gained,
+            },
+            partner_type,
+        ));
+    } else if let Some(ref fled_name) = res.fled_encounter_name {
+        toast = Some(random_speech(
+            SpeechEvent::WildFled { name: fled_name },
+            partner_type,
+        ));
     }
 
     (toast, mood)
+}
+
+/// Backward-compatible helper wrapping `speech_from_award` for CLI/hooks/tests.
+pub fn toast_from_award(
+    res: &AwardResult,
+    pokedex: &Pokedex,
+    config: &AppConfig,
+) -> (Option<String>, CompanionMood) {
+    speech_from_award(res, None, None, pokedex, config)
 }
 
 /// Registers an active wrapped CLI session PID so status commands and the GUI know how many

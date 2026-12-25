@@ -5,6 +5,8 @@ use crate::data::species::pretty_item_key;
 use crate::db::Store;
 use crate::game::GameEngine;
 use crate::game::evolution::all_ready_evolutions;
+use crate::game::shop::format_price;
+use crate::pet::speech::{SpeechEvent, random_speech};
 use crate::pet::{self, SessionLease};
 use crate::pty::emulator::{TerminalEmulator, TerminalPaneWidget};
 use crate::pty::{
@@ -272,7 +274,13 @@ fn handle_floating_signal(
         return;
     }
 
-    let (toast, mood) = pet::toast_from_award(&res, pokedex, config);
+    let ptype = store
+        .load_snapshot()
+        .ok()
+        .and_then(|s| s.active_partner)
+        .and_then(|p| pokedex.get(p.species_id))
+        .map(|s| s.primary_type());
+    let (toast, mood) = pet::speech_from_award(&res, Some(sig.kind), ptype, pokedex, config);
     if mood == CompanionMood::Celebrating {
         detector.trigger_celebration(5);
     }
@@ -399,9 +407,24 @@ pub fn run_wrapped_session(
             toast = None;
         }
 
-        // 4. Multi-tab live sync via SQLite WAL revision check (~200ms)
+        // 4. Multi-tab live sync via SQLite WAL revision check (~200ms) + wild encounter timeout
         if last_db_poll.elapsed() >= Duration::from_millis(200) {
             last_db_poll = Instant::now();
+            if catch_anim.is_none()
+                && let Ok(Some((_, fled_name, _))) =
+                    GameEngine::expire_wild_encounter_if_needed(store, pokedex)
+            {
+                let ptype = snapshot
+                    .active_partner
+                    .as_ref()
+                    .and_then(|p| pokedex.get(p.species_id))
+                    .map(|s| s.primary_type());
+                set_toast(
+                    &mut toast,
+                    random_speech(SpeechEvent::WildFled { name: &fled_name }, ptype),
+                    5,
+                );
+            }
             if let Ok(rev) = store.revision()
                 && rev != known_revision
                 && let Ok(fresh) = store.load_snapshot()
@@ -959,8 +982,10 @@ fn handle_signal(
         set_toast(
             toast,
             format!(
-                "+{} XP (+{}P) {}",
-                res.exp_gained, res.coins_gained, sig.summary
+                "+{} XP (+{}) {}",
+                res.exp_gained,
+                format_price(res.coins_gained),
+                sig.summary
             ),
             4,
         );
