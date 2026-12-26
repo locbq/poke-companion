@@ -43,3 +43,11 @@ This release brings new improvements and refinements to **Poke Companion v0.2.4*
 
 ### 🔧 Improvements & Bug Fixes
 - Protect settings files and validate Codex notify payloads (#10) (#15).
+
+## [v0.2.5] — 2026-12-26
+
+This release brings new improvements and refinements to **Poke Companion v0.2.5**.
+
+### 🔧 Improvements & Bug Fixes
+- Clear milestone-dropped link_cable before asserting missing-item rollback (#17).
+- Prevent duplicate evolution rewards and stale save updates with transactional actions (#11) (#16).
