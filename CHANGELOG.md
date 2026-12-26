@@ -72,3 +72,10 @@ This release brings new improvements and refinements to **Poke Companion v0.2.8*
 
 ### 🔧 Improvements & Bug Fixes
 - Align release tags with built source and verify packages before install (#9) (#21).
+
+## [v0.2.9] — 2026-12-26
+
+This release brings new improvements and refinements to **Poke Companion v0.2.9**.
+
+### 🔧 Improvements & Bug Fixes
+- Remove idle polling and use single-instance lock with control channel (#13) (#22).
