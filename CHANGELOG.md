@@ -86,3 +86,10 @@ This release brings new improvements and refinements to **Poke Companion v0.2.10
 
 ### 🔧 Improvements & Bug Fixes
 - Share incremental log tailing, cache connector status, fix git clean tracking and dedup turns (#7) (#23).
+
+## [v0.2.11] — 2026-12-26
+
+This release brings new improvements and refinements to **Poke Companion v0.2.11**.
+
+### 🔧 Improvements & Bug Fixes
+- Add bounded parallel recovery, coalesced chains, versioned manifests and reset guards (#12) (#24).
