@@ -4,10 +4,12 @@ pub mod shop;
 
 use crate::config::{AppConfig, PacingPreset};
 use crate::data::Pokedex;
-use crate::data::species::pretty_item_key;
+use crate::data::species::{EvolutionTrigger, pretty_item_key};
 use crate::db::models::{CaughtPokemon, TrainerSnapshot, WildEncounter};
 use crate::db::{
-    Store, add_inventory, get_meta, log_activity, mark_pokedex, now_iso, set_meta,
+    Store, add_inventory, consume_inventory_item_tx, count_caught_species_tx, count_pokemon_tx,
+    get_meta, load_active_partner_tx, load_pokemon_by_id_tx, load_wild_encounter_tx, log_activity,
+    mark_pokedex, next_encounter_id_tx, now_iso, set_meta,
 };
 use anyhow::{Result, bail};
 use chrono::{Local, NaiveDate};
@@ -18,6 +20,31 @@ use evolution::{PendingEvolution, check_level_evolution};
 use rand::Rng;
 use rusqlite::params;
 use shop::{EVOLUTION_DROP_KEYS, find_shop_item, format_coins};
+use std::fmt;
+
+/// Typed error returned when a UI or concurrent caller attempts a game transition whose
+/// preconditions no longer match the committed database state (e.g. replayed evolution,
+/// replaced/expired wild encounter, exhausted ball, or duplicate starter selection).
+#[derive(Debug, Clone)]
+pub struct StaleActionError(pub String);
+
+impl StaleActionError {
+    pub fn new(msg: impl Into<String>) -> Self {
+        Self(msg.into())
+    }
+}
+
+impl fmt::Display for StaleActionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StaleActionError {}
+
+pub fn is_stale_action_error(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<StaleActionError>().is_some()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskSignalKind {
@@ -67,6 +94,7 @@ impl TaskSignalKind {
 
 #[derive(Debug, Clone, Default)]
 pub struct AwardResult {
+    pub partner_species_id: Option<u16>,
     pub exp_gained: u64,
     pub coins_gained: i64,
     #[allow(dead_code)]
@@ -118,6 +146,8 @@ pub struct GameEngine;
 
 impl GameEngine {
     /// Creates the trainer's starter partner at classic Lv 5 with starter Poké Balls.
+    /// Guarded inside an immediate write transaction so concurrent starter picks cannot
+    /// create duplicate starters or grant duplicate starter balls.
     pub fn choose_starter(
         store: &mut Store,
         pokedex: &Pokedex,
@@ -138,14 +168,26 @@ impl GameEngine {
         let exp = exp_for_level(level);
         let now = now_iso();
         let today = Local::now().format("%Y-%m-%d").to_string();
+        let cleaned_nick = nickname
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
 
-        let id = store.transact(|tx| {
+        store.transact_if_changed(|tx| {
+            if count_pokemon_tx(tx)? > 0 || get_meta(tx, "active_pokemon_id")?.is_some() {
+                return Ok((
+                    false,
+                    Err(StaleActionError::new("A starter partner has already been chosen.").into()),
+                ));
+            }
+
             tx.execute(
                 "INSERT INTO pokemon (species_id, nickname, level, exp, is_shiny, friendship, everstone, caught_at, caught_via)
                  VALUES (?1, ?2, ?3, ?4, ?5, 35, 0, ?6, 'starter')",
                 params![
                     species_id as i64,
-                    nickname.as_deref().filter(|s| !s.trim().is_empty()),
+                    cleaned_nick.as_deref(),
                     level as i64,
                     exp as i64,
                     if is_shiny { 1 } else { 0 },
@@ -167,17 +209,29 @@ impl GameEngine {
                 0,
                 &format!("Chose {} as starter partner!", species.name),
             )?;
-            Ok(new_id)
-        })?;
 
-        let snap = store.load_snapshot()?;
-        snap.box_pokemon
-            .into_iter()
-            .find(|p| p.id == id)
-            .ok_or_else(|| anyhow::anyhow!("Failed to load newly created starter"))
+            Ok((
+                true,
+                Ok(CaughtPokemon {
+                    id: new_id,
+                    species_id,
+                    nickname: cleaned_nick,
+                    level,
+                    exp,
+                    is_shiny,
+                    friendship: 35,
+                    everstone: false,
+                    caught_at: now,
+                    caught_via: "starter".to_string(),
+                }),
+            ))
+        })?
     }
 
     /// Awards EXP, PokéCoins, streak updates, milestone drops, and wild encounter rolls.
+    /// Acquires `BEGIN IMMEDIATE` before reading the active partner so concurrent writers
+    /// never overwrite each other's EXP, coins, or encounter state, and never materializes
+    /// the full PC box or Pokédex.
     pub fn award_signal(
         store: &mut Store,
         pokedex: &Pokedex,
@@ -189,27 +243,20 @@ impl GameEngine {
         let pacing: PacingPreset = config.gameplay.pacing;
         let today = Local::now().date_naive();
         let today_str = today.format("%Y-%m-%d").to_string();
-
-        let snap_before = store.load_snapshot()?;
-        let Some(ref partner) = snap_before.active_partner else {
-            return Ok(AwardResult::default());
-        };
-        let partner = partner.clone();
-        let caught_count = snap_before.caught_species_count();
-        let existing_wild = snap_before.wild_encounter.clone();
-        let existing_expired = existing_wild
-            .as_ref()
-            .is_some_and(|w| wild_remaining_secs(w, pokedex).is_some_and(|rem| rem <= 0));
-        let has_existing_encounter = existing_wild.is_some() && !existing_expired;
-
         let mut rng = rand::thread_rng();
-        let mut out = AwardResult {
-            old_level: partner.level,
-            new_level: partner.level,
-            ..Default::default()
-        };
 
-        store.transact(|tx| {
+        store.transact_if_changed(|tx| {
+            let Some(partner) = load_active_partner_tx(tx)? else {
+                return Ok((false, AwardResult::default()));
+            };
+
+            let mut out = AwardResult {
+                partner_species_id: Some(partner.species_id),
+                old_level: partner.level,
+                new_level: partner.level,
+                ..Default::default()
+            };
+
             // Update daily streak
             let prev_date_str = get_meta(tx, "last_active_date")?;
             let mut streak = get_meta(tx, "streak_days")?
@@ -279,7 +326,12 @@ impl GameEngine {
 
             tx.execute(
                 "UPDATE pokemon SET exp = ?1, level = ?2, friendship = ?3 WHERE id = ?4",
-                params![new_exp as i64, new_level as i64, new_friendship as i64, partner.id],
+                params![
+                    new_exp as i64,
+                    new_level as i64,
+                    new_friendship as i64,
+                    partner.id
+                ],
             )?;
 
             let cur_coins = get_meta(tx, "pokecoins")?
@@ -323,24 +375,35 @@ impl GameEngine {
                 }
             }
 
-            // Sweep expired unattended wild encounter so it never blocks new spawns
+            // Read live encounter inside the write transaction and sweep if expired
+            let existing_wild = load_wild_encounter_tx(tx)?;
+            let existing_expired = existing_wild
+                .as_ref()
+                .is_some_and(|w| wild_remaining_secs(w, pokedex).is_some_and(|rem| rem <= 0));
+            let has_existing_encounter = existing_wild.is_some() && !existing_expired;
+
             if existing_expired
                 && let Some(ref expired_wild) = existing_wild
             {
-                let expired_name = pokedex
-                    .get(expired_wild.species_id)
-                    .map(|s| s.name.clone())
-                    .unwrap_or_else(|| "Pokemon".to_string());
-                tx.execute("DELETE FROM wild_encounter WHERE id = 1", [])?;
-                log_activity(
-                    tx,
-                    "poke",
-                    "flee",
-                    0,
-                    0,
-                    &format!("Wild {expired_name} wandered off!"),
+                let deleted = tx.execute(
+                    "DELETE FROM wild_encounter WHERE id = 1 AND encounter_id = ?1",
+                    params![expired_wild.encounter_id],
                 )?;
-                out.fled_encounter_name = Some(expired_name);
+                if deleted == 1 {
+                    let expired_name = pokedex
+                        .get(expired_wild.species_id)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| "Pokemon".to_string());
+                    log_activity(
+                        tx,
+                        "poke",
+                        "flee",
+                        0,
+                        0,
+                        &format!("Wild {expired_name} wandered off!"),
+                    )?;
+                    out.fled_encounter_name = Some(expired_name);
+                }
             }
 
             // Milestone counter -> wild Pokemon encounter roll
@@ -351,7 +414,8 @@ impl GameEngine {
 
             if milestone >= 100 && !has_existing_encounter {
                 milestone = milestone.saturating_sub(100);
-                if let Some(wild) = roll_wild_encounter(
+                let caught_count = count_caught_species_tx(tx)?;
+                if let Some(mut wild) = roll_wild_encounter(
                     pokedex,
                     new_level,
                     caught_count,
@@ -359,10 +423,13 @@ impl GameEngine {
                     summary,
                     &mut rng,
                 ) {
+                    let enc_id = next_encounter_id_tx(tx)?;
+                    wild.encounter_id = enc_id;
                     tx.execute(
-                        "INSERT OR REPLACE INTO wild_encounter (id, species_id, level, is_shiny, spawned_at, source_reason)
-                         VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+                        "INSERT OR REPLACE INTO wild_encounter (id, encounter_id, species_id, level, is_shiny, spawned_at, source_reason)
+                         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)",
                         params![
+                            wild.encounter_id,
                             wild.species_id as i64,
                             wild.level as i64,
                             if wild.is_shiny { 1 } else { 0 },
@@ -394,72 +461,136 @@ impl GameEngine {
                 level: new_level,
                 exp: new_exp,
                 friendship: new_friendship,
-                ..partner.clone()
+                ..partner
             };
             if out.leveled_up {
                 out.pending_evolution = check_level_evolution(&updated_mon, pokedex);
             }
 
-            Ok(())
-        })?;
-
-        Ok(out)
+            Ok((true, out))
+        })
     }
 
     /// Applies an approved evolution (level-up, Evolution Stone, or Link Cable).
+    /// Revalidates source species, current level, Everstone policy, legal target, and item
+    /// inside an immediate write transaction using a conditional update matching `id` and
+    /// `from_species_id`. Replaying a stale evolution returns `StaleActionError` and leaves
+    /// balance, species, inventory, activity log, and revision completely unchanged.
     pub fn complete_evolution(
         store: &mut Store,
         pokedex: &Pokedex,
         evo: &PendingEvolution,
     ) -> Result<String> {
-        let to_sp = pokedex
-            .get(evo.to_species_id)
-            .ok_or_else(|| anyhow::anyhow!("Unknown target species #{}", evo.to_species_id))?;
-        let from_name = pokedex
-            .get(evo.from_species_id)
-            .map(|s| s.name.as_str())
-            .unwrap_or("Pokemon");
+        let from_sp = pokedex.get(evo.from_species_id).ok_or_else(|| {
+            StaleActionError::new(format!("Unknown source species #{}", evo.from_species_id))
+        })?;
+        let to_sp = pokedex.get(evo.to_species_id).ok_or_else(|| {
+            StaleActionError::new(format!("Unknown target species #{}", evo.to_species_id))
+        })?;
 
-        store.transact(|tx| {
-            let is_shiny: bool = tx.query_row(
-                "SELECT is_shiny FROM pokemon WHERE id = ?1",
-                params![evo.pokemon_id],
-                |r| Ok(r.get::<_, i64>(0)? != 0),
-            )?;
+        store.transact_if_changed(|tx| {
+            let Some(mon) = load_pokemon_by_id_tx(tx, evo.pokemon_id)? else {
+                return Ok((
+                    false,
+                    Err(StaleActionError::new("Pokemon no longer exists in your Box.").into()),
+                ));
+            };
 
-            if let Some(ref item_key) = evo.consumed_item {
-                let qty: i64 = tx.query_row(
-                    "SELECT COALESCE((SELECT quantity FROM inventory WHERE item_key = ?1), 0)",
-                    params![item_key],
-                    |r| r.get(0),
-                )?;
-                if qty <= 0 {
-                    bail!("You don't have any {}", pretty_item_key(item_key));
-                }
-                add_inventory(tx, item_key, -1)?;
+            if mon.species_id != evo.from_species_id {
+                return Ok((
+                    false,
+                    Err(StaleActionError::new(format!(
+                        "{} has already evolved or changed.",
+                        from_sp.name
+                    ))
+                    .into()),
+                ));
             }
 
-            tx.execute(
-                "UPDATE pokemon SET species_id = ?1 WHERE id = ?2",
-                params![evo.to_species_id as i64, evo.pokemon_id],
+            if mon.everstone {
+                return Ok((
+                    false,
+                    Err(StaleActionError::new(format!(
+                        "{} is holding an Everstone and cannot evolve.",
+                        from_sp.name
+                    ))
+                    .into()),
+                ));
+            }
+
+            let rule_eligible = from_sp.evolutions.iter().any(|rule| {
+                if rule.to != evo.to_species_id {
+                    return false;
+                }
+                match (&evo.consumed_item, &rule.trigger) {
+                    (None, EvolutionTrigger::Level) => {
+                        rule.level.is_some_and(|req| mon.level >= req)
+                    }
+                    (Some(item_key), EvolutionTrigger::Item) => {
+                        rule.item.as_deref() == Some(item_key.as_str())
+                    }
+                    (Some(item_key), EvolutionTrigger::LinkCable) => {
+                        rule.item.as_deref().unwrap_or("link_cable") == item_key.as_str()
+                    }
+                    _ => false,
+                }
+            });
+            if !rule_eligible {
+                return Ok((
+                    false,
+                    Err(StaleActionError::new(format!(
+                        "{} is not eligible to evolve into {}.",
+                        from_sp.name, to_sp.name
+                    ))
+                    .into()),
+                ));
+            }
+
+            let updated = tx.execute(
+                "UPDATE pokemon SET species_id = ?1
+                 WHERE id = ?2 AND species_id = ?3 AND everstone = 0",
+                params![
+                    evo.to_species_id as i64,
+                    evo.pokemon_id,
+                    evo.from_species_id as i64
+                ],
             )?;
-            mark_pokedex(tx, evo.to_species_id, true, is_shiny)?;
+            if updated != 1 {
+                return Ok((
+                    false,
+                    Err(StaleActionError::new(format!(
+                        "{} has already evolved or changed.",
+                        from_sp.name
+                    ))
+                    .into()),
+                ));
+            }
+
+            if let Some(ref item_key) = evo.consumed_item
+                && !consume_inventory_item_tx(tx, item_key, 1)?
+            {
+                // Roll back the pokemon UPDATE by returning an outer Err
+                bail!(StaleActionError::new(format!(
+                    "You don't have any {}",
+                    pretty_item_key(item_key)
+                )));
+            }
+
+            mark_pokedex(tx, evo.to_species_id, true, mon.is_shiny)?;
             log_activity(
                 tx,
                 "poke",
                 "evolve",
                 0,
                 125,
-                &format!("{from_name} evolved into {}!", to_sp.name),
+                &format!("{} evolved into {}!", from_sp.name, to_sp.name),
             )?;
             let cur_coins = get_meta(tx, "pokecoins")?
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
             set_meta(tx, "pokecoins", &(cur_coins + 125).to_string())?;
-            Ok(())
-        })?;
-
-        Ok(to_sp.name.clone())
+            Ok((true, Ok(to_sp.name.clone())))
+        })?
     }
 
     /// Expires the currently active wild encounter if its 8m (or 16m Shiny/Legendary)
@@ -468,20 +599,37 @@ impl GameEngine {
         store: &mut Store,
         pokedex: &Pokedex,
     ) -> Result<Option<(u16, String, bool)>> {
-        let snap = store.load_snapshot()?;
-        let Some(ref wild) = snap.wild_encounter else {
-            return Ok(None);
-        };
-        if wild_remaining_secs(wild, pokedex).is_none_or(|rem| rem > 0) {
-            return Ok(None);
-        }
-        let wild = wild.clone();
-        let name = pokedex
-            .get(wild.species_id)
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| "Pokemon".to_string());
-        store.transact(|tx| {
-            tx.execute("DELETE FROM wild_encounter WHERE id = 1", [])?;
+        Self::expire_wild_encounter_for(store, pokedex, None)
+    }
+
+    /// Expires the wild encounter only if it matches `expected_encounter_id` (when provided)
+    /// and its deadline has elapsed inside an immediate write transaction.
+    pub fn expire_wild_encounter_for(
+        store: &mut Store,
+        pokedex: &Pokedex,
+        expected_encounter_id: Option<i64>,
+    ) -> Result<Option<(u16, String, bool)>> {
+        store.transact_if_changed(|tx| {
+            let Some(wild) = load_wild_encounter_tx(tx)? else {
+                return Ok((false, None));
+            };
+            if expected_encounter_id.is_some_and(|exp| wild.encounter_id != exp) {
+                return Ok((false, None));
+            }
+            if wild_remaining_secs(&wild, pokedex).is_none_or(|rem| rem > 0) {
+                return Ok((false, None));
+            }
+            let deleted = tx.execute(
+                "DELETE FROM wild_encounter WHERE id = 1 AND encounter_id = ?1",
+                params![wild.encounter_id],
+            )?;
+            if deleted != 1 {
+                return Ok((false, None));
+            }
+            let name = pokedex
+                .get(wild.species_id)
+                .map(|s| s.name.clone())
+                .unwrap_or_else(|| "Pokemon".to_string());
             log_activity(
                 tx,
                 "poke",
@@ -490,9 +638,8 @@ impl GameEngine {
                 0,
                 &format!("Wild {name} wandered off!"),
             )?;
-            Ok(())
-        })?;
-        Ok(Some((wild.species_id, name, wild.is_shiny)))
+            Ok((true, Some((wild.species_id, name, wild.is_shiny))))
+        })
     }
 
     /// Throws a Poké Ball / Great Ball / Ultra Ball at the active wild encounter.
@@ -501,44 +648,92 @@ impl GameEngine {
         pokedex: &Pokedex,
         ball_key: &str,
     ) -> Result<CatchOutcome> {
-        let snap = store.load_snapshot()?;
-        let Some(ref wild) = snap.wild_encounter else {
-            bail!("No wild Pokemon is currently nearby.");
-        };
-        let wild = wild.clone();
-        let species = pokedex
-            .get(wild.species_id)
-            .ok_or_else(|| anyhow::anyhow!("Unknown wild species #{}", wild.species_id))?;
+        Self::throw_ball_for_encounter(store, pokedex, ball_key, None)
+    }
 
-        // Strict encounter deadline: no extra throws allowed once the countdown hits 0:00.
-        if wild_remaining_secs(&wild, pokedex).is_some_and(|rem| rem <= 0) {
-            let sp_name = species.name.clone();
-            store.transact(|tx| {
-                tx.execute("DELETE FROM wild_encounter WHERE id = 1", [])?;
-                log_activity(
-                    tx,
-                    "poke",
-                    "flee",
-                    0,
-                    0,
-                    &format!("Wild {sp_name} wandered off!"),
-                )?;
-                Ok(())
-            })?;
-            bail!("Wild {sp_name} already wandered off!");
-        }
-
-        if snap.item_qty(ball_key) == 0 {
-            bail!("Out of {}! Visit the PokeMart to buy more.", pretty_item_key(ball_key));
-        }
-
+    /// Throws a ball inside an immediate write transaction, validating expected encounter
+    /// identity (when provided), strict deadline, and atomic ball inventory consumption.
+    pub fn throw_ball_for_encounter(
+        store: &mut Store,
+        pokedex: &Pokedex,
+        ball_key: &str,
+        expected_encounter_id: Option<i64>,
+    ) -> Result<CatchOutcome> {
         let mut rng = rand::thread_rng();
-        let mut outcome = evaluate_catch_attempt(&wild, species.catch_rate, ball_key, &mut rng);
 
-        store.transact(|tx| {
-            add_inventory(tx, ball_key, -1)?;
+        store.transact_if_changed(|tx| {
+            let Some(wild) = load_wild_encounter_tx(tx)? else {
+                return Ok((
+                    false,
+                    Err(StaleActionError::new("No wild Pokemon is currently nearby.").into()),
+                ));
+            };
+            if expected_encounter_id.is_some_and(|exp| wild.encounter_id != exp) {
+                return Ok((
+                    false,
+                    Err(StaleActionError::new(
+                        "That wild Pokemon is no longer there (a new encounter is active).",
+                    )
+                    .into()),
+                ));
+            }
+            let species = match pokedex.get(wild.species_id) {
+                Some(sp) => sp,
+                None => {
+                    return Ok((
+                        false,
+                        Err(anyhow::anyhow!("Unknown wild species #{}", wild.species_id)),
+                    ));
+                }
+            };
+
+            // Strict encounter deadline: no extra throws allowed once the countdown hits 0:00.
+            if wild_remaining_secs(&wild, pokedex).is_some_and(|rem| rem <= 0) {
+                let sp_name = species.name.clone();
+                let deleted = tx.execute(
+                    "DELETE FROM wild_encounter WHERE id = 1 AND encounter_id = ?1",
+                    params![wild.encounter_id],
+                )?;
+                if deleted == 1 {
+                    log_activity(
+                        tx,
+                        "poke",
+                        "flee",
+                        0,
+                        0,
+                        &format!("Wild {sp_name} wandered off!"),
+                    )?;
+                }
+                return Ok((
+                    deleted == 1,
+                    Err(StaleActionError::new(format!("Wild {sp_name} already wandered off!")).into()),
+                ));
+            }
+
+            if !consume_inventory_item_tx(tx, ball_key, 1)? {
+                return Ok((
+                    false,
+                    Err(StaleActionError::new(format!(
+                        "Out of {}! Visit the PokeMart to buy more.",
+                        pretty_item_key(ball_key)
+                    ))
+                    .into()),
+                ));
+            }
+
+            let mut outcome = evaluate_catch_attempt(&wild, species.catch_rate, ball_key, &mut rng);
+
             if outcome.caught {
-                tx.execute("DELETE FROM wild_encounter WHERE id = 1", [])?;
+                let deleted = tx.execute(
+                    "DELETE FROM wild_encounter WHERE id = 1 AND encounter_id = ?1",
+                    params![wild.encounter_id],
+                )?;
+                if deleted != 1 {
+                    bail!(StaleActionError::new(
+                        "Wild encounter changed before the catch could complete."
+                    ));
+                }
+
                 let exp = exp_for_level(wild.level);
                 tx.execute(
                     "INSERT INTO pokemon (species_id, nickname, level, exp, is_shiny, friendship, everstone, caught_at, caught_via)
@@ -554,8 +749,8 @@ impl GameEngine {
                 )?;
                 mark_pokedex(tx, wild.species_id, true, wild.is_shiny)?;
 
-                // Grant catch bonus EXP to active partner & check if it unlocked a level evolution
-                if let Some(ref partner) = snap.active_partner {
+                // Grant catch bonus EXP to live active partner & check if it unlocked a level evolution
+                if let Some(partner) = load_active_partner_tx(tx)? {
                     let next_exp = partner.exp.saturating_add(outcome.bonus_exp);
                     let next_lvl = level_for_exp(next_exp);
                     tx.execute(
@@ -566,7 +761,7 @@ impl GameEngine {
                         let updated = CaughtPokemon {
                             level: next_lvl,
                             exp: next_exp,
-                            ..partner.clone()
+                            ..partner
                         };
                         outcome.pending_evolution = check_level_evolution(&updated, pokedex);
                     }
@@ -590,26 +785,44 @@ impl GameEngine {
                     ),
                 )?;
             } else if outcome.fled {
-                tx.execute("DELETE FROM wild_encounter WHERE id = 1", [])?;
-                log_activity(
-                    tx,
-                    "poke",
-                    "flee",
-                    0,
-                    0,
-                    &format!("Wild {} fled!", species.name),
+                let deleted = tx.execute(
+                    "DELETE FROM wild_encounter WHERE id = 1 AND encounter_id = ?1",
+                    params![wild.encounter_id],
                 )?;
+                if deleted == 1 {
+                    log_activity(
+                        tx,
+                        "poke",
+                        "flee",
+                        0,
+                        0,
+                        &format!("Wild {} fled!", species.name),
+                    )?;
+                }
             }
-            Ok(())
-        })?;
 
-        Ok(outcome)
+            Ok((true, Ok(outcome)))
+        })?
     }
 
     pub fn dismiss_wild_encounter(store: &mut Store) -> Result<()> {
-        store.transact(|tx| {
-            tx.execute("DELETE FROM wild_encounter WHERE id = 1", [])?;
-            Ok(())
+        let _ = Self::dismiss_wild_encounter_for(store, None)?;
+        Ok(())
+    }
+
+    pub fn dismiss_wild_encounter_for(
+        store: &mut Store,
+        expected_encounter_id: Option<i64>,
+    ) -> Result<bool> {
+        store.transact_if_changed(|tx| {
+            let deleted = match expected_encounter_id {
+                Some(exp) => tx.execute(
+                    "DELETE FROM wild_encounter WHERE id = 1 AND encounter_id = ?1",
+                    params![exp],
+                )?,
+                None => tx.execute("DELETE FROM wild_encounter WHERE id = 1", [])?,
+            };
+            Ok((deleted > 0, deleted > 0))
         })
     }
 
@@ -632,12 +845,12 @@ impl GameEngine {
 
     pub fn set_nickname(store: &mut Store, pokemon_id: i64, nickname: Option<&str>) -> Result<()> {
         let cleaned = nickname.map(str::trim).filter(|s| !s.is_empty());
-        store.transact(|tx| {
-            tx.execute(
+        store.transact_if_changed(|tx| {
+            let updated = tx.execute(
                 "UPDATE pokemon SET nickname = ?1 WHERE id = ?2",
                 params![cleaned, pokemon_id],
             )?;
-            Ok(())
+            Ok((updated > 0, ()))
         })
     }
 
@@ -670,29 +883,27 @@ impl GameEngine {
 
     /// Cancels a pending evolution and marks Everstone on that Pokemon (no cost if cancelling live).
     pub fn cancel_evolution_hold_everstone(store: &mut Store, pokemon_id: i64) -> Result<()> {
-        store.transact(|tx| {
-            tx.execute(
+        store.transact_if_changed(|tx| {
+            let updated = tx.execute(
                 "UPDATE pokemon SET everstone = 1 WHERE id = ?1",
                 params![pokemon_id],
             )?;
-            Ok(())
+            Ok((updated > 0, ()))
         })
     }
 
     pub fn pet_active_partner(store: &mut Store) -> Result<u16> {
-        let snap = store.load_snapshot()?;
-        let Some(partner) = snap.active_partner else {
-            return Ok(0);
-        };
-        let next = partner.friendship.saturating_add(3).min(255);
-        store.transact(|tx| {
+        store.transact_if_changed(|tx| {
+            let Some(partner) = load_active_partner_tx(tx)? else {
+                return Ok((false, 0));
+            };
+            let next = partner.friendship.saturating_add(3).min(255);
             tx.execute(
                 "UPDATE pokemon SET friendship = ?1 WHERE id = ?2",
                 params![next as i64, partner.id],
             )?;
-            Ok(())
-        })?;
-        Ok(next)
+            Ok((true, next))
+        })
     }
 
     pub fn buy_item(store: &mut Store, item_key: &str, qty: u32) -> Result<i64> {
@@ -742,6 +953,12 @@ impl GameEngine {
         config: &mut AppConfig,
         full_factory: bool,
     ) -> Result<()> {
+        let reset_trainer_name = if full_factory {
+            Some(AppConfig::default().trainer_name)
+        } else {
+            None
+        };
+
         store.transact(|tx| {
             tx.execute("DELETE FROM pokemon", [])?;
             tx.execute("DELETE FROM pokedex", [])?;
@@ -760,17 +977,15 @@ impl GameEngine {
             set_meta(tx, "total_commits", "0")?;
             set_meta(tx, "total_exp_earned", "0")?;
             set_meta(tx, "milestone_counter", "0")?;
+            if let Some(ref default_name) = reset_trainer_name {
+                set_meta(tx, "trainer_name", default_name)?;
+            }
             Ok(())
         })?;
 
         if full_factory {
             *config = AppConfig::default();
             config.save(paths)?;
-            let default_name = config.trainer_name.clone();
-            let _ = store.transact(|tx| {
-                set_meta(tx, "trainer_name", &default_name)?;
-                Ok(())
-            });
             let pos_file = paths.runtime_dir.join("pet_pos.json");
             let _ = std::fs::remove_file(&pos_file);
             if paths.packs_dir.exists()
