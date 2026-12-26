@@ -1247,3 +1247,243 @@ fn transparent_overlay_titles_include_all_popups_and_exclude_trainer_hub() {
     assert!(!is_transparent_overlay_title("Poke Companion — Trainer Hub"));
     assert!(!is_transparent_overlay_title("Unrelated Window"));
 }
+
+#[test]
+fn codex_toml_hooks_preserve_root_scope_comments_tables_and_repair_misplaced() {
+    use crate::signals::hooks::{CodexHookState, codex_hook_state_in};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let codex_path = home.join(".codex").join("config.toml");
+    std::fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+
+    // 1. Empty TOML install/uninstall
+    std::fs::write(&codex_path, "").unwrap();
+    assert!(!is_hook_installed_in(home, "codex"));
+    install_hooks_in(home, Some("codex")).unwrap();
+    assert!(is_hook_installed_in(home, "codex"));
+    let parsed: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&codex_path).unwrap()).unwrap();
+    assert_eq!(
+        parsed["notify"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["poke", "hook-emit", "--provider", "codex", "--event", "turn"]
+    );
+    uninstall_hooks_in(home, Some("codex")).unwrap();
+    assert!(!is_hook_installed_in(home, "codex"));
+
+    // 2. Root settings + multiple tables + comments containing marker; 2 install/uninstall cycles
+    let complex_toml = concat!(
+        "# Leading comment mentioning # poke-cli-wrapper hook and poke hook-emit\n",
+        "model = \"o3\"\n",
+        "\n",
+        "[features]\n",
+        "# Keep this feature comment\n",
+        "example = true\n",
+        "\n",
+        "[profiles.fast]\n",
+        "model = \"o4-mini\"\n",
+        "notify = [\"subtable-unrelated\"]\n",
+    );
+    std::fs::write(&codex_path, complex_toml).unwrap();
+    // Comment containing marker must NOT trick structural status check
+    assert!(!is_hook_installed_in(home, "codex"));
+    assert_eq!(codex_hook_state_in(home), CodexHookState::NotInstalled);
+
+    for _ in 0..2 {
+        install_hooks_in(home, Some("codex")).unwrap();
+        assert!(is_hook_installed_in(home, "codex"));
+        let raw = std::fs::read_to_string(&codex_path).unwrap();
+        let val: toml::Value = toml::from_str(&raw).unwrap();
+        // Root notify owns the hook; [features] does NOT contain notify
+        assert!(val.get("notify").is_some(), "notify must be at TOML root:\n{raw}");
+        assert!(val["features"].get("notify").is_none());
+        assert_eq!(val["features"]["example"].as_bool(), Some(true));
+        // Unrelated subtable notify & comments preserved
+        assert_eq!(
+            val["profiles"]["fast"]["notify"][0].as_str(),
+            Some("subtable-unrelated")
+        );
+        assert!(raw.contains("# Leading comment mentioning # poke-cli-wrapper hook"));
+        assert!(raw.contains("# Keep this feature comment"));
+
+        uninstall_hooks_in(home, Some("codex")).unwrap();
+        assert!(!is_hook_installed_in(home, "codex"));
+        let after = std::fs::read_to_string(&codex_path).unwrap();
+        let after_val: toml::Value = toml::from_str(&after).unwrap();
+        assert!(after_val.get("notify").is_none());
+        assert_eq!(after_val["model"].as_str(), Some("o3"));
+        assert_eq!(after_val["features"]["example"].as_bool(), Some(true));
+        assert_eq!(
+            after_val["profiles"]["fast"]["notify"][0].as_str(),
+            Some("subtable-unrelated")
+        );
+        assert!(after.contains("# Keep this feature comment"));
+    }
+
+    // 3. Misplaced exact owned command inside [features] is detected and repaired to root
+    let misplaced = concat!(
+        "[features]\n",
+        "example = true\n",
+        "notify = [\"poke\", \"hook-emit\", \"--provider\", \"codex\", \"--event\", \"turn\"] # poke-cli-wrapper hook\n",
+    );
+    std::fs::write(&codex_path, misplaced).unwrap();
+    assert!(!is_hook_installed_in(home, "codex"));
+    assert_eq!(codex_hook_state_in(home), CodexHookState::Misplaced);
+
+    install_hooks_in(home, Some("codex")).unwrap();
+    assert!(is_hook_installed_in(home, "codex"));
+    let repaired_raw = std::fs::read_to_string(&codex_path).unwrap();
+    let repaired: toml::Value = toml::from_str(&repaired_raw).unwrap();
+    assert!(repaired.get("notify").is_some());
+    assert!(repaired["features"].get("notify").is_none());
+    assert_eq!(repaired["features"]["example"].as_bool(), Some(true));
+
+    // 4. Unrelated root notify is never overwritten or removed
+    let custom = "notify = [\"my-custom-notifier\", \"--flag\"]\n\n[features]\nexample = true\n";
+    std::fs::write(&codex_path, custom).unwrap();
+    assert_eq!(codex_hook_state_in(home), CodexHookState::CustomNotify);
+    install_hooks_in(home, Some("codex")).unwrap();
+    assert_eq!(std::fs::read_to_string(&codex_path).unwrap(), custom);
+    uninstall_hooks_in(home, Some("codex")).unwrap();
+    assert_eq!(std::fs::read_to_string(&codex_path).unwrap(), custom);
+
+    // 5. Malformed TOML fails with file path and leaves file byte-identical
+    let bad_toml = "[features\nexample = true\n";
+    std::fs::write(&codex_path, bad_toml).unwrap();
+    let err = install_hooks_in(home, Some("codex")).unwrap_err();
+    assert!(err.to_string().contains("config.toml"));
+    assert_eq!(std::fs::read_to_string(&codex_path).unwrap(), bad_toml);
+}
+
+#[test]
+fn json_hooks_reject_malformed_shapes_preserve_siblings_and_protect_concurrent_writes() {
+    use crate::signals::hooks::write_config_atomically_with_hook;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let claude_path = home.join(".claude").join("settings.json");
+    std::fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+
+    // 1. Malformed JSON (trailing comma) fails with path and leaves original byte-identical
+    let bad_json = "{ \"example\": true, }\n";
+    std::fs::write(&claude_path, bad_json).unwrap();
+    let err = install_hooks_in(home, Some("claude")).unwrap_err();
+    assert!(err.to_string().contains("settings.json"));
+    assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), bad_json);
+    assert!(!home.join(".claude/settings.json.poke.bak").exists());
+
+    let uerr = uninstall_hooks_in(home, Some("claude")).unwrap_err();
+    assert!(uerr.to_string().contains("settings.json"));
+    assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), bad_json);
+
+    // 2. Wrong shapes (non-object root, non-object hooks, non-array event) leave originals intact
+    for bad_shape in [
+        "[\"not-an-object\"]",
+        "{\"hooks\": [\"not-an-object\"]}",
+        "{\"hooks\": {\"Stop\": {\"not\": \"an-array\"}}}",
+    ] {
+        std::fs::write(&claude_path, bad_shape).unwrap();
+        let ie = install_hooks_in(home, Some("claude")).unwrap_err();
+        assert!(ie.to_string().contains("settings.json"));
+        assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), bad_shape);
+        let ue = uninstall_hooks_in(home, Some("claude")).unwrap_err();
+        assert!(ue.to_string().contains("settings.json"));
+        assert_eq!(std::fs::read_to_string(&claude_path).unwrap(), bad_shape);
+    }
+
+    // 3. Mixed third-party hooks inside a shared matcher group survive uninstall
+    let shared_group = serde_json::json!({
+        "theme": "dark",
+        "hooks": {
+            "PostToolUse": [
+                {
+                    "matcher": "Bash",
+                    "hooks": [
+                        { "type": "command", "command": "third-party-auditor" },
+                        { "type": "command", "command": "poke hook-emit --provider claude --event tool" }
+                    ]
+                },
+                {
+                    "hooks": [
+                        { "type": "command", "command": "my-poke-helper --unrelated" }
+                    ]
+                }
+            ]
+        }
+    });
+    std::fs::write(
+        &claude_path,
+        serde_json::to_string_pretty(&shared_group).unwrap(),
+    )
+    .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&claude_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    install_hooks_in(home, Some("claude")).unwrap();
+    assert!(is_hook_installed_in(home, "claude"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&claude_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "file permissions must be preserved on install");
+    }
+
+    uninstall_hooks_in(home, Some("claude")).unwrap();
+    assert!(!is_hook_installed_in(home, "claude"));
+
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&claude_path).unwrap()).unwrap();
+    let post_tool = after["hooks"]["PostToolUse"].as_array().unwrap();
+    assert_eq!(post_tool.len(), 2, "both non-empty matcher groups must survive");
+    assert_eq!(post_tool[0]["matcher"].as_str(), Some("Bash"));
+    let remaining_cmds: Vec<&str> = post_tool[0]["hooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["command"].as_str().unwrap())
+        .collect();
+    assert_eq!(remaining_cmds, vec!["third-party-auditor"]);
+    assert_eq!(
+        post_tool[1]["hooks"][0]["command"].as_str(),
+        Some("my-poke-helper --unrelated")
+    );
+
+    // 4. Concurrent modification aborts write without clobbering external edit or leaking tmp files
+    let race_file = tmp.path().join("race.json");
+    std::fs::write(&race_file, b"{\"v\":1}").unwrap();
+    let orig_meta = std::fs::metadata(&race_file).unwrap();
+    let existing = crate::signals::hooks::ExistingFile {
+        bytes: b"{\"v\":1}".to_vec(),
+        perms: orig_meta.permissions(),
+    };
+    let race_err = write_config_atomically_with_hook(
+        &race_file,
+        Some(&existing),
+        b"{\"v\":2}",
+        None,
+        || {
+            std::fs::write(&race_file, b"{\"v\":99}")?;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(race_err.to_string().contains("Concurrent modification"));
+    assert_eq!(std::fs::read(&race_file).unwrap(), b"{\"v\":99}");
+    let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".poke.tmp."))
+        .collect();
+    assert!(leftovers.is_empty(), "temporary file must be cleaned up on failure");
+}
+

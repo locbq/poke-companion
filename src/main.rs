@@ -11,7 +11,7 @@ use poke_core::sprites::SpriteBank;
 use poke_core::db::Store;
 use poke_core::game::encounter::{format_countdown, wild_remaining_secs};
 use poke_core::game::shop::format_price;
-use poke_core::game::{GameEngine, TaskSignalKind, exp_progress_in_level};
+use poke_core::game::{GameEngine, exp_progress_in_level};
 use poke_core::pet;
 use poke_core::signals::hooks::{
     install_hooks, print_hooks_status, render_shell_init, uninstall_hooks,
@@ -67,14 +67,17 @@ fn main() -> Result<()> {
         provider,
         event,
         detail,
+        payload,
     }) = cli.command
     {
-        let kind = match event.as_str() {
-            "tool" => TaskSignalKind::ToolBurst,
-            "commit" => TaskSignalKind::GitCommit,
-            _ => TaskSignalKind::AiTurn,
+        let Some((kind, summary)) = poke_core::signals::hooks::resolve_hook_emit_signal(
+            &provider,
+            &event,
+            detail.as_deref(),
+            payload.as_deref(),
+        ) else {
+            return Ok(());
         };
-        let summary = detail.unwrap_or_else(|| format!("{provider} {event} event"));
         let res = GameEngine::award_signal(&mut store, &pokedex, &config, &provider, kind, &summary)?;
         if res.exp_gained > 0 {
             let ptype = store
