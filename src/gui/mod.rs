@@ -16,7 +16,7 @@ use crate::data::species::{PokemonType, Species};
 use crate::db::Store;
 use crate::db::models::TrainerSnapshot;
 use crate::game::encounter::{THROW_RESULT_GRACE_SECS, wild_remaining_secs};
-use crate::game::evolution::PendingEvolution;
+use crate::game::evolution::{PendingEvolution, all_ready_evolutions};
 use crate::game::shop::format_price;
 use crate::game::{GameEngine, TaskSignalKind};
 use crate::gui::ceremony::{CeremonyOutcome, EvolutionCeremony};
@@ -26,12 +26,14 @@ use crate::gui::pet_viewport::{
     ContextMenuState, ContextSubmenu, GuiCatchAnim, PetRenderCtx, pet_window_size,
     render_context_menu_viewport, render_floating_pet, render_hover_card, render_speech_bubble,
 };
-use crate::gui::textures::{TextureBank, build_pokeball_rgba};
+use crate::gui::textures::{TextureBank, WakeupCallback, build_pokeball_rgba};
 use crate::gui::tray::{AppTray, TrayAction};
 use crate::pet::speech::{SpeechEvent, random_speech};
 use crate::pet::{self, GuiAcquireOutcome, GuiControlCommand, GuiInstanceGuard, PetPos};
 use crate::signals::CompanionMood;
-use crate::signals::connectors::{ConnectorStatus, ConnectorUpdate, spawn_connector_daemon};
+use crate::signals::connectors::{
+    ConnectorStatus, ConnectorUpdate, spawn_connector_daemon_with_wakeup,
+};
 use crate::signals::hooks::{install_hooks, uninstall_hooks};
 use crate::sprites::{SpriteAsset, SpriteBank};
 use anyhow::Result;
@@ -119,6 +121,100 @@ enum PackMsg {
     },
 }
 
+/// Pure input snapshot used to compute the next event-driven repaint deadline without
+/// falling back to an unconditional 33 ms timer whenever the pet is visible.
+#[derive(Debug, Clone)]
+pub struct RepaintScheduleInput {
+    pub now: Instant,
+    pub pet_visible: bool,
+    pub hub_open: bool,
+    pub is_dragging: bool,
+    pub gentle_roam_active: bool,
+    pub has_ceremony: bool,
+    pub has_catch_anim: bool,
+    pub has_hearts: bool,
+    pub has_pack_job: bool,
+    pub has_pending_gif_uploads: bool,
+    pub next_gif_frame_ms: Option<u32>,
+    pub mood: CompanionMood,
+    pub partner_is_shiny: bool,
+    pub has_ready_evolutions: bool,
+    pub hover_active_until: Option<Instant>,
+    pub toast_expires_at: Option<Instant>,
+    pub celebrating_until: Option<Instant>,
+    pub cli_thinking_until: Option<Instant>,
+    pub napping_at: Option<Instant>,
+    pub wild_next_second_ms: Option<u64>,
+    pub catch_settled_until: Option<Instant>,
+    pub pos_save_at: Option<Instant>,
+    pub next_db_poll_at: Instant,
+    pub elapsed_ms: u64,
+}
+
+pub const DB_POLL_VISIBLE_INTERVAL: Duration = Duration::from_millis(250);
+pub const DB_POLL_HIDDEN_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Computes the exact delay until the next repaint is genuinely needed (next GIF frame boundary,
+/// motion/roaming/ceremony tick, hover/toast/mood/countdown expiry, or cross-process DB sync).
+pub fn compute_next_repaint_delay(input: &RepaintScheduleInput) -> Duration {
+    if input.has_ceremony || input.has_pending_gif_uploads {
+        return Duration::from_millis(16);
+    }
+    if input.is_dragging
+        || input.has_catch_anim
+        || input.has_hearts
+        || input.gentle_roam_active
+        || (input.pet_visible && input.mood == CompanionMood::Celebrating)
+    {
+        return Duration::from_millis(33);
+    }
+
+    let mut delay = input.next_db_poll_at.saturating_duration_since(input.now);
+    let cap = |cur: Duration, candidate: Duration| cur.min(candidate);
+
+    if input.has_pack_job {
+        delay = cap(delay, Duration::from_millis(100));
+    }
+
+    if let Some(gif_ms) = input.next_gif_frame_ms {
+        delay = cap(delay, Duration::from_millis(gif_ms.max(16) as u64));
+    }
+
+    if input.pet_visible {
+        if input.mood == CompanionMood::Thinking {
+            let rem = 320 - (input.elapsed_ms % 320);
+            delay = cap(delay, Duration::from_millis(rem.max(16)));
+        }
+        if input.has_ready_evolutions {
+            delay = cap(delay, Duration::from_millis(80));
+        }
+        if input.partner_is_shiny && input.mood == CompanionMood::Idle {
+            delay = cap(delay, Duration::from_millis(120));
+        }
+    }
+
+    for deadline in [
+        input.hover_active_until,
+        input.toast_expires_at,
+        input.celebrating_until,
+        input.cli_thinking_until,
+        input.napping_at,
+        input.catch_settled_until,
+        input.pos_save_at,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        delay = cap(delay, deadline.saturating_duration_since(input.now));
+    }
+
+    if let Some(wild_ms) = input.wild_next_second_ms {
+        delay = cap(delay, Duration::from_millis(wild_ms.max(16)));
+    }
+
+    delay.clamp(Duration::from_millis(16), Duration::from_secs(1))
+}
+
 struct PokeGuiApp {
     paths: AppPaths,
     config: AppConfig,
@@ -181,6 +277,7 @@ struct PokeGuiApp {
 }
 
 impl PokeGuiApp {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         paths: AppPaths,
         config: AppConfig,
@@ -189,18 +286,20 @@ impl PokeGuiApp {
         store: Store,
         snapshot: TrainerSnapshot,
         instance_guard: GuiInstanceGuard,
+        wakeup: WakeupCallback,
     ) -> Self {
         let needs_starter = snapshot.active_partner.is_none();
         let known_revision = snapshot.profile.revision;
         let conn_cfg = Arc::new(RwLock::new(config.connections.clone()));
         let conn_stop = Arc::new(AtomicBool::new(false));
         let conn_refresh = Arc::new(AtomicBool::new(false));
-        let conn_rx = spawn_connector_daemon(
+        let conn_rx = spawn_connector_daemon_with_wakeup(
             conn_cfg.clone(),
             conn_stop.clone(),
             conn_refresh.clone(),
+            Some(wakeup.clone()),
         );
-        let tray = AppTray::init();
+        let tray = AppTray::init(Some(wakeup.clone()));
         let init_sz = pet_window_size(&config.hud.pet_size);
         let init_pos = pet::load_pet_pos(&paths)
             .map(|p| Pos2::new(p.x, p.y))
@@ -210,7 +309,7 @@ impl PokeGuiApp {
             .unwrap_or(0);
         let hub = HubState::new(&config.trainer_name, needs_starter);
 
-        let mut overlay_sync = OverlaySync::default();
+        let mut overlay_sync = OverlaySync::new();
         overlay_sync.sync(false);
 
         let mut app = Self {
@@ -221,7 +320,7 @@ impl PokeGuiApp {
             store,
             snapshot,
             known_revision,
-            textures: TextureBank::default(),
+            textures: TextureBank::with_wakeup(wakeup),
             tray,
             conn_cfg,
             conn_stop,
@@ -653,8 +752,13 @@ impl PokeGuiApp {
             }
         }
 
-        // 4. SQLite WAL multi-process sync & wrapped CLI mood signal (~250ms)
-        if self.last_db_poll.elapsed() >= Duration::from_millis(250) {
+        // 4. SQLite WAL multi-process sync & wrapped CLI mood signal (250ms visible / 500ms hidden)
+        let db_poll_interval = if self.pet_visible || self.hub_open {
+            DB_POLL_VISIBLE_INTERVAL
+        } else {
+            DB_POLL_HIDDEN_INTERVAL
+        };
+        if self.last_db_poll.elapsed() >= db_poll_interval {
             self.last_db_poll = Instant::now();
             if let Ok(rev) = self.store.revision()
                 && rev != self.known_revision
@@ -1119,6 +1223,7 @@ impl PokeGuiApp {
                     }
                     self.conn_refresh.store(true, Ordering::Release);
                     if full_factory {
+                        self.textures.on_pack_reset();
                         for gen_num in 2..=9u8 {
                             self.pokedex.remove_generation(gen_num);
                             self.sprites.remove_generation(gen_num);
@@ -1165,8 +1270,21 @@ impl eframe::App for PokeGuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background_events(ctx);
 
+        // Pin active partner and active evolution ceremony species so cold LRU evictions
+        // never drop currently displayed primary sprites, and pump incremental GPU uploads.
+        let mut pinned = Vec::with_capacity(4);
+        if let Some(ref partner) = self.snapshot.active_partner {
+            pinned.push((partner.species_id, partner.is_shiny));
+        }
+        if let Some(ref ceremony) = self.ceremony {
+            pinned.push((ceremony.pending.from_species_id, ceremony.is_shiny));
+            pinned.push((ceremony.pending.to_species_id, ceremony.is_shiny));
+        }
+        self.textures.begin_frame(ctx, &pinned);
+
         // Track floating pet outer rect, detect active dragging, & persist position after settling
         let mut is_dragging_pet = false;
+        let mut pos_save_at = None;
         if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
             self.pet_outer_rect = outer;
             let cur_pos = outer.min;
@@ -1192,6 +1310,11 @@ impl eframe::App for PokeGuiApp {
                         y: cur_pos.y,
                     },
                 );
+            } else if self
+                .last_saved_pos
+                .is_none_or(|p| (p.x - cur_pos.x).abs() > 2.0 || (p.y - cur_pos.y).abs() > 2.0)
+            {
+                pos_save_at = Some(self.last_pos_changed_at + Duration::from_millis(450));
             }
         }
         if is_dragging_pet && !self.config.hud.gentle_roam {
@@ -1201,14 +1324,13 @@ impl eframe::App for PokeGuiApp {
 
         // Optional Gentle Roam stays smoothly inside whichever monitor the pet is currently on
         let hover_shown = self.hover_active_until.is_some_and(|u| Instant::now() < u);
-        if self.config.hud.gentle_roam
+        let gentle_roam_active = self.config.hud.gentle_roam
             && self.pet_visible
             && !hover_shown
             && !self.context_menu.open
             && self.ceremony.is_none()
-            && self.snapshot.active_partner.is_some()
-            && self.roam_last_tick.elapsed() >= Duration::from_millis(40)
-        {
+            && self.snapshot.active_partner.is_some();
+        if gentle_roam_active && self.roam_last_tick.elapsed() >= Duration::from_millis(40) {
             self.roam_last_tick = Instant::now();
             let fallback_mon = ctx
                 .input(|i| i.viewport().monitor_size)
@@ -1410,17 +1532,68 @@ impl eframe::App for PokeGuiApp {
         let bring_hub = std::mem::take(&mut self.hub_just_opened);
         self.overlay_sync.sync(bring_hub);
 
-        // Smooth repaint cadence: 30fps while animating, ~5Hz when hidden/static
-        let animating = self.pet_visible
-            || self.ceremony.is_some()
-            || self.catch_anim.is_some()
-            || !self.hearts.is_empty()
-            || self.pack_rx.is_some();
-        ctx.request_repaint_after(if animating {
-            Duration::from_millis(33)
+        // Event-driven repaint scheduling based on next actual GIF frame, motion, hover, toast,
+        // countdown, mood transition, and cross-process DB sync deadlines.
+        let now = Instant::now();
+        let db_poll_interval = if self.pet_visible || self.hub_open {
+            DB_POLL_VISIBLE_INTERVAL
         } else {
-            Duration::from_millis(200)
+            DB_POLL_HIDDEN_INTERVAL
+        };
+        let has_ready_evolutions = self
+            .snapshot
+            .active_partner
+            .as_ref()
+            .is_some_and(|p| !all_ready_evolutions(p, &self.pokedex, &self.snapshot.inventory).is_empty());
+        let partner_is_shiny = self
+            .snapshot
+            .active_partner
+            .as_ref()
+            .is_some_and(|p| p.is_shiny);
+        let napping_at = if mood == CompanionMood::Idle {
+            Some(self.last_activity_at + Duration::from_secs(120))
+        } else {
+            None
+        };
+        let wild_next_second_ms = self.snapshot.wild_encounter.as_ref().map(|_| {
+            let subsec = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_millis() as u64)
+                .unwrap_or(0);
+            1000u64.saturating_sub(subsec).max(16)
         });
+        let schedule = RepaintScheduleInput {
+            now,
+            pet_visible: self.pet_visible,
+            hub_open: self.hub_open,
+            is_dragging: is_dragging_pet,
+            gentle_roam_active,
+            has_ceremony: self.ceremony.is_some(),
+            has_catch_anim: self.catch_anim.is_some(),
+            has_hearts: !self.hearts.is_empty(),
+            has_pack_job: self.pack_rx.is_some(),
+            has_pending_gif_uploads: self.textures.has_pending_uploads(),
+            next_gif_frame_ms: self.textures.frame_next_anim_delay_ms(),
+            mood,
+            partner_is_shiny,
+            has_ready_evolutions,
+            hover_active_until: self.hover_active_until,
+            toast_expires_at: self
+                .toast
+                .as_ref()
+                .map(|(_, born)| *born + Duration::from_millis(4600)),
+            celebrating_until: self.celebrating_until,
+            cli_thinking_until: self.cli_thinking_until,
+            napping_at,
+            wild_next_second_ms,
+            catch_settled_until: self
+                .catch_anim_settled_at
+                .map(|t| t + Duration::from_millis(1200)),
+            pos_save_at,
+            next_db_poll_at: self.last_db_poll + db_poll_interval,
+            elapsed_ms,
+        };
+        ctx.request_repaint_after(compute_next_repaint_delay(&schedule));
     }
 }
 
@@ -1488,9 +1661,10 @@ pub fn run_native_gui() -> Result<()> {
         options,
         Box::new(move |cc| {
             let wake_ctx = cc.egui_ctx.clone();
-            instance_guard.set_wakeup(Arc::new(move || {
+            let wakeup: WakeupCallback = Arc::new(move || {
                 wake_ctx.request_repaint();
-            }));
+            });
+            instance_guard.set_wakeup(wakeup.clone());
             let app = PokeGuiApp::new(
                 paths,
                 config,
@@ -1499,6 +1673,7 @@ pub fn run_native_gui() -> Result<()> {
                 store,
                 snapshot,
                 instance_guard,
+                wakeup,
             );
             app.instance_guard.mark_ready()?;
             Ok(Box::new(app))

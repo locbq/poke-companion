@@ -464,13 +464,26 @@ pub fn render_floating_pet(
                 partner.is_shiny,
                 rctx.elapsed_ms,
             );
+            let is_animated = textures.is_animated_cached(partner.species_id, partner.is_shiny);
             let draw_sz = fit_sprite_size(&tex, max_sprite, max_sprite);
 
             let bob_y = match rctx.mood {
                 CompanionMood::Celebrating => -(t * 10.0).sin().abs() * 7.5,
                 CompanionMood::Thinking => (t * 4.5).sin() * 2.2,
-                CompanionMood::Napping => (t * 1.4).sin() * 1.0,
-                CompanionMood::Idle => (t * 2.6).sin() * 2.0,
+                CompanionMood::Napping => {
+                    if is_animated {
+                        (t * 1.4).sin() * 1.0
+                    } else {
+                        0.0
+                    }
+                }
+                CompanionMood::Idle => {
+                    if is_animated {
+                        (t * 2.6).sin() * 2.0
+                    } else {
+                        0.0
+                    }
+                }
             };
             let sprite_center = Pos2::new(
                 full.center().x,

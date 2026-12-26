@@ -3216,5 +3216,596 @@ fn pack_reset_during_download_blocks_late_commit_and_keeps_gen1_offline_intact()
     assert_eq!(offline_sprites.count(), 302);
 }
 
+#[cfg(feature = "desktop")]
+fn build_synthetic_gif(width: u32, height: u32, frame_delays_ms: &[u32]) -> Vec<u8> {
+    use image::codecs::gif::GifEncoder;
+    use image::{Delay, Frame, Rgba, RgbaImage};
+
+    let mut bytes = Vec::new();
+    {
+        let mut enc = GifEncoder::new(&mut bytes);
+        for (idx, &delay_ms) in frame_delays_ms.iter().enumerate() {
+            let mut img = RgbaImage::from_pixel(width, height, Rgba([0, 0, 0, 0]));
+            let color = Rgba([
+                ((idx * 67 + 40) % 255) as u8,
+                ((idx * 97 + 80) % 255) as u8,
+                220,
+                255,
+            ]);
+            // Paint an interior square so union-bbox trimming preserves a deterministic sprite size
+            let pad = if width >= 8 && height >= 8 { 1 } else { 0 };
+            for y in pad..(height - pad) {
+                for x in pad..(width - pad) {
+                    img.put_pixel(x, y, color);
+                }
+            }
+            let frame = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1));
+            enc.encode_frame(frame).unwrap();
+        }
+    }
+    bytes
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn issue_6_animated_gif_pool_retry_corrupt_deletion_oversized_and_shutdown() {
+    use crate::gui::textures::{
+        AnimatedGifPool, GifDecodeLimits, GifKeyState, GifPoolConfig,
+        decode_trimmed_gif_frames_capped,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    let valid_gif = Arc::new(build_synthetic_gif(16, 16, &[60, 100, 140]));
+    let oversized_frames_gif = Arc::new(build_synthetic_gif(12, 12, &[80; 12]));
+    let oversized_dim_gif = Arc::new(build_synthetic_gif(96, 96, &[80, 80]));
+
+    // 1. Direct decoder limit enforcement BEFORE collecting all frames
+    let strict_limits = GifDecodeLimits {
+        max_file_bytes: 512 * 1024,
+        max_width: 64,
+        max_height: 64,
+        max_frames: 8,
+        max_total_decoded_pixels: 8 * 64 * 64,
+    };
+    assert!(decode_trimmed_gif_frames_capped(&oversized_frames_gif, &strict_limits).is_err());
+    assert!(decode_trimmed_gif_frames_capped(&oversized_dim_gif, &strict_limits).is_err());
+    let ok_dec = decode_trimmed_gif_frames_capped(&valid_gif, &strict_limits).unwrap();
+    assert_eq!(ok_dec.frames.len(), 3);
+    assert_eq!(ok_dec.frames[0].1, 60);
+    assert_eq!(ok_dec.frames[1].1, 100);
+    assert_eq!(ok_dec.frames[2].1, 140);
+
+    // 2. Local HTTP fixture server for deterministic network scenarios
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop.clone();
+    let hits: Arc<Mutex<std::collections::HashMap<String, usize>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let hits_srv = hits.clone();
+    let allow_corrupt_replace = Arc::new(AtomicBool::new(false));
+    let allow_corrupt_srv = allow_corrupt_replace.clone();
+    let valid_srv = valid_gif.clone();
+    let over_frames_srv = oversized_frames_gif.clone();
+    let over_dim_srv = oversized_dim_gif.clone();
+
+    let srv_handle = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut req_buf = [0u8; 2048];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let attempt = {
+                        let mut g = hits_srv.lock().unwrap();
+                        let e = g.entry(path.clone()).or_insert(0);
+                        *e += 1;
+                        *e
+                    };
+
+                    let (status, body): (&str, Vec<u8>) = match path.as_str() {
+                        // Species 25: fail twice (503), succeed on 3rd attempt
+                        "/25.gif" => {
+                            if attempt <= 2 {
+                                ("503 Service Unavailable", b"busy".to_vec())
+                            } else {
+                                ("200 OK", (*valid_srv).clone())
+                            }
+                        }
+                        // Species 1: slight delay to test duplicate request coalescing
+                        "/1.gif" => {
+                            std::thread::sleep(Duration::from_millis(60));
+                            ("200 OK", (*valid_srv).clone())
+                        }
+                        // Species 4: fails while corrupt disk file must stay untouched, succeeds later
+                        "/4.gif" => {
+                            if allow_corrupt_srv.load(Ordering::Acquire) {
+                                ("200 OK", (*valid_srv).clone())
+                            } else {
+                                ("503 Service Unavailable", b"offline".to_vec())
+                            }
+                        }
+                        // Oversized frame count & oversized dimensions
+                        "/99.gif" => ("200 OK", (*over_frames_srv).clone()),
+                        "/100.gif" => ("200 OK", (*over_dim_srv).clone()),
+                        _ => ("404 Not Found", b"missing".to_vec()),
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(&body);
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let anim_dir = tmp.path().join("animated");
+    std::fs::create_dir_all(&anim_dir).unwrap();
+
+    // Seed corrupt cached file for species 4 before starting pool
+    let corrupt_path = anim_dir.join("4_0.gif");
+    let corrupt_bytes = b"GIF89a-definitely-corrupt-payload".to_vec();
+    std::fs::write(&corrupt_path, &corrupt_bytes).unwrap();
+
+    let wakeups = Arc::new(AtomicUsize::new(0));
+    let wake_c = wakeups.clone();
+    let mut pool = AnimatedGifPool::new(
+        GifPoolConfig {
+            animated_dir: anim_dir.clone(),
+            base_urls: vec![format!("http://{addr}")],
+            worker_count: 2,
+            max_pending_requests: 16,
+            max_result_entries: 8,
+            max_result_bytes: 512 * 1024,
+            request_timeout: Duration::from_secs(2),
+            base_retry_cooldown: Duration::from_millis(50),
+            max_retry_cooldown: Duration::from_millis(200),
+            decode_limits: strict_limits,
+        },
+        Some(Arc::new(move || {
+            wake_c.fetch_add(1, Ordering::Relaxed);
+        })),
+    );
+
+    // Helper to wait for a key state predicate
+    let wait_until = |timeout: Duration, pred: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    };
+
+    // A. Duplicate request coalescing (10 rapid requests -> 1 HTTP hit)
+    for _ in 0..10 {
+        pool.request((1, false));
+    }
+    assert!(wait_until(Duration::from_secs(3), &|| {
+        matches!(pool.key_state((1, false)), Some(GifKeyState::Ready { .. }))
+    }));
+    assert_eq!(hits.lock().unwrap().get("/1.gif").copied().unwrap_or(0), 1);
+    let drained_1 = pool.drain_results(4);
+    assert_eq!(drained_1.len(), 1);
+    assert_eq!(drained_1[0].key, (1, false));
+    assert!(wakeups.load(Ordering::Relaxed) >= 1);
+
+    // B. Two failed responses, cooldown enforcement, then success on 3rd attempt
+    assert!(pool.request((25, false)));
+    assert!(wait_until(Duration::from_secs(3), &|| {
+        matches!(
+            pool.key_state((25, false)),
+            Some(GifKeyState::RetryAfter { failures: 1, .. })
+        )
+    }));
+    // Request during cooldown must NOT re-queue
+    assert!(!pool.request((25, false)));
+    // Wait for first cooldown (~50ms) and retry -> 2nd failure
+    std::thread::sleep(Duration::from_millis(75));
+    assert!(pool.request((25, false)));
+    assert!(wait_until(Duration::from_secs(3), &|| {
+        matches!(
+            pool.key_state((25, false)),
+            Some(GifKeyState::RetryAfter { failures: 2, .. })
+        )
+    }));
+    // Wait for backed-off second cooldown (~100ms) and retry -> 3rd attempt succeeds!
+    std::thread::sleep(Duration::from_millis(130));
+    assert!(pool.request((25, false)));
+    assert!(wait_until(Duration::from_secs(3), &|| {
+        matches!(pool.key_state((25, false)), Some(GifKeyState::Ready { .. }))
+    }));
+    assert_eq!(hits.lock().unwrap().get("/25.gif").copied().unwrap_or(0), 3);
+    assert!(anim_dir.join("25_0.gif").exists());
+    let _ = pool.drain_results(8);
+
+    // C. Cache deletion recovery: remove cached file, simulate GPU eviction, re-request
+    std::fs::remove_file(anim_dir.join("25_0.gif")).unwrap();
+    pool.mark_evicted((25, false));
+    assert!(pool.request((25, false)));
+    assert!(wait_until(Duration::from_secs(3), &|| {
+        matches!(pool.key_state((25, false)), Some(GifKeyState::Ready { .. }))
+    }));
+    assert!(anim_dir.join("25_0.gif").exists());
+    assert_eq!(hits.lock().unwrap().get("/25.gif").copied().unwrap_or(0), 4);
+    let _ = pool.drain_results(8);
+
+    // D. Corrupt disk cache must NOT be deleted when replacement fetch fails,
+    //    and MUST be atomically replaced once a valid fetch succeeds.
+    assert!(pool.request((4, false)));
+    assert!(wait_until(Duration::from_secs(3), &|| {
+        matches!(
+            pool.key_state((4, false)),
+            Some(GifKeyState::RetryAfter { failures: 1, .. })
+        )
+    }));
+    assert_eq!(
+        std::fs::read(&corrupt_path).unwrap(),
+        corrupt_bytes,
+        "corrupt cached file must not be deleted before a valid fetch succeeds"
+    );
+
+    allow_corrupt_replace.store(true, Ordering::Release);
+    std::thread::sleep(Duration::from_millis(75));
+    assert!(pool.request((4, false)));
+    assert!(wait_until(Duration::from_secs(3), &|| {
+        matches!(pool.key_state((4, false)), Some(GifKeyState::Ready { .. }))
+    }));
+    assert_eq!(
+        std::fs::read(&corrupt_path).unwrap(),
+        *valid_gif,
+        "corrupt cached file must be atomically replaced after valid fetch"
+    );
+    let _ = pool.drain_results(8);
+
+    // E. Oversized frames and oversized dimensions rejected before commit (never written to disk)
+    assert!(pool.request((99, false)));
+    assert!(pool.request((100, false)));
+    assert!(wait_until(Duration::from_secs(3), &|| {
+        matches!(
+            pool.key_state((99, false)),
+            Some(GifKeyState::RetryAfter { .. })
+        ) && matches!(
+            pool.key_state((100, false)),
+            Some(GifKeyState::RetryAfter { .. })
+        )
+    }));
+    assert!(!anim_dir.join("99_0.gif").exists());
+    assert!(!anim_dir.join("100_0.gif").exists());
+
+    // F. Pack reset epoch bump discards stale results
+    pool.bump_epoch(2);
+    assert!(pool.drain_results(8).is_empty());
+
+    // G. Clean shutdown joins all workers and leaves 0 active workers
+    pool.shutdown();
+    assert_eq!(pool.metrics().active_workers, 0);
+    assert!(pool.metrics().peak_workers <= 2);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn issue_6_browse_150_animated_sprites_budget_pinning_and_frame_times() {
+    use crate::gui::textures::{
+        AnimatedGifPool, AnimatedTextureCache, GifDecodeLimits, GifPoolConfig,
+    };
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let anim_dir = tmp.path().join("animated");
+    std::fs::create_dir_all(&anim_dir).unwrap();
+
+    // Pre-seed 150 distinct valid 4-frame 32x32 GIFs (trimmed 30x30 * 4 * 4 = 14,400 bytes each -> 150 = ~2.1 MiB)
+    let gif_bytes = build_synthetic_gif(32, 32, &[80, 90, 100, 110]);
+    for id in 1..=150u16 {
+        std::fs::write(anim_dir.join(format!("{id}_0.gif")), &gif_bytes).unwrap();
+    }
+
+    let max_result_bytes = 256 * 1024;
+    let max_gpu_bytes = 256 * 1024; // Tight budget (~17 sprites max) so 150 sprites forces heavy LRU eviction!
+    let mut pool = AnimatedGifPool::new(
+        GifPoolConfig {
+            animated_dir: anim_dir,
+            base_urls: vec![],
+            worker_count: 2,
+            max_pending_requests: 32,
+            max_result_entries: 16,
+            max_result_bytes,
+            request_timeout: Duration::from_secs(2),
+            base_retry_cooldown: Duration::from_millis(50),
+            max_retry_cooldown: Duration::from_millis(200),
+            decode_limits: GifDecodeLimits::default(),
+        },
+        None,
+    );
+
+    let mut cache: AnimatedTextureCache<u64> = AnimatedTextureCache::new(max_gpu_bytes, 16);
+    let partner = (25u16, false);
+    let ceremony_from = (1u16, false);
+    cache.set_pinned([partner, ceremony_from]);
+
+    let mut next_tex_id = 1u64;
+    let mut frame_times_us = Vec::new();
+    let mut completed_count = 0usize;
+
+    // 1. Load pinned partner & ceremony species first
+    pool.request(partner);
+    pool.request(ceremony_from);
+    let wait_start = Instant::now();
+    while (!cache.contains(partner) || !cache.contains(ceremony_from))
+        && wait_start.elapsed() < Duration::from_secs(5)
+    {
+        for res in pool.drain_results(8) {
+            cache.enqueue_decoded(res);
+        }
+        let evicted = cache.pump_uploads(|_, _, _, _, _| {
+            let id = next_tex_id;
+            next_tex_id += 1;
+            id
+        });
+        for k in evicted {
+            pool.mark_evicted(k);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(cache.contains(partner));
+    assert!(cache.contains(ceremony_from));
+
+    // 2. Browse 150 distinct animated entries across simulated UI frames
+    for batch_start in (1..=150u16).step_by(10) {
+        let batch_end = (batch_start + 9).min(150);
+        for id in batch_start..=batch_end {
+            let key = (id, false);
+            if cache.get_mut_touch(key).is_none() {
+                pool.request(key);
+            }
+        }
+        // Pump several UI frames while workers decode this batch
+        for _ in 0..25 {
+            let tick_start = Instant::now();
+            for res in pool.drain_results(8) {
+                completed_count += 1;
+                cache.enqueue_decoded(res);
+            }
+            let evicted = cache.pump_uploads(|_, _, _, _, _| {
+                let id = next_tex_id;
+                next_tex_id += 1;
+                id
+            });
+            for k in evicted {
+                pool.mark_evicted(k);
+            }
+            frame_times_us.push(tick_start.elapsed().as_micros() as u64);
+
+            assert!(
+                cache.live_bytes() <= max_gpu_bytes,
+                "GPU cache exceeded byte budget: {} > {}",
+                cache.live_bytes(),
+                max_gpu_bytes
+            );
+            assert!(
+                cache.contains(partner),
+                "pinned active partner must NEVER be evicted during browsing"
+            );
+            assert!(
+                cache.contains(ceremony_from),
+                "pinned ceremony species must NEVER be evicted during browsing"
+            );
+            if pool.metrics().pending_requests == 0
+                && pool.metrics().active_workers == 0
+                && !cache.has_pending_uploads()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    // 3. Return to partner and confirm instant cache hit + valid frame delay calculation
+    let partner_entry = cache
+        .get_mut_touch(partner)
+        .expect("partner must still be hot in GPU cache after browsing 150 entries");
+    assert_eq!(partner_entry.frames.len(), 4);
+    assert_eq!(partner_entry.ms_until_next_frame(0), Some(80));
+    assert_eq!(partner_entry.ms_until_next_frame(50), Some(30));
+    assert_eq!(partner_entry.ms_until_next_frame(80), Some(90));
+
+    let metrics = pool.metrics();
+    assert!(metrics.peak_workers <= 2);
+    assert!(metrics.peak_queued_result_bytes <= max_result_bytes + 32 * 1024);
+    assert!(cache.peak_live_bytes() <= max_gpu_bytes);
+    assert!(cache.evictions() > 50, "expected LRU evictions across 150 sprites");
+    assert!(completed_count >= 100);
+
+    frame_times_us.sort_unstable();
+    let p95_idx = ((frame_times_us.len() as f64) * 0.95) as usize;
+    let p95_us = frame_times_us[p95_idx.min(frame_times_us.len() - 1)];
+    assert!(
+        p95_us < 16_000,
+        "UI frame upload p95 exceeded 16ms budget: {p95_us}us"
+    );
+
+    pool.shutdown();
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn issue_6_event_driven_repaint_schedule_hidden_static_animated_and_deadlines() {
+    use crate::gui::textures::AnimatedEntry;
+    use crate::gui::{
+        DB_POLL_HIDDEN_INTERVAL, DB_POLL_VISIBLE_INTERVAL, RepaintScheduleInput,
+        compute_next_repaint_delay,
+    };
+    use crate::signals::CompanionMood;
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+
+    // Helper simulating 60 seconds of event-driven repaints
+    let simulate_60s = |pet_visible: bool, anim: Option<&AnimatedEntry<u8>>| -> u64 {
+        let mut now = t0;
+        let end = t0 + Duration::from_secs(60);
+        let db_interval = if pet_visible {
+            DB_POLL_VISIBLE_INTERVAL
+        } else {
+            DB_POLL_HIDDEN_INTERVAL
+        };
+        let mut last_db_poll = t0;
+        let mut wakeups = 0u64;
+
+        while now < end {
+            wakeups += 1;
+            if now.duration_since(last_db_poll) >= db_interval {
+                last_db_poll = now;
+            }
+            let elapsed_ms = now.duration_since(t0).as_millis() as u64;
+            let next_gif_frame_ms = if pet_visible {
+                anim.and_then(|a| a.ms_until_next_frame(elapsed_ms))
+            } else {
+                None
+            };
+            let input = RepaintScheduleInput {
+                now,
+                pet_visible,
+                hub_open: false,
+                is_dragging: false,
+                gentle_roam_active: false,
+                has_ceremony: false,
+                has_catch_anim: false,
+                has_hearts: false,
+                has_pack_job: false,
+                has_pending_gif_uploads: false,
+                next_gif_frame_ms,
+                mood: CompanionMood::Idle,
+                partner_is_shiny: false,
+                has_ready_evolutions: false,
+                hover_active_until: None,
+                toast_expires_at: None,
+                celebrating_until: None,
+                cli_thinking_until: None,
+                napping_at: None,
+                wild_next_second_ms: None,
+                catch_settled_until: None,
+                pos_save_at: None,
+                next_db_poll_at: last_db_poll + db_interval,
+                elapsed_ms,
+            };
+            let delay = compute_next_repaint_delay(&input);
+            now += delay;
+        }
+        wakeups
+    };
+
+    let sample_anim = AnimatedEntry {
+        frames: vec![1, 2, 3],
+        delays_ms: vec![80, 100, 120],
+        total_ms: 300,
+        width: 32,
+        height: 32,
+        rgba_bytes: 3 * 32 * 32 * 4,
+        last_used_tick: 1,
+    };
+
+    let hidden_wakeups = simulate_60s(false, None);
+    let static_wakeups = simulate_60s(true, None);
+    let animated_wakeups = simulate_60s(true, Some(&sample_anim));
+    let legacy_33ms_wakeups = 60_000 / 33; // 1818 wakeups previously for EVERY visible pet
+
+    assert!(
+        (115..=125).contains(&hidden_wakeups),
+        "expected ~120 hidden wakeups in 60s, got {hidden_wakeups}"
+    );
+    assert!(
+        (235..=245).contains(&static_wakeups),
+        "expected ~240 static visible wakeups in 60s, got {static_wakeups}"
+    );
+    assert!(
+        (750..=850).contains(&animated_wakeups),
+        "expected ~800 animated wakeups in 60s (600 GIF frames + 200 non-overlapping 250ms DB polls), got {animated_wakeups}"
+    );
+    assert!(hidden_wakeups < static_wakeups);
+    assert!(static_wakeups < animated_wakeups);
+    assert!(animated_wakeups * 2 < legacy_33ms_wakeups);
+
+    // Verify exact deadline responsiveness (hover, toast, wild countdown, DB sync, ceremony, uploads)
+    let base = RepaintScheduleInput {
+        now: t0,
+        pet_visible: true,
+        hub_open: false,
+        is_dragging: false,
+        gentle_roam_active: false,
+        has_ceremony: false,
+        has_catch_anim: false,
+        has_hearts: false,
+        has_pack_job: false,
+        has_pending_gif_uploads: false,
+        next_gif_frame_ms: None,
+        mood: CompanionMood::Idle,
+        partner_is_shiny: false,
+        has_ready_evolutions: false,
+        hover_active_until: None,
+        toast_expires_at: None,
+        celebrating_until: None,
+        cli_thinking_until: None,
+        napping_at: None,
+        wild_next_second_ms: None,
+        catch_settled_until: None,
+        pos_save_at: None,
+        next_db_poll_at: t0 + Duration::from_millis(250),
+        elapsed_ms: 0,
+    };
+
+    let mut hover_in = base.clone();
+    hover_in.hover_active_until = Some(t0 + Duration::from_millis(90));
+    assert_eq!(compute_next_repaint_delay(&hover_in), Duration::from_millis(90));
+
+    let mut toast_in = base.clone();
+    toast_in.toast_expires_at = Some(t0 + Duration::from_millis(75));
+    assert_eq!(compute_next_repaint_delay(&toast_in), Duration::from_millis(75));
+
+    let mut wild_in = base.clone();
+    wild_in.wild_next_second_ms = Some(120);
+    assert_eq!(compute_next_repaint_delay(&wild_in), Duration::from_millis(120));
+
+    let mut db_in = base.clone();
+    db_in.next_db_poll_at = t0 + Duration::from_millis(60);
+    assert_eq!(compute_next_repaint_delay(&db_in), Duration::from_millis(60));
+
+    let mut upload_in = base.clone();
+    upload_in.has_pending_gif_uploads = true;
+    assert_eq!(compute_next_repaint_delay(&upload_in), Duration::from_millis(16));
+
+    let mut roam_in = base;
+    roam_in.gentle_roam_active = true;
+    assert_eq!(compute_next_repaint_delay(&roam_in), Duration::from_millis(33));
+}
+
 
 

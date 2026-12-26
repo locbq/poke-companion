@@ -116,6 +116,10 @@ mod imp {
     }
 
     impl OverlaySync {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
         pub fn sync(&mut self, bring_hub_front: bool) {
             let Some(mtm) = MainThreadMarker::new() else {
                 return;
@@ -413,6 +417,10 @@ mod imp {
     }
 
     impl OverlaySync {
+        pub fn new() -> Self {
+            Self::default()
+        }
+
         pub fn sync(&mut self, _bring_hub_front: bool) {
             struct EnumState {
                 my_pid: u32,
@@ -476,6 +484,10 @@ mod imp {
     pub struct OverlaySync;
 
     impl OverlaySync {
+        pub fn new() -> Self {
+            Self
+        }
+
         pub fn sync(&mut self, _bring_hub_front: bool) {}
     }
 }

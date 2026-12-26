@@ -615,16 +615,31 @@ pub fn spawn_connector_daemon(
     stop: Arc<AtomicBool>,
     refresh_statuses: Arc<AtomicBool>,
 ) -> Receiver<ConnectorUpdate> {
+    spawn_connector_daemon_with_wakeup(config, stop, refresh_statuses, None)
+}
+
+/// Same as `spawn_connector_daemon`, invoking `wakeup` immediately whenever any update is pushed.
+pub fn spawn_connector_daemon_with_wakeup(
+    config: Arc<RwLock<ConnectionsConfig>>,
+    stop: Arc<AtomicBool>,
+    refresh_statuses: Arc<AtomicBool>,
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Receiver<ConnectorUpdate> {
     let (tx, rx) = mpsc::channel();
 
     thread::spawn(move || {
         let mut daemon = ConnectorDaemonState::new_default(Instant::now());
         // Initial seed + off-UI-thread status inspection ONLY for currently enabled providers
         let init_cfg = config.read().map(|g| g.clone()).unwrap_or_default();
-        for upd in daemon.poll_tick(Instant::now(), &init_cfg, true, 0) {
+        let init_updates = daemon.poll_tick(Instant::now(), &init_cfg, true, 0);
+        let init_any = !init_updates.is_empty();
+        for upd in init_updates {
             if tx.send(upd).is_err() {
                 return;
             }
+        }
+        if init_any && let Some(ref wake) = wakeup {
+            wake();
         }
 
         let mut last_tick = Instant::now();
@@ -649,10 +664,15 @@ pub fn spawn_connector_daemon(
             last_tick = now;
             let cfg_snap = config.read().map(|g| g.clone()).unwrap_or_default();
 
-            for upd in daemon.poll_tick(now, &cfg_snap, explicit_refresh, elapsed_secs) {
+            let updates = daemon.poll_tick(now, &cfg_snap, explicit_refresh, elapsed_secs);
+            let any = !updates.is_empty();
+            for upd in updates {
                 if tx.send(upd).is_err() {
                     return;
                 }
+            }
+            if any && let Some(ref wake) = wakeup {
+                wake();
             }
         }
     });
