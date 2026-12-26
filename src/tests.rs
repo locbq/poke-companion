@@ -2396,5 +2396,427 @@ fn gui_single_instance_lock_control_channel_stale_state_unrelated_pid_and_gracef
     assert_eq!(SessionLease::active_count(&paths), 0);
 }
 
+#[test]
+fn log_tail_handles_split_jsonl_rotation_two_sessions_disable_reenable_and_partial_gemini_json() {
+    use crate::signals::log_tail::{MAX_PARTIAL_LINE_BYTES, ProviderLogTracker};
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let claude_root = tmp.path().join("claude_projects");
+    std::fs::create_dir_all(&claude_root).unwrap();
+
+    let sess_a = claude_root.join("session_a.jsonl");
+    let sess_b = claude_root.join("session_b.jsonl");
+    std::fs::write(
+        &sess_a,
+        "{\"type\":\"assistant\",\"stop_reason\":\"end_turn\",\"uuid\":\"seed-old\"}\n",
+    )
+    .unwrap();
+    std::fs::write(&sess_b, "").unwrap();
+
+    let t0 = Instant::now();
+    let mut tracker =
+        ProviderLogTracker::new("claude_code", "claude", vec![claude_root.clone()], t0);
+
+    // Disabled provider performs zero disk access
+    assert!(tracker.poll(t0).is_empty());
+    assert_eq!(tracker.metrics.dir_visits, 0);
+    assert_eq!(tracker.metrics.file_stats, 0);
+    assert_eq!(tracker.metrics.file_reads, 0);
+
+    // Enable -> seeds at EOF so historical record does NOT replay
+    tracker.set_enabled(true);
+    assert!(tracker.poll(t0).is_empty());
+
+    // 1. Split JSONL write across two polls must NOT lose the event
+    let line = "{\"type\":\"assistant\",\"stop_reason\":\"end_turn\",\"uuid\":\"split-1\"}\n";
+    let (half1, half2) = line.split_at(line.len() / 2);
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&sess_a).unwrap();
+        f.write_all(half1.as_bytes()).unwrap();
+        f.flush().unwrap();
+    }
+    let t1 = t0 + Duration::from_secs(2);
+    assert!(
+        tracker.poll(t1).is_empty(),
+        "incomplete JSONL record without newline must be buffered, not dropped or prematurely emitted"
+    );
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&sess_a).unwrap();
+        f.write_all(half2.as_bytes()).unwrap();
+        f.flush().unwrap();
+    }
+    let t2 = t1 + Duration::from_secs(2);
+    let evs = tracker.poll(t2);
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].kind, TaskSignalKind::AiTurn);
+
+    // 2. Two concurrent sessions both emit events with distinct session_keys
+    {
+        let mut fa = std::fs::OpenOptions::new().append(true).open(&sess_a).unwrap();
+        fa.write_all(
+            b"{\"type\":\"assistant\",\"stop_reason\":\"end_turn\",\"uuid\":\"conc-a\",\"sessionId\":\"sess-A\"}\n",
+        )
+        .unwrap();
+        let mut fb = std::fs::OpenOptions::new().append(true).open(&sess_b).unwrap();
+        fb.write_all(
+            b"{\"type\":\"assistant\",\"stop_reason\":\"end_turn\",\"uuid\":\"conc-b\",\"sessionId\":\"sess-B\"}\n",
+        )
+        .unwrap();
+    }
+    let t3 = t2 + Duration::from_secs(2);
+    let conc_evs = tracker.poll(t3);
+    assert_eq!(conc_evs.len(), 2, "both concurrent sessions must emit events");
+    assert_ne!(conc_evs[0].session_key, conc_evs[1].session_key);
+
+    // 3. Oversized partial record without newline is capped and recovers cleanly after next newline
+    {
+        let mut fa = std::fs::OpenOptions::new().append(true).open(&sess_a).unwrap();
+        let huge = vec![b'x'; MAX_PARTIAL_LINE_BYTES + 128];
+        fa.write_all(&huge).unwrap();
+    }
+    let t4 = t3 + Duration::from_secs(2);
+    assert!(tracker.poll(t4).is_empty());
+    {
+        let mut fa = std::fs::OpenOptions::new().append(true).open(&sess_a).unwrap();
+        fa.write_all(b"\n{\"type\":\"assistant\",\"stop_reason\":\"end_turn\",\"uuid\":\"after-cap\"}\n")
+            .unwrap();
+    }
+    let t5 = t4 + Duration::from_secs(2);
+    let after_cap = tracker.poll(t5);
+    assert_eq!(after_cap.len(), 1);
+
+    // 4. Rotation / truncation resets offset and captures the new line
+    let rotated_tmp = claude_root.join("rotated.tmp");
+    std::fs::write(
+        &rotated_tmp,
+        "{\"type\":\"assistant\",\"stop_reason\":\"end_turn\",\"uuid\":\"rotated-1\"}\n",
+    )
+    .unwrap();
+    std::fs::rename(&rotated_tmp, &sess_a).unwrap();
+    let t6 = t5 + Duration::from_secs(2);
+    let rot_evs = tracker.poll(t6);
+    assert_eq!(rot_evs.len(), 1, "log rotation must reset offset and emit new event");
+
+    // 5. Disable -> zero disk access, writes while disabled are ignored upon re-enable
+    tracker.set_enabled(false);
+    let stats_before = tracker.metrics.clone();
+    {
+        let mut fa = std::fs::OpenOptions::new().append(true).open(&sess_a).unwrap();
+        fa.write_all(
+            b"{\"type\":\"assistant\",\"stop_reason\":\"end_turn\",\"uuid\":\"while-disabled\"}\n",
+        )
+        .unwrap();
+    }
+    let t7 = t6 + Duration::from_secs(2);
+    assert!(tracker.poll(t7).is_empty());
+    assert_eq!(tracker.metrics, stats_before, "disabled provider must perform zero disk access");
+
+    tracker.set_enabled(true);
+    let t8 = t7 + Duration::from_secs(2);
+    assert!(
+        tracker.poll(t8).is_empty(),
+        "re-enable must re-seed at EOF without replaying events written while disabled"
+    );
+    {
+        let mut fa = std::fs::OpenOptions::new().append(true).open(&sess_a).unwrap();
+        fa.write_all(
+            b"{\"type\":\"assistant\",\"stop_reason\":\"end_turn\",\"uuid\":\"after-reenable\"}\n",
+        )
+        .unwrap();
+    }
+    let t9 = t8 + Duration::from_secs(2);
+    assert_eq!(tracker.poll(t9).len(), 1);
+
+    // 6. Partial Gemini whole-file JSON does not advance baseline until complete valid JSON parse
+    let gemini_root = tmp.path().join("gemini_tmp");
+    std::fs::create_dir_all(&gemini_root).unwrap();
+    let chat_json = gemini_root.join("chat.json");
+    std::fs::write(&chat_json, r#"{"messages":[{"type":"gemini","text":"initial"}]}"#).unwrap();
+
+    let mut g_tracker =
+        ProviderLogTracker::new("gemini", "gemini", vec![gemini_root.clone()], t0);
+    g_tracker.set_enabled(true);
+    assert!(g_tracker.poll(t0).is_empty()); // seeds baseline at 1 turn
+
+    // Mid-write truncated JSON (invalid)
+    std::fs::write(
+        &chat_json,
+        r#"{"messages":[{"type":"gemini","text":"initial"},{"type":"gemini","text":"trunc"#,
+    )
+    .unwrap();
+    assert!(
+        g_tracker.poll(t1).is_empty(),
+        "partial invalid Gemini JSON must not advance baseline or emit"
+    );
+
+    // Complete valid JSON with 2nd gemini turn
+    std::fs::write(
+        &chat_json,
+        r#"{"messages":[{"type":"gemini","text":"initial"},{"type":"gemini","text":"complete"}]}"#,
+    )
+    .unwrap();
+    let g_evs = g_tracker.poll(t2);
+    assert_eq!(g_evs.len(), 1, "completed valid Gemini JSON must emit AiTurn");
+    assert_eq!(g_evs[0].kind, TaskSignalKind::AiTurn);
+}
+
+#[test]
+fn connector_daemon_idle_60s_with_10000_historical_files_avoids_full_tree_scans_and_disabled_access()
+{
+    use crate::config::ConnectionsConfig;
+    use crate::signals::connectors::ConnectorDaemonState;
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let claude_root = tmp.path().join("claude_10k");
+    let disabled_root = tmp.path().join("codex_disabled");
+    std::fs::create_dir_all(&claude_root).unwrap();
+    std::fs::create_dir_all(&disabled_root).unwrap();
+
+    // Create 10,000 synthetic historical .jsonl files across 20 subdirectories (500 each)
+    for d in 0..20 {
+        let sub = claude_root.join(format!("proj_{d:02}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for f in 0..500 {
+            let p = sub.join(format!("hist_{f:03}.jsonl"));
+            std::fs::File::create(&p).unwrap();
+        }
+    }
+    for f in 0..50 {
+        std::fs::File::create(disabled_root.join(format!("old_{f}.jsonl"))).unwrap();
+    }
+
+    let mut transcript_roots = HashMap::new();
+    transcript_roots.insert("claude_code", vec![claude_root.clone()]);
+    transcript_roots.insert("codex", vec![disabled_root.clone()]);
+    let desktop_roots = HashMap::new();
+
+    let cfg = ConnectionsConfig {
+        antigravity: false,
+        codex: false,
+        chatgpt_desktop: false,
+        claude_code: true,
+        claude_desktop: false,
+        gemini: false,
+        desktop_presence_fallback: false,
+    };
+
+    let start = Instant::now();
+    let mut daemon = ConnectorDaemonState::new_with_roots(transcript_roots, desktop_roots, start);
+
+    // Initial seed tick
+    let _ = daemon.poll_tick(start, &cfg, true, 0);
+    let after_seed = daemon.metrics();
+    assert_eq!(after_seed.child_processes, 0);
+
+    // Simulate 60 idle seconds at 2s daemon cadence (30 ticks)
+    for step in 1..=30u64 {
+        let now = start + Duration::from_secs(step * 2);
+        let updates = daemon.poll_tick(now, &cfg, false, 2);
+        // No spurious signals during idle
+        assert!(
+            !updates
+                .iter()
+                .any(|u| matches!(u, crate::signals::connectors::ConnectorUpdate::Signal(_)))
+        );
+    }
+
+    let after_60s = daemon.metrics();
+    let steady_reconciles = after_60s.reconcile_walks - after_seed.reconcile_walks;
+    let steady_hook_reads = after_60s.hook_reads - after_seed.hook_reads;
+
+    // Backoff schedule (10s -> 20s -> 40s) runs at most 3 reconciliations over 60s instead of 30 two-second scans!
+    assert!(
+        steady_reconciles <= 3,
+        "expected <=3 backoff reconciliations in 60s, got {steady_reconciles}"
+    );
+    // Hook status refresh runs only on 30s background reconciliation (2 * 3 = 6 reads over 60s, zero per-frame!)
+    assert!(
+        steady_hook_reads <= 6,
+        "expected <=6 background hook reads in 60s, got {steady_hook_reads}"
+    );
+    assert_eq!(
+        after_60s.child_processes, 0,
+        "zero foreground child processes when desktop_presence_fallback is disabled"
+    );
+}
+
+#[test]
+fn git_watcher_tracks_clean_transitions_and_distinguishes_git_failures() {
+    use crate::signals::git_watcher::GitWatcherState;
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+    let mut gw = GitWatcherState::with_cooldown(
+        "claude".to_string(),
+        Some("aaa111".to_string()),
+        Some(String::new()),
+        t0,
+        Duration::from_secs(5),
+    );
+
+    // 1. Clean -> dirty triggers GitDiff
+    let ev1 = gw.observe(
+        t0 + Duration::from_secs(10),
+        Some("aaa111".to_string()),
+        Some(" M src/lib.rs".to_string()),
+        || None,
+    );
+    assert!(matches!(ev1, Some(e) if e.kind == TaskSignalKind::GitDiff));
+    assert_eq!(gw.last_status(), Some(" M src/lib.rs"));
+
+    // 2. Failed git status (None) must NOT overwrite remembered status with clean ""
+    let ev_err = gw.observe(
+        t0 + Duration::from_secs(20),
+        Some("aaa111".to_string()),
+        None,
+        || None,
+    );
+    assert!(ev_err.is_none());
+    assert_eq!(gw.last_status(), Some(" M src/lib.rs"));
+
+    // 3. Same dirty state after failure does not falsely re-trigger
+    let ev_same = gw.observe(
+        t0 + Duration::from_secs(30),
+        Some("aaa111".to_string()),
+        Some(" M src/lib.rs".to_string()),
+        || None,
+    );
+    assert!(ev_same.is_none());
+
+    // 4. Transition to clean (Some("")) updates remembered status to Some("")
+    let ev_clean = gw.observe(
+        t0 + Duration::from_secs(40),
+        Some("aaa111".to_string()),
+        Some(String::new()),
+        || None,
+    );
+    assert!(ev_clean.is_none());
+    assert_eq!(gw.last_status(), Some(""));
+
+    // 5. Identical dirty state after clean DOES trigger GitDiff!
+    let ev_second_dirty = gw.observe(
+        t0 + Duration::from_secs(50),
+        Some("aaa111".to_string()),
+        Some(" M src/lib.rs".to_string()),
+        || None,
+    );
+    assert!(matches!(ev_second_dirty, Some(e) if e.kind == TaskSignalKind::GitDiff));
+
+    // 6. Commit updates HEAD and attaches stable commit event_key
+    let ev_commit = gw.observe(
+        t0 + Duration::from_secs(60),
+        Some("bbb222".to_string()),
+        Some(String::new()),
+        || Some("feat: ship fix".to_string()),
+    );
+    let ev_commit = ev_commit.expect("commit must emit GitCommit");
+    assert_eq!(ev_commit.kind, TaskSignalKind::GitCommit);
+    assert_eq!(ev_commit.event_key.as_deref(), Some("git:commit:bbb222"));
+}
+
+#[test]
+fn cross_process_and_cross_source_dedup_counts_one_turn_once_and_preserves_distinct_sessions() {
+    use crate::signals::hooks::resolve_hook_emit_event;
+    use crate::signals::log_tail::ProviderLogTracker;
+    use crate::signals::{SignalEvent, SignalSource};
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let cfg = AppConfig::default();
+
+    let mut gui_store = Store::open(&paths.db_file, "DedupTrainer").unwrap();
+    let mut wrapper_store = Store::open(&paths.db_file, "DedupTrainer").unwrap();
+    let mut hook_store = Store::open(&paths.db_file, "DedupTrainer").unwrap();
+    GameEngine::choose_starter(&mut gui_store, &dex, 25, None, 256).unwrap();
+
+    // Shared transcript file tailed by BOTH GUI connector and CLI wrapper adapter
+    let log_dir = tmp.path().join("codex_sessions");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log_file = log_dir.join("session1.jsonl");
+    std::fs::write(&log_file, "").unwrap();
+
+    let t0 = Instant::now();
+    let mut gui_tracker = ProviderLogTracker::new("codex", "codex", vec![log_dir.clone()], t0);
+    let mut wrap_tracker = ProviderLogTracker::new("codex", "codex", vec![log_dir.clone()], t0);
+    gui_tracker.set_enabled(true);
+    wrap_tracker.set_enabled(true);
+    let _ = gui_tracker.poll(t0);
+    let _ = wrap_tracker.poll(t0);
+
+    // One synthetic turn written to log AND delivered via Codex notify hook AND detected via PTY
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log_file).unwrap();
+        f.write_all(
+            b"{\"type\":\"task_complete\",\"turn-id\":\"turn-42\",\"thread-id\":\"thread-A\"}\n",
+        )
+        .unwrap();
+    }
+    let t1 = t0 + Duration::from_secs(2);
+    let gui_evs = gui_tracker.poll(t1);
+    let wrap_evs = wrap_tracker.poll(t1);
+    assert_eq!(gui_evs.len(), 1);
+    assert_eq!(wrap_evs.len(), 1);
+    assert_eq!(gui_evs[0].event_key, wrap_evs[0].event_key);
+
+    let hook_ev = resolve_hook_emit_event(
+        "codex",
+        "stop",
+        Some("Codex turn"),
+        Some(r#"{"type":"agent-turn-complete","turn-id":"turn-42","thread-id":"thread-A"}"#),
+    )
+    .unwrap();
+    assert_eq!(hook_ev.event_key, gui_evs[0].event_key);
+
+    let pty_ev = SignalEvent {
+        provider: "codex".to_string(),
+        kind: TaskSignalKind::AiTurn,
+        summary: "Completed codex turn".to_string(),
+        source: SignalSource::Pty,
+        event_key: None,
+        session_key: None,
+    };
+
+    // Replay the same turn through hook, GUI, wrapper, and PTY -> EXACTLY ONE reward recorded!
+    let r_hook = GameEngine::award_signal_event(&mut hook_store, &dex, &cfg, &hook_ev).unwrap();
+    let r_gui = GameEngine::award_signal_event(&mut gui_store, &dex, &cfg, &gui_evs[0]).unwrap();
+    let r_wrap = GameEngine::award_signal_event(&mut wrapper_store, &dex, &cfg, &wrap_evs[0]).unwrap();
+    let r_pty = GameEngine::award_signal_event(&mut wrapper_store, &dex, &cfg, &pty_ev).unwrap();
+
+    assert!(r_hook.exp_gained > 0, "first delivery (hook) must award EXP");
+    assert_eq!(r_gui.exp_gained, 0, "GUI replay of same turn must be deduplicated");
+    assert_eq!(r_wrap.exp_gained, 0, "wrapper replay of same turn must be deduplicated");
+    assert_eq!(r_pty.exp_gained, 0, "PTY heuristic overlap for same turn must be deduplicated");
+    assert_eq!(gui_store.load_snapshot().unwrap().profile.total_tasks, 1);
+
+    // Two distinct turns in two DIFFERENT sessions (thread-B and thread-C) BOTH count!
+    let sess_b_ev = resolve_hook_emit_event(
+        "codex",
+        "stop",
+        Some("Turn B"),
+        Some(r#"{"type":"agent-turn-complete","turn-id":"turn-99","thread-id":"thread-B"}"#),
+    )
+    .unwrap();
+    let sess_c_log = SignalEvent {
+        provider: "codex".to_string(),
+        kind: TaskSignalKind::AiTurn,
+        summary: "Turn C".to_string(),
+        source: SignalSource::Log,
+        event_key: Some("evt:codex:turn:turn-100".to_string()),
+        session_key: Some("codex:different_session_c".to_string()),
+    };
+    let r_b = GameEngine::award_signal_event(&mut hook_store, &dex, &cfg, &sess_b_ev).unwrap();
+    let r_c = GameEngine::award_signal_event(&mut gui_store, &dex, &cfg, &sess_c_log).unwrap();
+    assert!(r_b.exp_gained > 0);
+    assert!(r_c.exp_gained > 0);
+    assert_eq!(gui_store.load_snapshot().unwrap().profile.total_tasks, 3);
+}
+
 
 

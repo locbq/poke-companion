@@ -30,7 +30,7 @@ use crate::gui::tray::{AppTray, TrayAction};
 use crate::pet::speech::{SpeechEvent, random_speech};
 use crate::pet::{self, GuiAcquireOutcome, GuiControlCommand, GuiInstanceGuard, PetPos};
 use crate::signals::CompanionMood;
-use crate::signals::connectors::{ConnectorUpdate, spawn_connector_daemon};
+use crate::signals::connectors::{ConnectorStatus, ConnectorUpdate, spawn_connector_daemon};
 use crate::signals::hooks::{install_hooks, uninstall_hooks};
 use crate::sprites::SpriteBank;
 use anyhow::Result;
@@ -81,6 +81,7 @@ pub enum GuiAction {
     TogglePresenceFallback(bool),
     InstallHook(String),
     UninstallHook(String),
+    RefreshConnectors,
     EnablePack(u8),
     DisablePack(u8),
     RepairPacks,
@@ -119,8 +120,10 @@ struct PokeGuiApp {
     // Background desktop app connector daemon
     conn_cfg: Arc<RwLock<ConnectionsConfig>>,
     conn_stop: Arc<AtomicBool>,
+    conn_refresh: Arc<AtomicBool>,
     conn_rx: Receiver<ConnectorUpdate>,
     active_app: Option<&'static str>,
+    connector_statuses: Vec<ConnectorStatus>,
 
     // Live mood & CLI sync
     booted_at: Instant,
@@ -176,7 +179,12 @@ impl PokeGuiApp {
         let known_revision = snapshot.profile.revision;
         let conn_cfg = Arc::new(RwLock::new(config.connections.clone()));
         let conn_stop = Arc::new(AtomicBool::new(false));
-        let conn_rx = spawn_connector_daemon(conn_cfg.clone(), conn_stop.clone());
+        let conn_refresh = Arc::new(AtomicBool::new(false));
+        let conn_rx = spawn_connector_daemon(
+            conn_cfg.clone(),
+            conn_stop.clone(),
+            conn_refresh.clone(),
+        );
         let tray = AppTray::init();
         let init_sz = pet_window_size(&config.hud.pet_size);
         let init_pos = pet::load_pet_pos(&paths)
@@ -202,8 +210,10 @@ impl PokeGuiApp {
             tray,
             conn_cfg,
             conn_stop,
+            conn_refresh,
             conn_rx,
             active_app: None,
+            connector_statuses: Vec::new(),
             booted_at: Instant::now(),
             last_db_poll: Instant::now(),
             last_cli_toast_id,
@@ -446,15 +456,16 @@ impl PokeGuiApp {
                         self.last_activity_at = Instant::now();
                     }
                 }
+                ConnectorUpdate::Statuses(statuses) => {
+                    self.connector_statuses = statuses;
+                }
                 ConnectorUpdate::Signal(sig) => {
                     self.last_activity_at = Instant::now();
-                    match GameEngine::award_signal(
+                    match GameEngine::award_signal_event(
                         &mut self.store,
                         &self.pokedex,
                         &self.config,
-                        &sig.provider,
-                        sig.kind,
-                        &sig.summary,
+                        &sig,
                     ) {
                         Ok(res) if res.exp_gained > 0 => {
                             self.reload_snapshot();
@@ -848,6 +859,13 @@ impl PokeGuiApp {
                 if let Ok(mut g) = self.conn_cfg.write() {
                     *g = self.config.connections.clone();
                 }
+                // Update cached toggle flag immediately for snappy UI, then reconcile off UI thread.
+                for st in &mut self.connector_statuses {
+                    if st.id == id {
+                        st.enabled = enabled;
+                    }
+                }
+                self.conn_refresh.store(true, Ordering::Release);
                 self.hub.status_banner = Some(format!(
                     "{} {}",
                     crate::signals::connectors::app_display_name(&id),
@@ -860,9 +878,11 @@ impl PokeGuiApp {
                 if let Ok(mut g) = self.conn_cfg.write() {
                     *g = self.config.connections.clone();
                 }
+                self.conn_refresh.store(true, Ordering::Release);
             }
             GuiAction::InstallHook(prov) => match install_hooks(Some(&prov)) {
                 Ok(()) => {
+                    self.conn_refresh.store(true, Ordering::Release);
                     self.hub.status_banner = Some(format!(
                         "Installed global hook for {prov} (original config backed up to .poke.bak)."
                     ));
@@ -873,12 +893,17 @@ impl PokeGuiApp {
             },
             GuiAction::UninstallHook(prov) => match uninstall_hooks(Some(&prov)) {
                 Ok(()) => {
+                    self.conn_refresh.store(true, Ordering::Release);
                     self.hub.status_banner = Some(format!("Removed global hook for {prov}."));
                 }
                 Err(e) => {
                     self.hub.status_banner = Some(format!("Hook uninstall failed: {e}"));
                 }
             },
+            GuiAction::RefreshConnectors => {
+                self.conn_refresh.store(true, Ordering::Release);
+                self.hub.status_banner = Some("Refreshing connector status in background...".to_string());
+            }
             GuiAction::EnablePack(gen_num) => {
                 if is_pack_cached(&self.paths.packs_dir, gen_num) {
                     if !self.config.gameplay.enabled_generations.contains(&gen_num) {
@@ -1218,6 +1243,7 @@ impl eframe::App for PokeGuiApp {
                 &self.paths,
                 &mut self.textures,
                 self.active_app,
+                &self.connector_statuses,
                 self.pack_progress.as_ref(),
                 elapsed_ms,
             );

@@ -99,6 +99,20 @@ impl Store {
                 coins_awarded INTEGER NOT NULL,
                 summary TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS signal_dedup (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_key TEXT UNIQUE,
+                provider TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                source TEXT NOT NULL,
+                priority INTEGER NOT NULL,
+                session_key TEXT,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_signal_dedup_lookup
+                ON signal_dedup (provider, kind, created_at_ms);
             ",
         )?;
 

@@ -72,6 +72,9 @@ impl PtyTurnDetector {
                     provider: self.provider.clone(),
                     kind: TaskSignalKind::ToolBurst,
                     summary: format!("{} active tool burst", self.provider),
+                    source: crate::signals::SignalSource::Pty,
+                    event_key: None,
+                    session_key: None,
                 });
             }
         }
@@ -98,6 +101,9 @@ impl PtyTurnDetector {
                     provider: self.provider.clone(),
                     kind: TaskSignalKind::AiTurn,
                     summary: format!("Completed {} turn", self.provider),
+                    source: crate::signals::SignalSource::Pty,
+                    event_key: None,
+                    session_key: None,
                 });
             }
         }

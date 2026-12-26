@@ -240,6 +240,44 @@ impl GameEngine {
         kind: TaskSignalKind,
         summary: &str,
     ) -> Result<AwardResult> {
+        let ev = crate::signals::SignalEvent {
+            provider: provider.to_string(),
+            kind,
+            summary: summary.to_string(),
+            source: crate::signals::SignalSource::Direct,
+            event_key: None,
+            session_key: None,
+        };
+        Self::award_signal_event(store, pokedex, config, &ev)
+    }
+
+    /// Transactionally deduplicates and awards a `SignalEvent` from hooks, logs, PTY heuristics,
+    /// desktop connectors, or git watchers inside a single `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Deduplication rules:
+    /// 1. Exact `event_key` uniqueness across all processes (GUI, CLI wrapper, hooks).
+    /// 2. Cross-source overlap window (`8s`) for the same normalized `(provider, kind)` across
+    ///    different sources (`Hook > Log > Desktop > Pty`) when `session_key` matches or either
+    ///    side lacks a session identity — preventing double-counting one turn across hook/log/PTY
+    ///    without suppressing distinct sessions or genuine adjacent turns.
+    pub fn award_signal_event(
+        store: &mut Store,
+        pokedex: &Pokedex,
+        config: &AppConfig,
+        event: &crate::signals::SignalEvent,
+    ) -> Result<AwardResult> {
+        use crate::signals::SignalSource;
+        use crate::signals::log_tail::normalize_provider_key;
+        use rusqlite::OptionalExtension;
+
+        const CROSS_SOURCE_DEDUP_WINDOW_MS: i64 = 8_000;
+        const DEDUP_RETENTION_MS: i64 = 24 * 60 * 60 * 1000;
+
+        let provider = event.provider.as_str();
+        let kind = event.kind;
+        let summary = event.summary.as_str();
+        let norm_provider = normalize_provider_key(provider);
+        let now_ms = crate::pet::now_ms();
         let pacing: PacingPreset = config.gameplay.pacing;
         let today = Local::now().date_naive();
         let today_str = today.format("%Y-%m-%d").to_string();
@@ -249,6 +287,78 @@ impl GameEngine {
             let Some(partner) = load_active_partner_tx(tx)? else {
                 return Ok((false, AwardResult::default()));
             };
+
+            if event.source != SignalSource::Direct {
+                // Rule 1: Exact stable event key dedup (cross-process & idempotent replays)
+                if let Some(ref key) = event.event_key {
+                    let exists: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM signal_dedup WHERE event_key = ?1 LIMIT 1",
+                            [key],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if exists.is_some() {
+                        return Ok((false, AwardResult::default()));
+                    }
+                }
+
+                // Rule 2: Cross-source overlap dedup for the same turn/tool burst without suppressing
+                // distinct sessions (two different non-null session_keys both count!).
+                if matches!(kind, TaskSignalKind::AiTurn | TaskSignalKind::ToolBurst)
+                    && matches!(
+                        event.source,
+                        SignalSource::Hook | SignalSource::Log | SignalSource::Pty | SignalSource::Desktop
+                    )
+                {
+                    let cutoff = now_ms.saturating_sub(CROSS_SOURCE_DEDUP_WINDOW_MS);
+                    let mut stmt = tx.prepare(
+                        "SELECT session_key FROM signal_dedup
+                         WHERE provider = ?1 AND kind = ?2 AND source != ?3 AND created_at_ms >= ?4",
+                    )?;
+                    let rows = stmt.query_map(
+                        rusqlite::params![norm_provider, kind.key(), event.source.key(), cutoff],
+                        |r| r.get::<_, Option<String>>(0),
+                    )?;
+                    let mut suppressed = false;
+                    for row in rows {
+                        let existing_session = row?;
+                        let same_or_unscoped = match (&existing_session, &event.session_key) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => true,
+                        };
+                        if same_or_unscoped {
+                            suppressed = true;
+                            break;
+                        }
+                    }
+                    drop(stmt);
+                    if suppressed {
+                        return Ok((false, AwardResult::default()));
+                    }
+                }
+
+                tx.execute(
+                    "INSERT INTO signal_dedup (event_key, provider, kind, source, priority, session_key, created_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    rusqlite::params![
+                        event.event_key.as_deref(),
+                        norm_provider,
+                        kind.key(),
+                        event.source.key(),
+                        event.source.priority(),
+                        event.session_key.as_deref(),
+                        now_ms,
+                    ],
+                )?;
+
+                // Keep dedup table bounded in size
+                let expire_before = now_ms.saturating_sub(DEDUP_RETENTION_MS);
+                tx.execute(
+                    "DELETE FROM signal_dedup WHERE created_at_ms < ?1",
+                    [expire_before],
+                )?;
+            }
 
             let mut out = AwardResult {
                 partner_species_id: Some(partner.species_id),
@@ -965,6 +1075,7 @@ impl GameEngine {
             tx.execute("DELETE FROM inventory", [])?;
             tx.execute("DELETE FROM wild_encounter", [])?;
             tx.execute("DELETE FROM activity_log", [])?;
+            tx.execute("DELETE FROM signal_dedup", [])?;
             tx.execute(
                 "DELETE FROM meta WHERE key IN ('active_pokemon_id', 'last_active_date')",
                 [],

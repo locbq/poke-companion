@@ -115,7 +115,7 @@ impl Default for HudConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ConnectionsConfig {
     /// Connect to Antigravity Desktop App, IDE, and `agy` CLI transcripts.

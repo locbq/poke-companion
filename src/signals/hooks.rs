@@ -88,27 +88,69 @@ pub fn resolve_hook_emit_signal(
     detail: Option<&str>,
     payload: Option<&str>,
 ) -> Option<(TaskSignalKind, String)> {
+    resolve_hook_emit_event(provider, event, detail, payload).map(|ev| (ev.kind, ev.summary))
+}
+
+pub fn resolve_hook_emit_event(
+    provider: &str,
+    event: &str,
+    detail: Option<&str>,
+    payload: Option<&str>,
+) -> Option<crate::signals::SignalEvent> {
+    use crate::signals::log_tail::{hash_hex, normalize_provider_key};
+    use crate::signals::{SignalEvent, SignalSource};
+
     let summary = detail
         .map(str::to_string)
         .unwrap_or_else(|| format!("{provider} {event} event"));
 
-    if provider.eq_ignore_ascii_case("codex")
-        && let Some(raw_payload) = payload
+    let mut extracted_event_id: Option<String> = None;
+    let mut extracted_session_id: Option<String> = None;
+
+    if let Some(raw_payload) = payload
+        && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_payload)
     {
-        let parsed: Value = serde_json::from_str(raw_payload).ok()?;
-        let event_type = parsed.as_object()?.get("type")?.as_str()?;
-        return match event_type {
-            "agent-turn-complete" => Some((TaskSignalKind::AiTurn, summary)),
-            _ => None,
-        };
+        if provider.eq_ignore_ascii_case("codex") {
+            let event_type = map.get("type")?.as_str()?;
+            if event_type != "agent-turn-complete" {
+                return None;
+            }
+        }
+        extracted_event_id = ["turn-id", "turn_id", "uuid", "event_id", "message_id", "id"]
+            .iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_str).map(str::to_string));
+        extracted_session_id = ["thread-id", "thread_id", "session_id", "sessionId", "conversation_id"]
+            .iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_str).map(str::to_string));
+    } else if provider.eq_ignore_ascii_case("codex") && payload.is_some() {
+        // Malformed Codex notify JSON payload must be ignored.
+        return None;
     }
 
-    let kind = match event {
-        "tool" => TaskSignalKind::ToolBurst,
-        "commit" => TaskSignalKind::GitCommit,
-        _ => TaskSignalKind::AiTurn,
+    let kind = if provider.eq_ignore_ascii_case("codex") && payload.is_some() {
+        TaskSignalKind::AiTurn
+    } else {
+        match event {
+            "tool" => TaskSignalKind::ToolBurst,
+            "commit" => TaskSignalKind::GitCommit,
+            _ => TaskSignalKind::AiTurn,
+        }
     };
-    Some((kind, summary))
+
+    let norm_prov = normalize_provider_key(provider);
+    let event_key = extracted_event_id
+        .map(|id| format!("evt:{norm_prov}:{}:{}", kind.key(), hash_hex(&id)));
+    let session_key = extracted_session_id
+        .map(|sid| format!("{norm_prov}:{}", hash_hex(&sid)));
+
+    Some(SignalEvent {
+        provider: provider.to_string(),
+        kind,
+        summary,
+        source: SignalSource::Hook,
+        event_key,
+        session_key,
+    })
 }
 
 pub fn print_hooks_status() -> Result<()> {

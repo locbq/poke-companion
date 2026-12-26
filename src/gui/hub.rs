@@ -9,7 +9,7 @@ use crate::game::{exp_progress_in_level, streak_multiplier};
 use crate::gui::GuiAction;
 use crate::gui::pet_viewport::{draw_evolve_button, draw_status_dot, draw_type_pill};
 use crate::gui::textures::{TextureBank, fit_sprite_size};
-use crate::signals::connectors::{app_display_name, inspect_connectors};
+use crate::signals::connectors::{ConnectorStatus, app_display_name};
 use crate::sprites::SpriteBank;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
 
@@ -85,6 +85,7 @@ pub fn render_trainer_hub_viewport(
     paths: &AppPaths,
     textures: &mut TextureBank,
     active_app: Option<&str>,
+    connector_statuses: &[ConnectorStatus],
     pack_download: Option<&PackDownloadProgress>,
     elapsed_ms: u64,
 ) -> Vec<GuiAction> {
@@ -246,9 +247,13 @@ pub fn render_trainer_hub_viewport(
                     HubTab::Mart => {
                         render_mart_tab(ctx, ui, snapshot, sprites, textures, &mut actions)
                     }
-                    HubTab::Connections => {
-                        render_connections_tab(ui, config, active_app, &mut actions)
-                    }
+                    HubTab::Connections => render_connections_tab(
+                        ui,
+                        config,
+                        active_app,
+                        connector_statuses,
+                        &mut actions,
+                    ),
                     HubTab::Settings => render_settings_tab(
                         ctx,
                         ui,
@@ -1249,6 +1254,7 @@ fn render_connections_tab(
     ui: &mut egui::Ui,
     config: &AppConfig,
     active_app: Option<&str>,
+    statuses: &[ConnectorStatus],
     actions: &mut Vec<GuiAction>,
 ) {
     let banner_w = (ui.available_width() - 24.0).max(260.0);
@@ -1272,11 +1278,28 @@ fn render_connections_tab(
                             .color(Color32::from_rgb(206, 218, 238)),
                     );
                 });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(
+                            RichText::new("Refresh Status")
+                                .size(11.5)
+                                .color(Color32::from_rgb(222, 234, 250)),
+                        )
+                        .clicked()
+                    {
+                        actions.push(GuiAction::RefreshConnectors);
+                    }
+                    ui.label(
+                        RichText::new("Status is cached in the background and refreshed automatically on changes.")
+                            .size(11.0)
+                            .color(Color32::from_rgb(142, 156, 180)),
+                    );
+                });
             });
         });
     ui.add_space(10.0);
 
-    let statuses = inspect_connectors(&config.connections);
     egui::ScrollArea::vertical()
         .id_salt("connections_scroll")
         .show(ui, |ui| {
