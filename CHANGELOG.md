@@ -36,3 +36,10 @@ This release brings new improvements and refinements to **Poke Companion v0.2.3*
 ### 🔧 Improvements & Bug Fixes
 - Remove POSIX backslash continuation in Windows release step (#2).
 - Use single macOS runner and defer release tagging until builds pass (#1).
+
+## [v0.2.4] — 2026-12-26
+
+This release brings new improvements and refinements to **Poke Companion v0.2.4**.
+
+### 🔧 Improvements & Bug Fixes
+- Protect settings files and validate Codex notify payloads (#10) (#15).
