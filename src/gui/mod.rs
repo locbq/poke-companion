@@ -425,38 +425,48 @@ impl PokeGuiApp {
                 }
                 ConnectorUpdate::Signal(sig) => {
                     self.last_activity_at = Instant::now();
-                    if let Ok(res) = GameEngine::award_signal(
+                    match GameEngine::award_signal(
                         &mut self.store,
                         &self.pokedex,
                         &self.config,
                         &sig.provider,
                         sig.kind,
                         &sig.summary,
-                    ) && res.exp_gained > 0
-                    {
-                        self.reload_snapshot();
-                        let ptype = self.partner_primary_type();
-                        let (toast, mood) = pet::speech_from_award(
-                            &res,
-                            Some(sig.kind),
-                            ptype,
-                            &self.pokedex,
-                            &self.config,
-                        );
-                        if mood == CompanionMood::Celebrating {
-                            self.celebrating_until = Some(Instant::now() + Duration::from_secs(5));
+                    ) {
+                        Ok(res) if res.exp_gained > 0 => {
+                            self.reload_snapshot();
+                            let ptype = res
+                                .partner_species_id
+                                .and_then(|id| self.pokedex.get(id))
+                                .map(|s| s.primary_type())
+                                .or_else(|| self.partner_primary_type());
+                            let (toast, mood) = pet::speech_from_award(
+                                &res,
+                                Some(sig.kind),
+                                ptype,
+                                &self.pokedex,
+                                &self.config,
+                            );
+                            if mood == CompanionMood::Celebrating {
+                                self.celebrating_until =
+                                    Some(Instant::now() + Duration::from_secs(5));
+                            }
+                            if sig.kind == TaskSignalKind::ToolBurst
+                                && !res.leveled_up
+                                && res.pending_evolution.is_none()
+                                && res.spawned_encounter.is_none()
+                                && res.dropped_items.is_empty()
+                            {
+                                self.emit_working_speech();
+                            } else if self.config.hud.pet_speech
+                                && let Some(txt) = toast
+                            {
+                                self.set_toast(txt);
+                            }
                         }
-                        if sig.kind == TaskSignalKind::ToolBurst
-                            && !res.leveled_up
-                            && res.pending_evolution.is_none()
-                            && res.spawned_encounter.is_none()
-                            && res.dropped_items.is_empty()
-                        {
-                            self.emit_working_speech();
-                        } else if self.config.hud.pet_speech
-                            && let Some(txt) = toast
-                        {
-                            self.set_toast(txt);
+                        Ok(_) => {}
+                        Err(err) => {
+                            self.set_toast(format!("Save error: {err}"));
                         }
                     }
                 }
@@ -630,7 +640,13 @@ impl PokeGuiApp {
                 self.ceremony = Some(EvolutionCeremony::new(pending, &self.pokedex, is_shiny));
             }
             GuiAction::ThrowBall(ball_key) => {
-                match GameEngine::throw_ball(&mut self.store, &self.pokedex, &ball_key) {
+                let expected_id = self.snapshot.wild_encounter.as_ref().map(|w| w.encounter_id);
+                match GameEngine::throw_ball_for_encounter(
+                    &mut self.store,
+                    &self.pokedex,
+                    &ball_key,
+                    expected_id,
+                ) {
                     Ok(outcome) => {
                         let name = self
                             .pokedex
@@ -665,7 +681,8 @@ impl PokeGuiApp {
                 }
             }
             GuiAction::DismissWild => {
-                let _ = GameEngine::dismiss_wild_encounter(&mut self.store);
+                let expected_id = self.snapshot.wild_encounter.as_ref().map(|w| w.encounter_id);
+                let _ = GameEngine::dismiss_wild_encounter_for(&mut self.store, expected_id);
                 self.reload_snapshot();
                 self.set_toast("Got away safely!");
             }
@@ -695,35 +712,41 @@ impl PokeGuiApp {
                 species_id,
                 nickname,
             } => {
-                if let Ok(mon) = GameEngine::choose_starter(
+                match GameEngine::choose_starter(
                     &mut self.store,
                     &self.pokedex,
                     species_id,
                     nickname,
                     self.config.gameplay.shiny_odds_denom,
                 ) {
-                    self.reload_snapshot();
-                    let display_name = {
-                        let sp_name = self
-                            .pokedex
-                            .get(mon.species_id)
-                            .map(|s| s.name.as_str())
-                            .unwrap_or("Pokemon");
-                        mon.display_name(sp_name).to_string()
-                    };
-                    play_sfx(&self.config.audio, SfxKind::Catch);
-                    self.celebrating_until = Some(Instant::now() + Duration::from_secs(5));
-                    self.set_toast(format!(
-                        "Welcome, {}{}!",
-                        display_name,
-                        if mon.is_shiny { " ★SHINY" } else { "" }
-                    ));
-                    self.hub.status_banner = Some(format!(
-                        "Partner chosen: {display_name}! Look for them floating on your desktop."
-                    ));
-                    if !self.pet_visible {
-                        self.pet_visible = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    Ok(mon) => {
+                        self.reload_snapshot();
+                        let display_name = {
+                            let sp_name = self
+                                .pokedex
+                                .get(mon.species_id)
+                                .map(|s| s.name.as_str())
+                                .unwrap_or("Pokemon");
+                            mon.display_name(sp_name).to_string()
+                        };
+                        play_sfx(&self.config.audio, SfxKind::Catch);
+                        self.celebrating_until = Some(Instant::now() + Duration::from_secs(5));
+                        self.set_toast(format!(
+                            "Welcome, {}{}!",
+                            display_name,
+                            if mon.is_shiny { " ★SHINY" } else { "" }
+                        ));
+                        self.hub.status_banner = Some(format!(
+                            "Partner chosen: {display_name}! Look for them floating on your desktop."
+                        ));
+                        if !self.pet_visible {
+                            self.pet_visible = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        }
+                    }
+                    Err(err) => {
+                        self.reload_snapshot();
+                        self.hub.status_banner = Some(err.to_string());
                     }
                 }
             }
@@ -1125,23 +1148,29 @@ impl eframe::App for PokeGuiApp {
             );
             match ceremony.tick_outcome() {
                 CeremonyOutcome::CommitNow => {
-                    if let Ok(new_name) = GameEngine::complete_evolution(
+                    match GameEngine::complete_evolution(
                         &mut self.store,
                         &self.pokedex,
                         &ceremony.pending,
                     ) {
-                        ceremony.committed = true;
-                        play_sfx(&self.config.audio, SfxKind::Evolution);
-                        self.celebrating_until = Some(Instant::now() + Duration::from_secs(6));
-                        self.set_toast(random_speech(
-                            SpeechEvent::Evolved {
-                                new_name: &new_name,
-                            },
-                            self.partner_primary_type(),
-                        ));
-                        self.reload_snapshot();
-                    } else {
-                        ceremony.committed = true;
+                        Ok(new_name) => {
+                            ceremony.committed = true;
+                            play_sfx(&self.config.audio, SfxKind::Evolution);
+                            self.celebrating_until =
+                                Some(Instant::now() + Duration::from_secs(6));
+                            self.set_toast(random_speech(
+                                SpeechEvent::Evolved {
+                                    new_name: &new_name,
+                                },
+                                self.partner_primary_type(),
+                            ));
+                            self.reload_snapshot();
+                        }
+                        Err(err) => {
+                            ceremony.committed = true;
+                            self.reload_snapshot();
+                            self.set_toast(err.to_string());
+                        }
                     }
                 }
                 CeremonyOutcome::Cancelled => {

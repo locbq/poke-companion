@@ -42,6 +42,22 @@ fn main() -> Result<()> {
     }
 
     let paths = AppPaths::resolve()?;
+
+    // Launch or stop the native floating desktop pet & Menu Bar / System Tray GUI
+    // (does not need Pokedex or SQLite initialization)
+    if let Some(Command::Pet { stop }) = cli.command {
+        if stop {
+            pet::stop_gui_process(&paths)?;
+            println!("Closed native Poke Companion GUI.");
+        } else {
+            pet::ensure_gui_running(&paths)?;
+            println!(
+                "Native Poke Companion GUI launched! Look for the floating Pokemon pet and Menu Bar / System Tray icon."
+            );
+        }
+        return Ok(());
+    }
+
     let mut config = AppConfig::load_or_create(&paths)?;
 
     match &cli.command {
@@ -80,29 +96,13 @@ fn main() -> Result<()> {
         };
         let res = GameEngine::award_signal(&mut store, &pokedex, &config, &provider, kind, &summary)?;
         if res.exp_gained > 0 {
-            let ptype = store
-                .load_snapshot()
-                .ok()
-                .and_then(|s| s.active_partner)
-                .and_then(|p| pokedex.get(p.species_id))
+            let ptype = res
+                .partner_species_id
+                .and_then(|id| pokedex.get(id))
                 .map(|s| s.primary_type());
             let (toast, mood) =
                 pet::speech_from_award(&res, Some(kind), ptype, &pokedex, &config);
             let _ = pet::write_cli_mood(&paths, &provider, mood, toast);
-        }
-        return Ok(());
-    }
-
-    // Launch or stop the native floating desktop pet & Menu Bar / System Tray GUI
-    if let Some(Command::Pet { stop }) = cli.command {
-        if stop {
-            pet::stop_gui_process(&paths)?;
-            println!("Closed native Poke Companion GUI.");
-        } else {
-            pet::ensure_gui_running(&paths)?;
-            println!(
-                "Native Poke Companion GUI launched! Look for the floating Pokemon pet and Menu Bar / System Tray icon."
-            );
         }
         return Ok(());
     }
@@ -157,8 +157,7 @@ fn main() -> Result<()> {
     }
 
     // Ensure trainer has chosen a starter before interactive CLI screens
-    let snap = store.load_snapshot()?;
-    if snap.active_partner.is_none() {
+    if !store.has_active_partner()? {
         let chosen = run_starter_picker(&mut store, &pokedex, &config)?;
         if !chosen {
             return Ok(());
@@ -285,9 +284,9 @@ fn main() -> Result<()> {
 
 fn print_status(store: &mut Store, pokedex: &Pokedex, paths: &AppPaths) -> Result<()> {
     let _ = GameEngine::expire_wild_encounter_if_needed(store, pokedex);
-    let snap = store.load_snapshot()?;
-    let p = &snap.profile;
-    match &snap.active_partner {
+    let summary = store.load_status_summary()?;
+    let p = &summary.profile;
+    match &summary.active_partner {
         Some(partner) => {
             let sp_name = pokedex
                 .get(partner.species_id)
@@ -313,18 +312,18 @@ fn print_status(store: &mut Store, pokedex: &Pokedex, paths: &AppPaths) -> Resul
     );
     println!(
         "Pokedex : {}/{} caught ({} seen, ★{} shiny)  |  Box: {} Pokemon",
-        snap.caught_species_count(),
+        summary.caught_species_count,
         pokedex.count(),
-        snap.seen_species_count(),
-        snap.shiny_species_count(),
-        snap.box_pokemon.len()
+        summary.seen_species_count,
+        summary.shiny_species_count,
+        summary.box_count
     );
     println!(
         "GUI Pet : {}  (active CLI sessions: {})",
         if pet::is_pet_running(paths) { "running" } else { "stopped" },
         pet::SessionLease::active_count(paths)
     );
-    if let Some(wild) = &snap.wild_encounter {
+    if let Some(wild) = &summary.wild_encounter {
         let wname = pokedex
             .get(wild.species_id)
             .map(|s| s.name.as_str())

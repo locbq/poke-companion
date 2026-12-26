@@ -195,6 +195,7 @@ pub fn roll_wild_encounter(
     let is_shiny = rng.gen_range(0..denom) == 0;
 
     Some(WildEncounter {
+        encounter_id: 0,
         species_id: species.id,
         level,
         is_shiny,

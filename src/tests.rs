@@ -1090,6 +1090,7 @@ fn wild_encounter_rarity_tiers_timeout_flee_and_no_flee_on_miss() {
 
     // Mainline catching: missed throws NEVER flee
     let mewtwo_wild = WildEncounter {
+        encounter_id: 1,
         species_id: 150,
         level: 40,
         is_shiny: false,
@@ -1104,6 +1105,7 @@ fn wild_encounter_rarity_tiers_timeout_flee_and_no_flee_on_miss() {
     // Timeout durations: 8 min normal, 16 min Shiny or Legendary
     let now = Utc::now();
     let normal_w = WildEncounter {
+        encounter_id: 2,
         species_id: 16,
         level: 5,
         is_shiny: false,
@@ -1111,6 +1113,7 @@ fn wild_encounter_rarity_tiers_timeout_flee_and_no_flee_on_miss() {
         source_reason: "test".into(),
     };
     let shiny_w = WildEncounter {
+        encounter_id: 3,
         species_id: 16,
         level: 5,
         is_shiny: true,
@@ -1486,4 +1489,460 @@ fn json_hooks_reject_malformed_shapes_preserve_siblings_and_protect_concurrent_w
         .collect();
     assert!(leftovers.is_empty(), "temporary file must be cleaned up on failure");
 }
+
+#[test]
+fn replaying_level_and_item_evolutions_leaves_save_state_and_revision_unchanged() {
+    use crate::game::is_stale_action_error;
+
+    let tmp = TempDir::new().unwrap();
+    let dex = Pokedex::load(tmp.path(), &[1]).unwrap();
+    let mut store = Store::open(&tmp.path().join("evo_replay.db"), "Ash").unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.gameplay.pacing = PacingPreset::Fast;
+
+    let starter = GameEngine::choose_starter(&mut store, &dex, 92, None, 99999).unwrap();
+
+    // Under-level evolution attempt must fail cleanly without mutating DB or revision
+    let rev_under = store.revision().unwrap();
+    let under_evo = PendingEvolution {
+        pokemon_id: starter.id,
+        from_species_id: 92,
+        to_species_id: 93,
+        consumed_item: None,
+    };
+    let under_err = GameEngine::complete_evolution(&mut store, &dex, &under_evo).unwrap_err();
+    assert!(is_stale_action_error(&under_err));
+    assert_eq!(store.revision().unwrap(), rev_under);
+
+    // Illegal target species must fail cleanly
+    let illegal_evo = PendingEvolution {
+        pokemon_id: starter.id,
+        from_species_id: 92,
+        to_species_id: 6,
+        consumed_item: None,
+    };
+    let illegal_err = GameEngine::complete_evolution(&mut store, &dex, &illegal_evo).unwrap_err();
+    assert!(is_stale_action_error(&illegal_err));
+    assert_eq!(store.revision().unwrap(), rev_under);
+
+    // Level Gastly up to Lv 25 pending evolution (Haunter #93)
+    let mut pending = None;
+    for i in 0..45 {
+        let res = GameEngine::award_signal(
+            &mut store,
+            &dex,
+            &cfg,
+            "claude",
+            TaskSignalKind::GitCommit,
+            &format!("Commit #{i}"),
+        )
+        .unwrap();
+        assert_eq!(res.partner_species_id, Some(92));
+        if let Some(p) = res.pending_evolution {
+            pending = Some(p);
+            break;
+        }
+    }
+    let level_pending = pending.expect("Gastly should hit Lv 25 pending evolution");
+
+    // Equipping Everstone blocks level evolution without touching balance or revision
+    GameEngine::cancel_evolution_hold_everstone(&mut store, starter.id).unwrap();
+    let rev_ev = store.revision().unwrap();
+    let coins_ev = store.load_snapshot().unwrap().profile.pokecoins;
+    let ev_err = GameEngine::complete_evolution(&mut store, &dex, &level_pending).unwrap_err();
+    assert!(is_stale_action_error(&ev_err));
+    assert_eq!(store.revision().unwrap(), rev_ev);
+    assert_eq!(store.load_snapshot().unwrap().profile.pokecoins, coins_ev);
+
+    // Remove Everstone and complete level evolution once
+    store
+        .transact(|tx| {
+            tx.execute(
+                "UPDATE pokemon SET everstone = 0 WHERE id = ?1",
+                rusqlite::params![starter.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let coins_before = store.load_snapshot().unwrap().profile.pokecoins;
+    let log_before = store.load_activity(200).unwrap().len();
+    let rev_before = store.revision().unwrap();
+
+    let first = GameEngine::complete_evolution(&mut store, &dex, &level_pending).unwrap();
+    assert_eq!(first, "Haunter");
+
+    let after_first = store.load_snapshot().unwrap();
+    let log_after_first = store.load_activity(200).unwrap().len();
+    let rev_after_first = store.revision().unwrap();
+    assert_eq!(after_first.profile.pokecoins, coins_before + 125);
+    assert_eq!(after_first.active_partner.as_ref().unwrap().species_id, 93);
+    assert_eq!(log_after_first, log_before + 1);
+    assert_eq!(rev_after_first, rev_before + 1);
+
+    // Replaying the EXACT same level evolution must fail as stale and leave everything unchanged
+    let replay_err = GameEngine::complete_evolution(&mut store, &dex, &level_pending).unwrap_err();
+    assert!(is_stale_action_error(&replay_err));
+    let after_replay = store.load_snapshot().unwrap();
+    assert_eq!(after_replay.profile.pokecoins, after_first.profile.pokecoins);
+    assert_eq!(after_replay.active_partner.as_ref().unwrap().species_id, 93);
+    assert_eq!(store.load_activity(200).unwrap().len(), log_after_first);
+    assert_eq!(store.revision().unwrap(), rev_after_first);
+
+    // Item evolution with 0 Link Cables must fail cleanly and leave Haunter unchanged
+    let gengar_pending = PendingEvolution {
+        pokemon_id: starter.id,
+        from_species_id: 93,
+        to_species_id: 94,
+        consumed_item: Some("link_cable".to_string()),
+    };
+    let no_item_err = GameEngine::complete_evolution(&mut store, &dex, &gengar_pending).unwrap_err();
+    assert!(is_stale_action_error(&no_item_err));
+    assert_eq!(
+        store.load_snapshot().unwrap().active_partner.unwrap().species_id,
+        93
+    );
+    assert_eq!(store.revision().unwrap(), rev_after_first);
+
+    // Buy 2 Link Cables, evolve once, then replay item evolution: second cable stays unspent!
+    GameEngine::buy_item(&mut store, "link_cable", 2).unwrap();
+    let before_item = store.load_snapshot().unwrap();
+    let cables_before = before_item.item_qty("link_cable");
+    let coins_before_item = before_item.profile.pokecoins;
+    let rev_before_item = store.revision().unwrap();
+    let log_before_item = store.load_activity(200).unwrap().len();
+
+    assert_eq!(
+        GameEngine::complete_evolution(&mut store, &dex, &gengar_pending).unwrap(),
+        "Gengar"
+    );
+    let after_item = store.load_snapshot().unwrap();
+    let rev_after_item = store.revision().unwrap();
+    let log_after_item = store.load_activity(200).unwrap().len();
+    assert_eq!(after_item.active_partner.as_ref().unwrap().species_id, 94);
+    assert_eq!(after_item.item_qty("link_cable"), cables_before - 1);
+    assert_eq!(after_item.profile.pokecoins, coins_before_item + 125);
+    assert_eq!(rev_after_item, rev_before_item + 1);
+    assert_eq!(log_after_item, log_before_item + 1);
+
+    // Replaying item evolution leaves balance, species, inventory, log, and revision unchanged
+    let replay_item_err =
+        GameEngine::complete_evolution(&mut store, &dex, &gengar_pending).unwrap_err();
+    assert!(is_stale_action_error(&replay_item_err));
+    let after_item_replay = store.load_snapshot().unwrap();
+    assert_eq!(after_item_replay.active_partner.as_ref().unwrap().species_id, 94);
+    assert_eq!(after_item_replay.item_qty("link_cable"), cables_before - 1);
+    assert_eq!(
+        after_item_replay.profile.pokecoins,
+        after_item.profile.pokecoins
+    );
+    assert_eq!(store.load_activity(200).unwrap().len(), log_after_item);
+    assert_eq!(store.revision().unwrap(), rev_after_item);
+}
+
+#[test]
+fn concurrent_connections_preserve_totals_single_ball_encounter_identity_and_single_starter() {
+    use crate::game::is_stale_action_error;
+    use chrono::{Duration as ChronoDuration, Utc};
+    use std::sync::{Arc, Barrier};
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("concurrent.db");
+    let dex = Arc::new(Pokedex::load(tmp.path(), &[1]).unwrap());
+
+    // Initialize DB schema once
+    let _init = Store::open(&db_path, "Red").unwrap();
+
+    // 1. Concurrent starter picks behind a barrier: exactly one succeeds, 1 Pokemon, 5 balls
+    {
+        let barrier = Arc::new(Barrier::new(2));
+        let p1 = db_path.clone();
+        let p2 = db_path.clone();
+        let d1 = dex.clone();
+        let d2 = dex.clone();
+        let b1 = barrier.clone();
+        let b2 = barrier.clone();
+
+        let t1 = std::thread::spawn(move || {
+            let mut s = Store::open(&p1, "Red").unwrap();
+            b1.wait();
+            GameEngine::choose_starter(&mut s, &d1, 1, None, 99999)
+        });
+        let t2 = std::thread::spawn(move || {
+            let mut s = Store::open(&p2, "Red").unwrap();
+            b2.wait();
+            GameEngine::choose_starter(&mut s, &d2, 4, None, 99999)
+        });
+
+        let r1 = t1.join().unwrap();
+        let r2 = t2.join().unwrap();
+        let successes = [r1.is_ok(), r2.is_ok()].into_iter().filter(|&x| x).count();
+        assert_eq!(successes, 1, "exactly one concurrent starter selection must win");
+        if let Err(e) = r1 {
+            assert!(is_stale_action_error(&e));
+        }
+        if let Err(e) = r2 {
+            assert!(is_stale_action_error(&e));
+        }
+
+        let verify = Store::open(&db_path, "Red").unwrap();
+        let snap = verify.load_snapshot().unwrap();
+        assert_eq!(snap.box_pokemon.len(), 1);
+        assert_eq!(snap.item_qty("poke_ball"), 5);
+    }
+
+    // 2. Simultaneous awards across two connections: zero lost EXP, coins, tasks, or revisions
+    {
+        let verify_before = Store::open(&db_path, "Red").unwrap();
+        let snap_before = verify_before.load_snapshot().unwrap();
+        let exp_before = snap_before.active_partner.as_ref().unwrap().exp;
+        let coins_before = snap_before.profile.pokecoins;
+        let tasks_before = snap_before.profile.total_tasks;
+        let rev_before = verify_before.revision().unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let per_thread = 25usize;
+        let mut handles = Vec::new();
+        for worker in 0..2 {
+            let p = db_path.clone();
+            let d = dex.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut s = Store::open(&p, "Red").unwrap();
+                let cfg = AppConfig::default();
+                b.wait();
+                let mut worker_exp = 0u64;
+                let mut worker_coins = 0i64;
+                for i in 0..per_thread {
+                    let res = GameEngine::award_signal(
+                        &mut s,
+                        &d,
+                        &cfg,
+                        "claude",
+                        TaskSignalKind::AiTurn,
+                        &format!("w{worker}-turn-{i}"),
+                    )
+                    .unwrap();
+                    worker_exp += res.exp_gained;
+                    worker_coins += res.coins_gained;
+                }
+                (worker_exp, worker_coins)
+            }));
+        }
+
+        let mut total_exp_gain = 0u64;
+        let mut total_coin_gain = 0i64;
+        for h in handles {
+            let (e, c) = h.join().unwrap();
+            total_exp_gain += e;
+            total_coin_gain += c;
+        }
+
+        let snap_after = verify_before.load_snapshot().unwrap();
+        assert_eq!(
+            snap_after.active_partner.as_ref().unwrap().exp,
+            exp_before + total_exp_gain
+        );
+        assert_eq!(snap_after.profile.pokecoins, coins_before + total_coin_gain);
+        assert_eq!(
+            snap_after.profile.total_tasks,
+            tasks_before + (per_thread * 2) as u64
+        );
+        assert_eq!(
+            verify_before.revision().unwrap(),
+            rev_before + (per_thread * 2) as i64
+        );
+    }
+
+    // 3. One remaining ball raced across two connections: exactly one throw succeeds
+    {
+        let mut setup = Store::open(&db_path, "Red").unwrap();
+        setup
+            .transact(|tx| {
+                tx.execute(
+                    "INSERT INTO inventory (item_key, quantity) VALUES ('poke_ball', 1)
+                     ON CONFLICT(item_key) DO UPDATE SET quantity = 1",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO wild_encounter (id, encounter_id, species_id, level, is_shiny, spawned_at, source_reason)
+                     VALUES (1, 500, 150, 40, 0, ?1, 'race-ball')",
+                    rusqlite::params![Utc::now().to_rfc3339()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let p = db_path.clone();
+            let d = dex.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut s = Store::open(&p, "Red").unwrap();
+                b.wait();
+                GameEngine::throw_ball_for_encounter(&mut s, &d, "poke_ball", Some(500))
+            }));
+        }
+
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let ok_count = results.iter().filter(|r| r.is_ok()).count();
+        let err_count = results.iter().filter(|r| r.is_err()).count();
+        assert_eq!(ok_count, 1, "only one connection may consume the last ball");
+        assert_eq!(err_count, 1, "second connection must fail with stale/out-of-balls");
+        assert_eq!(setup.load_snapshot().unwrap().item_qty("poke_ball"), 0);
+    }
+
+    // 4. Stale expiry / throw / dismiss against an older encounter_id cannot delete a replacement,
+    // and concurrent expiry of an expired encounter logs flee exactly once.
+    {
+        let mut setup = Store::open(&db_path, "Red").unwrap();
+        let fresh_ts = Utc::now().to_rfc3339();
+        setup
+            .transact(|tx| {
+                tx.execute(
+                    "INSERT INTO inventory (item_key, quantity) VALUES ('poke_ball', 3)
+                     ON CONFLICT(item_key) DO UPDATE SET quantity = 3",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO wild_encounter (id, encounter_id, species_id, level, is_shiny, spawned_at, source_reason)
+                     VALUES (1, 701, 25, 12, 0, ?1, 'replacement')",
+                    rusqlite::params![fresh_ts],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let rev_before = setup.revision().unwrap();
+        // Stale caller targeting old encounter_id = 700 must leave replacement 701 untouched
+        assert!(
+            GameEngine::expire_wild_encounter_for(&mut setup, &dex, Some(700))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !GameEngine::dismiss_wild_encounter_for(&mut setup, Some(700)).unwrap()
+        );
+        let stale_throw =
+            GameEngine::throw_ball_for_encounter(&mut setup, &dex, "poke_ball", Some(700))
+                .unwrap_err();
+        assert!(is_stale_action_error(&stale_throw));
+
+        let snap = setup.load_snapshot().unwrap();
+        assert_eq!(snap.wild_encounter.as_ref().unwrap().encounter_id, 701);
+        assert_eq!(snap.item_qty("poke_ball"), 3);
+        assert_eq!(setup.revision().unwrap(), rev_before);
+
+        // Concurrent expiry of expired encounter_id = 702: exactly one connection deletes & logs
+        let expired_ts = (Utc::now() - ChronoDuration::seconds(900)).to_rfc3339();
+        setup
+            .transact(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO wild_encounter (id, encounter_id, species_id, level, is_shiny, spawned_at, source_reason)
+                     VALUES (1, 702, 16, 5, 0, ?1, 'expired-race')",
+                    rusqlite::params![expired_ts],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let flee_before = setup
+            .load_activity(200)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.event_kind == "flee")
+            .count();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let p = db_path.clone();
+            let d = dex.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut s = Store::open(&p, "Red").unwrap();
+                b.wait();
+                GameEngine::expire_wild_encounter_for(&mut s, &d, Some(702)).unwrap()
+            }));
+        }
+        let fled_results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let fled_wins = fled_results.iter().filter(|r| r.is_some()).count();
+        assert_eq!(fled_wins, 1, "exactly one connection may expire encounter 702");
+        let flee_after = setup
+            .load_activity(200)
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.event_kind == "flee")
+            .count();
+        assert_eq!(flee_after, flee_before + 1);
+    }
+}
+
+#[test]
+fn query_plans_and_status_projection_avoid_materializing_large_box() {
+    let tmp = TempDir::new().unwrap();
+    let dex = Pokedex::load(tmp.path(), &[1]).unwrap();
+    let mut store = Store::open(&tmp.path().join("large_box.db"), "Blue").unwrap();
+    let cfg = AppConfig::default();
+
+    let starter = GameEngine::choose_starter(&mut store, &dex, 25, None, 99999).unwrap();
+
+    // Seed 10,000 synthetic box rows
+    store
+        .transact(|tx| {
+            let mut stmt = tx.prepare(
+                "INSERT INTO pokemon (species_id, nickname, level, exp, is_shiny, friendship, everstone, caught_at, caught_via)
+                 VALUES (?1, NULL, 5, 225, 0, 20, 0, '2026-01-01T00:00:00Z', 'poke_ball')",
+            )?;
+            for i in 0..10_000usize {
+                let sp = ((i % 151) + 1) as i64;
+                stmt.execute(rusqlite::params![sp])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Verify single-row active partner query uses INTEGER PRIMARY KEY lookup (no full table scan)
+    let plan = store
+        .explain_query_plan(
+            "SELECT id, species_id, nickname, level, exp, is_shiny, friendship, everstone, caught_at, caught_via
+             FROM pokemon WHERE id = 1",
+        )
+        .unwrap();
+    assert!(
+        plan.iter().any(|line| line.contains("INTEGER PRIMARY KEY")),
+        "expected primary-key point lookup, got plan: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("SCAN pokemon")),
+        "active partner lookup must not scan pokemon table: {plan:?}"
+    );
+
+    // Award signal returns partner_species_id directly without loading full box snapshot
+    let res = GameEngine::award_signal(
+        &mut store,
+        &dex,
+        &cfg,
+        "codex",
+        TaskSignalKind::AiTurn,
+        "large box turn",
+    )
+    .unwrap();
+    assert_eq!(res.partner_species_id, Some(starter.species_id));
+    assert!(res.exp_gained > 0);
+
+    // Lightweight StatusSummary matches full TrainerSnapshot counts accurately
+    let summary = store.load_status_summary().unwrap();
+    let full = store.load_snapshot().unwrap();
+    assert_eq!(summary.box_count, 10_001);
+    assert_eq!(summary.box_count, full.box_pokemon.len());
+    assert_eq!(summary.caught_species_count, full.caught_species_count());
+    assert_eq!(summary.seen_species_count, full.seen_species_count());
+    assert_eq!(summary.shiny_species_count, full.shiny_species_count());
+    assert_eq!(
+        summary.active_partner.as_ref().map(|p| (p.id, p.exp)),
+        full.active_partner.as_ref().map(|p| (p.id, p.exp))
+    );
+}
+
 

@@ -260,25 +260,32 @@ fn handle_floating_signal(
     sig: &SignalEvent,
     detector: &mut PtyTurnDetector,
 ) {
-    let Ok(res) = GameEngine::award_signal(
+    let res = match GameEngine::award_signal(
         store,
         pokedex,
         config,
         &sig.provider,
         sig.kind,
         &sig.summary,
-    ) else {
-        return;
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = pet::write_cli_mood(
+                paths,
+                provider,
+                detector.mood(),
+                Some(format!("Save error: {err}")),
+            );
+            return;
+        }
     };
     if res.exp_gained == 0 {
         return;
     }
 
-    let ptype = store
-        .load_snapshot()
-        .ok()
-        .and_then(|s| s.active_partner)
-        .and_then(|p| pokedex.get(p.species_id))
+    let ptype = res
+        .partner_species_id
+        .and_then(|id| pokedex.get(id))
         .map(|s| s.primary_type());
     let (toast, mood) = pet::speech_from_award(&res, Some(sig.kind), ptype, pokedex, config);
     if mood == CompanionMood::Celebrating {
@@ -387,13 +394,19 @@ pub fn run_wrapped_session(
         if let Some(ref mut evo) = evolution_anim
             && evo.ready_to_commit()
         {
-            if let Ok(new_name) = GameEngine::complete_evolution(store, pokedex, &evo.pending) {
-                evo.committed = true;
-                play_sfx(&config.audio, SfxKind::Evolution);
-                detector.trigger_celebration(6);
-                set_toast(&mut toast, format!("Evolved into {new_name}!"), 5);
-            } else {
-                evo.committed = true;
+            match GameEngine::complete_evolution(store, pokedex, &evo.pending) {
+                Ok(new_name) => {
+                    evo.committed = true;
+                    play_sfx(&config.audio, SfxKind::Evolution);
+                    detector.trigger_celebration(6);
+                    refresh_snapshot(store, &mut snapshot, &mut known_revision);
+                    set_toast(&mut toast, format!("Evolved into {new_name}!"), 5);
+                }
+                Err(err) => {
+                    evo.committed = true;
+                    refresh_snapshot(store, &mut snapshot, &mut known_revision);
+                    set_toast(&mut toast, err.to_string(), 4);
+                }
             }
         }
         if evolution_anim.as_ref().is_some_and(|e| e.is_finished()) {
@@ -643,7 +656,12 @@ pub fn run_wrapped_session(
                                     modal = SessionModal::None;
                                 }
                                 KeyCode::Char('r') => {
-                                    let _ = GameEngine::dismiss_wild_encounter(store);
+                                    let expected_id =
+                                        snapshot.wild_encounter.as_ref().map(|w| w.encounter_id);
+                                    let _ = GameEngine::dismiss_wild_encounter_for(
+                                        store,
+                                        expected_id,
+                                    );
                                     refresh_snapshot(store, &mut snapshot, &mut known_revision);
                                     set_toast(&mut toast, "Got away safely!".to_string(), 3);
                                     modal = SessionModal::None;
@@ -741,8 +759,11 @@ pub fn run_wrapped_session(
                                 }
                             }
                             KeyCode::Char('r') => {
-                                if snapshot.wild_encounter.is_some() {
-                                    let _ = GameEngine::dismiss_wild_encounter(store);
+                                if let Some(ref wild) = snapshot.wild_encounter {
+                                    let _ = GameEngine::dismiss_wild_encounter_for(
+                                        store,
+                                        Some(wild.encounter_id),
+                                    );
                                     refresh_snapshot(store, &mut snapshot, &mut known_revision);
                                     set_toast(&mut toast, "Got away safely!".to_string(), 3);
                                 }
@@ -924,15 +945,19 @@ fn handle_signal(
     detector: &mut PtyTurnDetector,
     toast: &mut Option<(String, Instant)>,
 ) {
-    let Ok(res) = GameEngine::award_signal(
+    let res = match GameEngine::award_signal(
         store,
         pokedex,
         config,
         &sig.provider,
         sig.kind,
         &sig.summary,
-    ) else {
-        return;
+    ) {
+        Ok(res) => res,
+        Err(err) => {
+            set_toast(toast, format!("Save error: {err}"), 4);
+            return;
+        }
     };
 
     if res.exp_gained == 0 {
@@ -1004,7 +1029,8 @@ fn attempt_catch(
     snapshot: &mut crate::db::models::TrainerSnapshot,
     known_revision: &mut i64,
 ) {
-    match GameEngine::throw_ball(store, pokedex, ball_key) {
+    let expected_id = snapshot.wild_encounter.as_ref().map(|w| w.encounter_id);
+    match GameEngine::throw_ball_for_encounter(store, pokedex, ball_key, expected_id) {
         Ok(outcome) => {
             let name = pokedex
                 .get(outcome.species_id)
@@ -1030,6 +1056,7 @@ fn attempt_catch(
             }
         }
         Err(e) => {
+            refresh_snapshot(store, snapshot, known_revision);
             set_toast(toast, e.to_string(), 4);
         }
     }

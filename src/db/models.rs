@@ -50,6 +50,8 @@ pub struct PokedexEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WildEncounter {
+    #[serde(default)]
+    pub encounter_id: i64,
     pub species_id: u16,
     pub level: u8,
     pub is_shiny: bool,
@@ -66,6 +68,19 @@ pub struct ActivityRecord {
     pub exp_awarded: i64,
     pub coins_awarded: i64,
     pub summary: String,
+}
+
+/// Lightweight projection for `poke status` and fast checks that avoids materializing
+/// the entire PC box, Pokédex map, inventory, or activity log.
+#[derive(Debug, Clone)]
+pub struct StatusSummary {
+    pub profile: TrainerProfile,
+    pub active_partner: Option<CaughtPokemon>,
+    pub wild_encounter: Option<WildEncounter>,
+    pub box_count: usize,
+    pub caught_species_count: usize,
+    pub seen_species_count: usize,
+    pub shiny_species_count: usize,
 }
 
 #[derive(Debug, Clone)]

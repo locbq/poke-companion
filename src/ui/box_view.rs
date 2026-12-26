@@ -444,9 +444,16 @@ pub fn run_standalone_box(
             match state.handle_key(key, store, &snap, pokedex, config)? {
                 BoxAction::Close => return Ok(()),
                 BoxAction::TriggerEvolution(pending) => {
-                    let evolved_name = GameEngine::complete_evolution(store, pokedex, &pending)?;
-                    play_sfx(&config.audio, SfxKind::Evolution);
-                    state.message = Some(format!("Congratulations! Evolved into {evolved_name}!"));
+                    match GameEngine::complete_evolution(store, pokedex, &pending) {
+                        Ok(evolved_name) => {
+                            play_sfx(&config.audio, SfxKind::Evolution);
+                            state.message =
+                                Some(format!("Congratulations! Evolved into {evolved_name}!"));
+                        }
+                        Err(err) => {
+                            state.message = Some(err.to_string());
+                        }
+                    }
                 }
                 BoxAction::None | BoxAction::Mutated(_) => {}
             }

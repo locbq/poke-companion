@@ -455,9 +455,16 @@ pub fn run_launcher(
                 SubView::Box(st) => match st.handle_key(key, store, &snap, pokedex, config)? {
                     BoxAction::Close => subview = SubView::Menu,
                     BoxAction::TriggerEvolution(pending) => {
-                        let evolved = GameEngine::complete_evolution(store, pokedex, &pending)?;
-                        play_sfx(&config.audio, SfxKind::Evolution);
-                        st.message = Some(format!("Congratulations! Evolved into {evolved}!"));
+                        match GameEngine::complete_evolution(store, pokedex, &pending) {
+                            Ok(evolved) => {
+                                play_sfx(&config.audio, SfxKind::Evolution);
+                                st.message =
+                                    Some(format!("Congratulations! Evolved into {evolved}!"));
+                            }
+                            Err(err) => {
+                                st.message = Some(err.to_string());
+                            }
+                        }
                     }
                     BoxAction::Mutated(_) | BoxAction::None => {}
                 },
