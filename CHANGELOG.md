@@ -65,3 +65,10 @@ This release brings new improvements and refinements to **Poke Companion v0.2.7*
 
 ### 🔧 Improvements & Bug Fixes
 - Make desktop GUI dependencies optional behind default desktop feature (#4) (#20).
+
+## [v0.2.8] — 2026-12-26
+
+This release brings new improvements and refinements to **Poke Companion v0.2.8**.
+
+### 🔧 Improvements & Bug Fixes
+- Align release tags with built source and verify packages before install (#9) (#21).
