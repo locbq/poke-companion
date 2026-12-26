@@ -3,7 +3,6 @@ use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use std::collections::HashMap;
-use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -46,11 +45,8 @@ impl SpriteBank {
             if gen_num <= 1 {
                 continue;
             }
-            let path = packs::pack_sprites_path(packs_dir, gen_num);
-            if path.exists()
-                && let Ok(bytes) = fs::read(&path)
-            {
-                let _ = decode_sprite_pack(&bytes, &mut sprites);
+            if let Ok(extra) = packs::load_cached_pack_sprites(packs_dir, gen_num) {
+                sprites.extend(extra);
             }
         }
 
@@ -58,6 +54,26 @@ impl SpriteBank {
             sprites,
             pokeball: build_pokeball_sprite((225, 50, 50)),
         })
+    }
+
+    /// Swaps only the sprites belonging to `gen_num` without re-decoding Gen 1 or other packs.
+    pub fn replace_generation(&mut self, gen_num: u8, entries: HashMap<(u16, bool), SpriteAsset>) {
+        if let Some(info) = packs::gen_info(gen_num) {
+            self.sprites
+                .retain(|&(id, _), _| id < info.start_id || id > info.end_id);
+        }
+        self.sprites.extend(entries);
+    }
+
+    /// Removes sprites belonging to `gen_num` (never removes bundled Gen 1).
+    pub fn remove_generation(&mut self, gen_num: u8) {
+        if gen_num <= 1 {
+            return;
+        }
+        if let Some(info) = packs::gen_info(gen_num) {
+            self.sprites
+                .retain(|&(id, _), _| id < info.start_id || id > info.end_id);
+        }
     }
 
     pub fn has(&self, species_id: u16, shiny: bool) -> bool {

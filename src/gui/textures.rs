@@ -54,6 +54,18 @@ impl TextureBank {
         self.ball_cache.clear();
     }
 
+    /// Invalidates only textures whose species ID falls within `start_id..=end_id`.
+    pub fn invalidate_species_range(&mut self, start_id: u16, end_id: u16) {
+        self.static_cache
+            .retain(|&(id, _), _| id < start_id || id > end_id);
+        self.silhouette_cache
+            .retain(|&(id, _), _| id < start_id || id > end_id);
+        self.gif_cache
+            .retain(|&(id, _), _| id < start_id || id > end_id);
+        self.gif_failed
+            .retain(|&(id, _), _| id < start_id || id > end_id);
+    }
+
     /// Returns the crisp `NEAREST` static pixel texture for a species (fast for large grids).
     pub fn get_static(
         &mut self,

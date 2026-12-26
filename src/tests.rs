@@ -2818,5 +2818,403 @@ fn cross_process_and_cross_source_dedup_counts_one_turn_once_and_preserves_disti
     assert_eq!(gui_store.load_snapshot().unwrap().profile.total_tasks, 3);
 }
 
+#[test]
+fn pack_download_coalesces_shared_chain_honors_429_404_recovers_in_parallel_and_supports_cancel() {
+    use crate::data::packs::{
+        PackFetchOptions, fetch_and_cache_pack_with_options, is_pack_cached,
+        load_cached_pack_pair, read_pack_manifest,
+    };
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    // Build a valid 2x2 opaque red PNG in memory for sprite fixture responses
+    let mut png_bytes = Vec::new();
+    {
+        let mut img = image::RgbaImage::new(2, 2);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([220, 40, 40, 255]);
+        }
+        let mut cur = std::io::Cursor::new(&mut png_bytes);
+        img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+    }
+    let png_bytes = Arc::new(png_bytes);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let chain_hits = Arc::new(AtomicUsize::new(0));
+    let perm404_hits = Arc::new(AtomicUsize::new(0));
+    let rate429_hits = Arc::new(AtomicUsize::new(0));
+    let transient503_hits = Arc::new(AtomicUsize::new(0));
+    let slow_mode = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::new(AtomicBool::new(false));
+
+    let chain_hits_s = Arc::clone(&chain_hits);
+    let perm404_s = Arc::clone(&perm404_hits);
+    let rate429_s = Arc::clone(&rate429_hits);
+    let transient503_s = Arc::clone(&transient503_hits);
+    let slow_s = Arc::clone(&slow_mode);
+    let stop_s = Arc::clone(&stop_srv);
+    let png_s = Arc::clone(&png_bytes);
+    let base_s = base_url.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_s.load(Ordering::Acquire) {
+            let Ok((stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let chain_hits = Arc::clone(&chain_hits_s);
+            let perm404 = Arc::clone(&perm404_s);
+            let rate429 = Arc::clone(&rate429_s);
+            let transient503 = Arc::clone(&transient503_s);
+            let slow = Arc::clone(&slow_s);
+            let png = Arc::clone(&png_s);
+            let base = base_s.clone();
+
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(&stream);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    return;
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
+                // Drain remaining request headers
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                }
+
+                let mut out = &stream;
+                if slow.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(350));
+                }
+
+                if let Some(pid_str) = path.strip_prefix("/api/v2/pokemon/") {
+                    let body = format!(
+                        r#"{{"name":"poke-{pid_str}","types":[{{"type":{{"name":"grass"}}}}],"sprites":{{}}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = out.write_all(resp.as_bytes());
+                } else if path.starts_with("/api/v2/pokemon-species/") {
+                    let body = format!(
+                        r#"{{"capture_rate":45,"is_legendary":false,"is_mythical":false,"evolves_from_species":null,"flavor_text_entries":[{{"language":{{"name":"en"}},"flavor_text":"Fixture entry."}}],"evolution_chain":{{"url":"{base}/api/v2/evolution-chain/79"}}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = out.write_all(resp.as_bytes());
+                } else if path == "/api/v2/evolution-chain/79" {
+                    chain_hits.fetch_add(1, Ordering::SeqCst);
+                    // Sleep briefly so all 4 workers contend on the exact same chain URL simultaneously
+                    std::thread::sleep(Duration::from_millis(120));
+                    let body = r#"{"chain":{"species":{"url":"https://pokeapi.co/api/v2/pokemon-species/152/"},"evolves_to":[{"species":{"url":"https://pokeapi.co/api/v2/pokemon-species/153/"},"evolution_details":[{"trigger":{"name":"level-up"},"min_level":16}],"evolves_to":[]}]}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = out.write_all(resp.as_bytes());
+                } else if path == "/sprites/shiny/152.png" {
+                    // Permanent 404 miss
+                    perm404.fetch_add(1, Ordering::SeqCst);
+                    let _ = out.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else if path == "/sprites/153.png" {
+                    // First hit returns HTTP 429 with Retry-After: 0, second succeeds
+                    let attempt = rate429.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        let _ = out.write_all(
+                            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png.len()
+                        );
+                        let _ = out.write_all(hdr.as_bytes());
+                        let _ = out.write_all(&png);
+                    }
+                } else if path == "/sprites/154.png" {
+                    // Fails first 2 attempts with 503 (exhausting initial host attempts), then succeeds during recovery
+                    let attempt = transient503.fetch_add(1, Ordering::SeqCst);
+                    if attempt < 2 {
+                        let _ = out.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            png.len()
+                        );
+                        let _ = out.write_all(hdr.as_bytes());
+                        let _ = out.write_all(&png);
+                    }
+                } else if path.starts_with("/sprites/") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png.len()
+                    );
+                    let _ = out.write_all(hdr.as_bytes());
+                    let _ = out.write_all(&png);
+                } else {
+                    let _ = out.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let packs_dir = tmp.path().join("packs");
+    let opts = PackFetchOptions {
+        api_base_url: format!("{base_url}/api/v2"),
+        sprite_base_urls: Some(vec![format!("{base_url}/sprites")]),
+        species_ids_override: Some(vec![152, 153, 154, 155]),
+        workers: 4,
+        per_request_timeout: Duration::from_secs(3),
+        retry_budget: Duration::from_secs(10),
+        cancel: None,
+        fail_before_manifest_swap: false,
+    };
+
+    let progress_labels: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let prog_clone = Arc::clone(&progress_labels);
+    let report = fetch_and_cache_pack_with_options(&packs_dir, 2, &opts, move |_cur, _tot, lbl| {
+        prog_clone.lock().unwrap().push(lbl.to_string());
+    })
+    .unwrap();
+
+    // 1. Coalescing: 4 concurrent workers sharing evolution-chain/79 issued EXACTLY 1 request!
+    assert_eq!(
+        chain_hits.load(Ordering::SeqCst),
+        1,
+        "shared evolution-chain URL must coalesce to 1 in-flight HTTP request"
+    );
+    // 2. Permanent 404 is respected and NOT retried in recovery!
+    assert_eq!(
+        perm404_hits.load(Ordering::SeqCst),
+        1,
+        "permanent 404 sprite must not be retried"
+    );
+    assert_eq!(report.permanent_missing, 1);
+    // 3. Transient 429 and 503 recovered cleanly!
+    assert!(rate429_hits.load(Ordering::SeqCst) >= 2);
+    assert!(report.recovered_sprites >= 1);
+
+    let labels = progress_labels.lock().unwrap().clone();
+    assert!(labels.iter().any(|l| l.starts_with("Downloading ")));
+    assert!(labels.iter().any(|l| l.contains("Recovering missing sprites")));
+
+    // 4. Compact JSON + versioned manifest + consistent pair
+    let manifest = read_pack_manifest(&packs_dir, 2).unwrap();
+    assert_eq!(manifest.version, 1);
+    assert_eq!(manifest.pokedex_file, "gen2_v1_pokedex.json");
+    assert_eq!(manifest.sprites_file, "gen2_v1_sprites.bin");
+    let (species, sprites) = load_cached_pack_pair(&packs_dir, 2).unwrap();
+    assert_eq!(species.len(), 4);
+    assert!(sprites.contains_key(&(152, false)));
+    assert!(!sprites.contains_key(&(152, true))); // permanent 404 preserved as missing
+    assert!(sprites.contains_key(&(153, false))); // recovered from 429
+    assert!(sprites.contains_key(&(154, false))); // recovered in parallel phase
+    let pretty_bytes = serde_json::to_vec_pretty(&species).unwrap().len();
+    assert!(
+        report.pokedex_bytes < pretty_bytes,
+        "compact JSON ({}) must be smaller than pretty JSON ({})",
+        report.pokedex_bytes,
+        pretty_bytes
+    );
+
+    // 5. Cancellation aborts cleanly without publishing any pack
+    let cancel_dir = tmp.path().join("packs_cancel");
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    slow_mode.store(true, Ordering::Release);
+    let cancel_clone = Arc::clone(&cancel_flag);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        cancel_clone.store(true, Ordering::Release);
+    });
+    let cancel_opts = PackFetchOptions {
+        cancel: Some(cancel_flag),
+        ..opts
+    };
+    let cancel_res =
+        fetch_and_cache_pack_with_options(&cancel_dir, 3, &cancel_opts, |_, _, _| {});
+    assert!(cancel_res.is_err());
+    assert!(!is_pack_cached(&cancel_dir, 3));
+
+    stop_srv.store(true, Ordering::Release);
+    let _ = server_thread.join();
+}
+
+#[test]
+fn pack_repairs_serialize_concurrent_races_preserve_last_known_good_and_abort_on_corrupt_input() {
+    use crate::data::packs::{
+        load_cached_pack_pair, merge_and_save_pack_sprites, merge_and_save_pack_sprites_with_guard,
+        pack_json_path, pack_sprites_path, read_pack_manifest, read_pack_reset_token,
+        resolve_pack_files,
+    };
+    use crate::sprites::{SpriteAsset, encode_sprite_pack};
+    use std::sync::{Arc, Barrier};
+
+    let tmp = TempDir::new().unwrap();
+    let packs_dir = tmp.path().join("packs");
+    std::fs::create_dir_all(&packs_dir).unwrap();
+
+    let mk_sprite = |r: u8| SpriteAsset {
+        width: 2,
+        height: 2,
+        pixels: vec![Some((r, 10, 10)); 4],
+    };
+
+    // Start from legacy filenames (gen2_pokedex.json + gen2_sprites.bin) to test migration too!
+    std::fs::write(pack_json_path(&packs_dir, 2), "[]").unwrap();
+    let init_bin = encode_sprite_pack(&[(152, false, mk_sprite(10)), (153, false, mk_sprite(20))])
+        .unwrap();
+    std::fs::write(pack_sprites_path(&packs_dir, 2), init_bin).unwrap();
+
+    // 1. Fault injection between staged write and manifest swap leaves existing pack untouched
+    let token = read_pack_reset_token(&packs_dir);
+    let fail_res = merge_and_save_pack_sprites_with_guard(
+        &packs_dir,
+        2,
+        vec![(154, false, mk_sprite(30))],
+        token,
+        true,
+    );
+    assert!(fail_res.is_err());
+    let (_, after_fail) = load_cached_pack_pair(&packs_dir, 2).unwrap();
+    assert_eq!(after_fail.len(), 2);
+    assert!(after_fail.contains_key(&(152, false)));
+    assert!(after_fail.contains_key(&(153, false)));
+
+    // 2. Race two concurrent repairs: both lock per-gen, re-read latest version, and merge cleanly
+    let barrier = Arc::new(Barrier::new(2));
+    let d1 = packs_dir.clone();
+    let d2 = packs_dir.clone();
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+    let t1 = std::thread::spawn(move || {
+        b1.wait();
+        merge_and_save_pack_sprites(&d1, 2, vec![(154, false, mk_sprite(40))]).unwrap()
+    });
+    let t2 = std::thread::spawn(move || {
+        b2.wait();
+        merge_and_save_pack_sprites(&d2, 2, vec![(155, false, mk_sprite(50))]).unwrap()
+    });
+    assert_eq!(t1.join().unwrap(), 1);
+    assert_eq!(t2.join().unwrap(), 1);
+
+    let manifest = read_pack_manifest(&packs_dir, 2).unwrap();
+    assert_eq!(manifest.version, 2);
+    assert!(manifest.prev_sprites_file.is_some());
+    let (_, merged) = load_cached_pack_pair(&packs_dir, 2).unwrap();
+    for id in [152, 153, 154, 155] {
+        assert!(
+            merged.contains_key(&(id, false)),
+            "concurrent repair must preserve sprite #{id}"
+        );
+    }
+
+    // 3. Corrupt active sprites.bin -> repair ABORTS instead of silently wiping sprites!
+    let active_bin = packs_dir.join(&manifest.sprites_file);
+    std::fs::write(&active_bin, b"CORRUPT_NOT_PKSP").unwrap();
+    let corrupt_err =
+        merge_and_save_pack_sprites(&packs_dir, 2, vec![(156, false, mk_sprite(60))]);
+    assert!(
+        corrupt_err.is_err(),
+        "corrupt sprite binary must abort repair instead of wiping unaffected sprites"
+    );
+    assert_eq!(read_pack_manifest(&packs_dir, 2).unwrap().version, 2);
+
+    // 4. Last-known-good fallback: if active file disappears, resolver falls back to prev_* pair
+    std::fs::remove_file(&active_bin).unwrap();
+    let fallback = resolve_pack_files(&packs_dir, 2).expect("must fall back to last-known-good pair");
+    assert_eq!(
+        fallback.1.file_name().unwrap().to_str().unwrap(),
+        manifest.prev_sprites_file.as_deref().unwrap()
+    );
+}
+
+#[test]
+fn pack_reset_during_download_blocks_late_commit_and_keeps_gen1_offline_intact() {
+    use crate::data::packs::{
+        is_pack_cached, merge_and_save_pack_sprites_with_guard, pack_json_path, pack_sprites_path,
+        read_pack_reset_token,
+    };
+    use crate::sprites::{SpriteAsset, encode_sprite_pack};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    paths.ensure_dirs().unwrap();
+    let mut cfg = AppConfig::default();
+    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let mut store = Store::open(&paths.db_file, "ResetPackTester").unwrap();
+    GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
+
+    // Seed an existing Gen 2 pack and capture reset_token before factory reset
+    std::fs::write(pack_json_path(&paths.packs_dir, 2), "[]").unwrap();
+    let bin = encode_sprite_pack(&[(
+        152,
+        false,
+        SpriteAsset {
+            width: 2,
+            height: 2,
+            pixels: vec![Some((1, 2, 3)); 4],
+        },
+    )])
+    .unwrap();
+    std::fs::write(pack_sprites_path(&paths.packs_dir, 2), bin).unwrap();
+    assert!(is_pack_cached(&paths.packs_dir, 2));
+
+    let stale_token = read_pack_reset_token(&paths.packs_dir);
+
+    // Factory reset bumps pack reset token and removes Gen 2 pack files
+    GameEngine::reset_save(&mut store, &paths, &mut cfg, true).unwrap();
+    assert!(!is_pack_cached(&paths.packs_dir, 2));
+    assert!(read_pack_reset_token(&paths.packs_dir) > stale_token);
+
+    // Late worker attempting to commit with pre-reset token is rejected and cannot reactivate Gen 2
+    let late = merge_and_save_pack_sprites_with_guard(
+        &paths.packs_dir,
+        2,
+        vec![(
+            153,
+            false,
+            SpriteAsset {
+                width: 2,
+                height: 2,
+                pixels: vec![Some((4, 5, 6)); 4],
+            },
+        )],
+        stale_token,
+        false,
+    );
+    assert!(late.is_err());
+    assert!(!is_pack_cached(&paths.packs_dir, 2));
+
+    // Offline restart with Gen 1 only stays completely intact!
+    let offline_dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let offline_sprites = SpriteBank::load(&paths.packs_dir, &[1]).unwrap();
+    assert_eq!(offline_dex.count(), 151);
+    assert_eq!(offline_sprites.count(), 302);
+}
+
 
 
