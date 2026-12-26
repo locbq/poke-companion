@@ -51,3 +51,10 @@ This release brings new improvements and refinements to **Poke Companion v0.2.5*
 ### 🔧 Improvements & Bug Fixes
 - Clear milestone-dropped link_cable before asserting missing-item rollback (#17).
 - Prevent duplicate evolution rewards and stale save updates with transactional actions (#11) (#16).
+
+## [v0.2.6] — 2026-12-26
+
+This release brings new improvements and refinements to **Poke Companion v0.2.6**.
+
+### 🔧 Improvements & Bug Fixes
+- Track Cargo.lock, pin Rust 1.101.0, split Windows steps and capture timings (#5) (#18).
