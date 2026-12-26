@@ -33,10 +33,23 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    // Bare `poke` (without `--cli`) or hidden `poke gui-internal` launches the pure native Rust GUI!
-    if matches!(cli.command, Some(Command::GuiInternal))
-        || (cli.command.is_none() && !cli.cli)
-    {
+    // Bare `poke` (without `--cli`) opens the native GUI in desktop builds;
+    // in CLI-only builds (`--no-default-features`), bare `poke` defaults to the terminal launcher.
+    if matches!(cli.command, Some(Command::GuiInternal)) {
+        #[cfg(feature = "desktop")]
+        {
+            return poke_core::run_gui_app();
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            bail!(
+                "This `poke` binary was built without the `desktop` GUI feature. Install `poke-gui` or rebuild with `--features desktop`."
+            );
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    if cli.command.is_none() && !cli.cli {
         return poke_core::run_gui_app();
     }
 
@@ -204,7 +217,14 @@ fn main() -> Result<()> {
             match run_launcher(&mut store, &pokedex, &mut config, &paths)? {
                 LauncherChoice::LaunchGui => {
                     drop(store);
-                    return poke_core::run_gui_app();
+                    #[cfg(feature = "desktop")]
+                    {
+                        return poke_core::run_gui_app();
+                    }
+                    #[cfg(not(feature = "desktop"))]
+                    {
+                        return pet::ensure_gui_running(&paths);
+                    }
                 }
                 LauncherChoice::ResetRequested => {
                     let chosen = run_starter_picker(&mut store, &pokedex, &config)?;

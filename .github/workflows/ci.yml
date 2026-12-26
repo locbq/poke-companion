@@ -38,8 +38,14 @@ jobs:
           prefix-key: ci-v2
           shared-key: ci-${{ matrix.os }}
 
-      - name: Run Clippy (strict, locked)
+      - name: Run Clippy (CLI-only, no desktop deps, locked)
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+
+      - name: Run test suite (CLI-only, no desktop deps, locked)
+        run: cargo test --locked --no-default-features --all-targets
+
+      - name: Run Clippy (strict, default desktop, locked)
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      - name: Run test suite (locked)
+      - name: Run test suite (default desktop, locked)
         run: cargo test --locked --all-targets

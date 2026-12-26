@@ -14,7 +14,11 @@ Thanks for your interest in contributing to **Poke Companion**! Contributions fr
 git clone https://github.com/locbq/poke-companion.git
 cd poke-companion
 
-# Run strict linter and full unit/integration test suite
+# Fast CLI/core iteration without desktop GUI dependencies (no GTK/eframe/tray-icon)
+cargo clippy --no-default-features --all-targets -- -D warnings
+cargo test --no-default-features --all-targets
+
+# Run strict linter and full unit/integration test suite (with default `desktop` GUI)
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 
