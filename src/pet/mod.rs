@@ -10,7 +10,6 @@ use crate::signals::CompanionMood;
 use anyhow::{Context, Result, anyhow, bail};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -22,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1058,60 +1057,9 @@ impl Drop for SessionLease {
     }
 }
 
-/// Returns the cached official Gen 5 animated pixel-art GIF path if already on disk,
-/// and kicks off a non-blocking background download if not yet cached.
-pub fn animated_gif_or_prefetch(
-    paths: &AppPaths,
-    species_id: u16,
-    shiny: bool,
-) -> Option<PathBuf> {
-    if species_id == 0 || species_id > 649 {
-        return None;
-    }
-    let dir = paths.data_dir.join("sprites").join("animated");
-    let dest = dir.join(format!("{}_{}.gif", species_id, if shiny { 1 } else { 0 }));
-    if dest.exists() {
-        return Some(dest);
-    }
-
-    static IN_FLIGHT: OnceLock<Mutex<HashSet<(u16, bool)>>> = OnceLock::new();
-    let set = IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
-    if let Ok(mut guard) = set.lock()
-        && !guard.insert((species_id, shiny))
-    {
-        return None;
-    }
-
-    thread::spawn(move || {
-        let _ = fs::create_dir_all(&dir);
-        let sub = if shiny { "shiny/" } else { "" };
-        let urls = [
-            format!(
-                "https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/pokemon/versions/generation-v/black-white/animated/{sub}{species_id}.gif"
-            ),
-            format!(
-                "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-v/black-white/animated/{sub}{species_id}.gif"
-            ),
-        ];
-        for url in &urls {
-            if let Ok(resp) = ureq::get(url)
-                .set("User-Agent", "poke-cli-wrapper/0.2")
-                .timeout(std::time::Duration::from_secs(8))
-                .call()
-            {
-                let mut buf = Vec::new();
-                if resp.into_reader().read_to_end(&mut buf).is_ok() && buf.starts_with(b"GIF") {
-                    let tmp = dest.with_extension("gif.tmp");
-                    if fs::write(&tmp, &buf).is_ok() {
-                        let _ = fs::rename(&tmp, &dest);
-                    }
-                    break;
-                }
-            }
-        }
-    });
-
-    None
+/// Returns the on-disk directory where validated Gen 5 animated pixel-art GIFs are cached.
+pub fn animated_gif_cache_dir(paths: &AppPaths) -> PathBuf {
+    paths.data_dir.join("sprites").join("animated")
 }
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
