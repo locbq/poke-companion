@@ -385,6 +385,29 @@ impl EmbeddedPty {
         cols: u16,
         queue_capacity_chunks: usize,
     ) -> Result<Self> {
+        Self::spawn_with_options(
+            program,
+            args,
+            cwd,
+            provider_tag,
+            rows,
+            cols,
+            queue_capacity_chunks,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_with_options(
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        provider_tag: &str,
+        rows: u16,
+        cols: u16,
+        queue_capacity_chunks: usize,
+        extra_env: &[(&str, &str)],
+    ) -> Result<Self> {
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(PtySize {
@@ -402,6 +425,9 @@ impl EmbeddedPty {
         cmd.env("COLORTERM", "truecolor");
         cmd.env("POKE_WRAPPED", "1");
         cmd.env("POKE_PROVIDER", provider_tag);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
 
         let mut child = pair
             .slave

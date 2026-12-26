@@ -130,47 +130,28 @@ fn spawn_child_driver(
     extra_env: &[(&str, &str)],
     cwd: &Path,
 ) -> EmbeddedPty {
-    // Use `sh -c` on Unix or `cmd /C`? No — pass env vars cleanly via std::env?
-    // Even cleaner: EmbeddedPty::spawn sets env on CommandBuilder, or we can run a tiny wrapper?
-    // Wait: we can spawn `current_exe()` directly when env is inherited, or set per-process env?
-    // Setting process env across parallel tests would race! So spawn via a 1-line env launcher:
-    // - Unix: `/usr/bin/env POKE_PTY_CHILD_MODE=... <exe> --exact pty_child_driver --nocapture`
-    // - Windows: `cmd /C set POKE_PTY_CHILD_MODE=...&& "<exe>" --exact pty_child_driver --nocapture`
     let exe = std::env::current_exe().unwrap();
     let exe_str = exe.display().to_string();
+    let args = vec![
+        "--exact".to_string(),
+        "pty_child_driver".to_string(),
+        "--nocapture".to_string(),
+    ];
+    let mut env_pairs = Vec::with_capacity(extra_env.len() + 1);
+    env_pairs.push(("POKE_PTY_CHILD_MODE", mode));
+    env_pairs.extend_from_slice(extra_env);
 
-    #[cfg(not(target_os = "windows"))]
-    {
-        let mut args = vec![format!("POKE_PTY_CHILD_MODE={mode}")];
-        for (k, v) in extra_env {
-            args.push(format!("{k}={v}"));
-        }
-        args.push(exe_str);
-        args.push("--exact".to_string());
-        args.push("pty_child_driver".to_string());
-        args.push("--nocapture".to_string());
-        EmbeddedPty::spawn("/usr/bin/env", &args, cwd, "test", 24, 100).unwrap()
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let mut cmd = format!("set POKE_PTY_CHILD_MODE={mode}");
-        for (k, v) in extra_env {
-            cmd.push_str(&format!("&& set {k}={v}"));
-        }
-        cmd.push_str(&format!(
-            "&& \"{exe_str}\" --exact pty_child_driver --nocapture"
-        ));
-        EmbeddedPty::spawn(
-            "cmd.exe",
-            &["/C".to_string(), cmd],
-            cwd,
-            "test",
-            24,
-            100,
-        )
-        .unwrap()
-    }
+    EmbeddedPty::spawn_with_options(
+        &exe_str,
+        &args,
+        cwd,
+        "test",
+        24,
+        100,
+        PTY_QUEUE_CAPACITY,
+        &env_pairs,
+    )
+    .unwrap()
 }
 
 /// Deliberately slow sink that validates exact numbered line sequencing while applying real
