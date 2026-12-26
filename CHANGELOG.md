@@ -93,3 +93,10 @@ This release brings new improvements and refinements to **Poke Companion v0.2.11
 
 ### 🔧 Improvements & Bug Fixes
 - Add bounded parallel recovery, coalesced chains, versioned manifests and reset guards (#12) (#24).
+
+## [v0.2.12] — 2026-12-26
+
+This release brings new improvements and refinements to **Poke Companion v0.2.12**.
+
+### 🔧 Improvements & Bug Fixes
+- Bound animated sprite memory, off-UI decoding & event-driven repaint (#6) (#25).
