@@ -9,6 +9,7 @@ use crate::game::evolution::{
 };
 use crate::game::shop::find_shop_item;
 use crate::game::{GameEngine, TaskSignalKind, exp_for_level, level_for_exp};
+#[cfg(feature = "desktop")]
 use crate::gui::textures::{build_pokeball_rgba, decode_trimmed_gif_frames};
 use crate::pet::{self, PetPos, SessionLease};
 use crate::pty::emulator::TerminalEmulator;
@@ -387,6 +388,7 @@ fn desktop_connectors_paths_for_macos_and_windows_and_app_matching() {
     assert_eq!(classify_foreground_app("Safari"), None);
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn gui_textures_gif_trimming_and_pokeball_rgba_icon() {
     // 1. Poké Ball tray/window RGBA icon has transparent corners and red + white halves
@@ -817,6 +819,7 @@ fn legends_manual_evolution_ready_list_everstone_and_eevee_branches() {
     assert_eq!(branches, vec![134, 136]); // Vaporeon & Flareon
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn egui_default_fonts_support_all_gui_unicode_symbols() {
     let ctx = eframe::egui::Context::default();
@@ -872,6 +875,7 @@ fn egui_default_fonts_support_all_gui_unicode_symbols() {
     });
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn multi_monitor_negative_x_portrait_display_keeps_hover_and_menu_on_pets_screen() {
     use crate::gui::macos_overlay::cocoa_rect_to_egui_rect;
@@ -1168,11 +1172,9 @@ fn wild_encounter_rarity_tiers_timeout_flee_and_no_flee_on_miss() {
 }
 
 #[test]
-fn pet_speech_hybrid_dialog_type_flair_and_bubble_positioning() {
+fn pet_speech_hybrid_dialog_and_type_flair() {
     use crate::data::species::PokemonType;
-    use crate::gui::pet_viewport::position_speech_bubble;
     use crate::pet::speech::{SpeechEvent, pick_speech};
-    use eframe::egui::{Pos2, Rect, Vec2};
 
     // Hybrid Working speech: type-flavored seed (0 % 20 < 7) vs generic dev-buddy seed (10 % 20 >= 7)
     let fire_line = pick_speech(SpeechEvent::Working, Some(PokemonType::Fire), 0);
@@ -1215,6 +1217,13 @@ fn pet_speech_hybrid_dialog_type_flair_and_bubble_positioning() {
         assert!(!pick_speech(SpeechEvent::Working, Some(ty), 0).is_empty());
         assert!(!pick_speech(SpeechEvent::TaskDone { exp: 20, coins: 40 }, Some(ty), 0).is_empty());
     }
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn pet_speech_bubble_positioning() {
+    use crate::gui::pet_viewport::position_speech_bubble;
+    use eframe::egui::{Pos2, Rect, Vec2};
 
     // Speech bubble positioning: sits above pet normally, flips below when pet is at top edge
     let screen = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1440.0, 900.0));
@@ -1230,6 +1239,7 @@ fn pet_speech_hybrid_dialog_type_flair_and_bubble_positioning() {
     assert!(pos_below.y >= pet_top.bottom());
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn transparent_overlay_titles_include_all_popups_and_exclude_trainer_hub() {
     use crate::gui::macos_overlay::is_transparent_overlay_title;

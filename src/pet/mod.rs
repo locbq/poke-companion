@@ -52,7 +52,39 @@ fn sessions_dir(paths: &AppPaths) -> PathBuf {
 }
 
 pub fn is_floating_supported() -> bool {
-    cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"))
+    #[cfg(feature = "desktop")]
+    {
+        cfg!(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        ))
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        find_distinct_gui_sibling().is_some()
+    }
+}
+
+/// Locates an installed sibling `poke-gui` executable next to the current binary, ensuring it
+/// does not resolve back to the current executable (preventing alias recursion in CLI-only builds).
+pub fn find_distinct_gui_sibling() -> Option<PathBuf> {
+    let cur_exe = std::env::current_exe().ok()?;
+    let sibling_name = if cfg!(target_os = "windows") {
+        "poke-gui.exe"
+    } else {
+        "poke-gui"
+    };
+    let sibling = cur_exe.parent()?.join(sibling_name);
+    if !sibling.is_file() {
+        return None;
+    }
+    let cur_canon = fs::canonicalize(&cur_exe).unwrap_or(cur_exe);
+    let sib_canon = fs::canonicalize(&sibling).unwrap_or_else(|_| sibling.clone());
+    if cur_canon == sib_canon {
+        return None;
+    }
+    Some(sibling)
 }
 
 pub fn now_ms() -> i64 {
@@ -91,27 +123,30 @@ pub fn clear_gui_pid(paths: &AppPaths) {
 
 /// Launches the native Rust GUI (`poke-gui` or `poke gui-internal`) in the background if not already running.
 pub fn ensure_gui_running(paths: &AppPaths) -> Result<()> {
-    if !is_floating_supported() || is_pet_running(paths) {
+    if is_pet_running(paths) {
         return Ok(());
     }
     paths.ensure_dirs()?;
 
-    let cur_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("poke"));
-    let sibling_name = if cfg!(target_os = "windows") {
-        "poke-gui.exe"
-    } else {
-        "poke-gui"
-    };
-    let sibling_gui = cur_exe.parent().map(|d| d.join(sibling_name));
-
-    let mut cmd = if let Some(ref gui_bin) = sibling_gui
-        && gui_bin.is_file()
-    {
+    let mut cmd = if let Some(gui_bin) = find_distinct_gui_sibling() {
         Command::new(gui_bin)
     } else {
-        let mut c = Command::new(&cur_exe);
-        c.arg("gui-internal");
-        c
+        #[cfg(feature = "desktop")]
+        {
+            if !is_floating_supported() {
+                return Ok(());
+            }
+            let cur_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("poke"));
+            let mut c = Command::new(&cur_exe);
+            c.arg("gui-internal");
+            c
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            anyhow::bail!(
+                "Desktop GUI is unavailable: this `poke` binary was built without the `desktop` feature and no separate `poke-gui` sibling executable was found."
+            );
+        }
     };
 
     let child = cmd
