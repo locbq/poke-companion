@@ -1588,6 +1588,15 @@ fn replaying_level_and_item_evolutions_leaves_save_state_and_revision_unchanged(
     assert_eq!(store.load_activity(200).unwrap().len(), log_after_first);
     assert_eq!(store.revision().unwrap(), rev_after_first);
 
+    // Ensure 0 Link Cables in inventory (every 10 commits may drop a random evolution item)
+    store
+        .transact(|tx| {
+            tx.execute("DELETE FROM inventory WHERE item_key = 'link_cable'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let rev_no_item = store.revision().unwrap();
+
     // Item evolution with 0 Link Cables must fail cleanly and leave Haunter unchanged
     let gengar_pending = PendingEvolution {
         pokemon_id: starter.id,
@@ -1601,7 +1610,7 @@ fn replaying_level_and_item_evolutions_leaves_save_state_and_revision_unchanged(
         store.load_snapshot().unwrap().active_partner.unwrap().species_id,
         93
     );
-    assert_eq!(store.revision().unwrap(), rev_after_first);
+    assert_eq!(store.revision().unwrap(), rev_no_item);
 
     // Buy 2 Link Cables, evolve once, then replay item evolution: second cable stays unspent!
     GameEngine::buy_item(&mut store, "link_cable", 2).unwrap();
