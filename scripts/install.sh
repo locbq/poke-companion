@@ -5,66 +5,178 @@ set -euo pipefail
 
 REPO="${POKE_REPO:-locbq/poke-companion}"
 
-if [[ "$(uname -s)" != "Darwin" ]]; then
+if [[ "${POKE_SKIP_OS_CHECK:-0}" != "1" && "$(uname -s)" != "Darwin" ]]; then
   echo "This installer script is for macOS. On Windows, run:" >&2
   echo "  irm https://raw.githubusercontent.com/${REPO}/master/scripts/install.ps1 | iex" >&2
   echo "Or build from source with: cargo install --git https://github.com/${REPO}" >&2
   exit 1
 fi
 
-RAW_ARCH="$(uname -m)"
-case "$RAW_ARCH" in
-  arm64|aarch64) ARCH="arm64" ;;
-  x86_64) ARCH="x64" ;;
-  *)
-    echo "Unsupported macOS architecture: $RAW_ARCH" >&2
-    exit 1
-    ;;
-esac
+if [[ -n "${POKE_ARCH:-}" ]]; then
+  ARCH="${POKE_ARCH}"
+else
+  RAW_ARCH="$(uname -m)"
+  case "$RAW_ARCH" in
+    arm64|aarch64) ARCH="arm64" ;;
+    x86_64) ARCH="x64" ;;
+    *)
+      echo "Unsupported macOS architecture: $RAW_ARCH" >&2
+      exit 1
+      ;;
+  esac
+fi
 
-echo "==> Finding latest Poke Companion release from github.com/${REPO}..."
-API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-TAG="$(curl -fsSL "$API_URL" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+if [[ -n "${POKE_TAG:-}" ]]; then
+  TAG="${POKE_TAG}"
+else
+  echo "==> Finding latest Poke Companion release from github.com/${REPO}..."
+  API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+  TAG="$(curl -fsSL "$API_URL" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+fi
 
 if [[ -z "$TAG" ]]; then
-  echo "Could not determine the latest release tag from ${API_URL}." >&2
+  echo "Could not determine the latest release tag." >&2
   echo "Visit https://github.com/${REPO}/releases to download manually." >&2
   exit 1
 fi
 
 ARCHIVE="PokeCompanion-${TAG}-macos-${ARCH}.tar.gz"
-DOWNLOAD_URL="https://github.com/${REPO}/releases/download/${TAG}/${ARCHIVE}"
+BASE_URL="${POKE_DOWNLOAD_BASE_URL:-https://github.com/${REPO}/releases/download/${TAG}}"
+DOWNLOAD_URL="${BASE_URL}/${ARCHIVE}"
+CHECKSUMS_URL="${BASE_URL}/SHA256SUMS.txt"
 
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
-
-echo "==> Downloading ${ARCHIVE} (${TAG})..."
-curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "$DOWNLOAD_URL"
-tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR"
-
-if [[ -w "/Applications" ]]; then
+if [[ -n "${POKE_APP_DIR:-}" ]]; then
+  APP_DIR="${POKE_APP_DIR}"
+  mkdir -p "$APP_DIR"
+elif [[ -w "/Applications" ]]; then
   APP_DIR="/Applications"
 else
   APP_DIR="$HOME/Applications"
   mkdir -p "$APP_DIR"
 fi
 
-DEST_APP="${APP_DIR}/PokeCompanion.app"
-echo "==> Installing PokeCompanion.app to ${DEST_APP}..."
-rm -rf "$DEST_APP"
-mv "${TMP_DIR}/PokeCompanion.app" "$DEST_APP"
-
-# Clear unsigned Gatekeeper quarantine attribute so Finder/Spotlight opens it cleanly
-xattr -dr com.apple.quarantine "$DEST_APP" 2>/dev/null || true
-
-# Link CLI binaries (`poke` & `poke-gui`) onto PATH
-if [[ -w "/usr/local/bin" ]]; then
+if [[ -n "${POKE_BIN_DIR:-}" ]]; then
+  BIN_DIR="${POKE_BIN_DIR}"
+  mkdir -p "$BIN_DIR"
+elif [[ -w "/usr/local/bin" ]]; then
   BIN_DIR="/usr/local/bin"
 else
   BIN_DIR="$HOME/.local/bin"
   mkdir -p "$BIN_DIR"
 fi
 
+# Stage on the installation volume so swapping into DEST_APP is an atomic same-volume rename.
+STAGE_DIR="$(mktemp -d "${APP_DIR}/.poke-install.XXXXXX")"
+DEST_APP="${APP_DIR}/PokeCompanion.app"
+BACKUP_APP="${STAGE_DIR}/PokeCompanion.app.prev"
+SWAPPED=0
+
+cleanup() {
+  if [[ "$SWAPPED" -eq 0 && -d "$BACKUP_APP" && ! -e "$DEST_APP" ]]; then
+    mv "$BACKUP_APP" "$DEST_APP" 2>/dev/null || true
+  fi
+  rm -rf "$STAGE_DIR"
+}
+trap cleanup EXIT
+
+compute_sha256() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print tolower($1)}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print tolower($1)}'
+  else
+    echo "Neither shasum nor sha256sum is available to verify package checksums." >&2
+    exit 1
+  fi
+}
+
+echo "==> Downloading ${ARCHIVE} and SHA256SUMS.txt (${TAG})..."
+curl -fsSL -o "${STAGE_DIR}/${ARCHIVE}" "$DOWNLOAD_URL"
+curl -fsSL -o "${STAGE_DIR}/SHA256SUMS.txt" "$CHECKSUMS_URL"
+
+# Require EXACTLY ONE matching entry in SHA256SUMS.txt for the chosen archive filename.
+MATCH_COUNT=0
+EXPECTED_SHA=""
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line="${line%$'\r'}"
+  [[ -z "$line" ]] && continue
+  hash_part="$(printf '%s\n' "$line" | awk '{print tolower($1)}')"
+  file_part="$(printf '%s\n' "$line" | sed -E 's/^[^[:space:]]+[[:space:]]+\*?//')"
+  if [[ "$file_part" == "$ARCHIVE" ]]; then
+    MATCH_COUNT=$((MATCH_COUNT + 1))
+    EXPECTED_SHA="$hash_part"
+  fi
+done < "${STAGE_DIR}/SHA256SUMS.txt"
+
+if [[ "$MATCH_COUNT" -ne 1 ]]; then
+  echo "Checksum verification failed: expected exactly 1 entry for '${ARCHIVE}' in SHA256SUMS.txt, found ${MATCH_COUNT}." >&2
+  exit 1
+fi
+if ! printf '%s' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
+  echo "Checksum verification failed: invalid SHA-256 digest '${EXPECTED_SHA}' for '${ARCHIVE}'." >&2
+  exit 1
+fi
+
+ACTUAL_SHA="$(compute_sha256 "${STAGE_DIR}/${ARCHIVE}")"
+if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+  echo "SHA-256 mismatch for ${ARCHIVE}!" >&2
+  echo "  Expected: ${EXPECTED_SHA}" >&2
+  echo "  Actual  : ${ACTUAL_SHA}" >&2
+  exit 1
+fi
+echo "==> Verified SHA-256 checksum for ${ARCHIVE}."
+
+mkdir -p "${STAGE_DIR}/extract"
+tar -xzf "${STAGE_DIR}/${ARCHIVE}" -C "${STAGE_DIR}/extract"
+
+STAGED_APP="${STAGE_DIR}/extract/PokeCompanion.app"
+if [[ ! -d "$STAGED_APP" ]]; then
+  echo "Extracted archive does not contain PokeCompanion.app." >&2
+  exit 1
+fi
+if [[ ! -f "${STAGED_APP}/Contents/MacOS/poke" || -L "${STAGED_APP}/Contents/MacOS/poke" || ! -x "${STAGED_APP}/Contents/MacOS/poke" ]]; then
+  echo "Staged bundle is missing a valid executable at Contents/MacOS/poke." >&2
+  exit 1
+fi
+if [[ ! -x "${STAGED_APP}/Contents/MacOS/poke-gui" ]]; then
+  echo "Staged bundle is missing an executable Contents/MacOS/poke-gui." >&2
+  exit 1
+fi
+if [[ ! -f "${STAGED_APP}/Contents/Info.plist" ]]; then
+  echo "Staged bundle is missing Contents/Info.plist." >&2
+  exit 1
+fi
+
+echo "==> Installing PokeCompanion.app to ${DEST_APP} (with rollback protection)..."
+if [[ -e "$DEST_APP" ]]; then
+  mv "$DEST_APP" "$BACKUP_APP"
+fi
+
+if [[ "${POKE_TEST_FAIL_AFTER_BACKUP:-0}" == "1" ]]; then
+  echo "Simulated interruption during swap." >&2
+  exit 1
+fi
+
+if ! mv "$STAGED_APP" "$DEST_APP"; then
+  echo "Failed to move staged bundle into ${DEST_APP}; restoring previous installation..." >&2
+  if [[ -d "$BACKUP_APP" ]]; then
+    mv "$BACKUP_APP" "$DEST_APP"
+  fi
+  exit 1
+fi
+
+if [[ ! -x "${DEST_APP}/Contents/MacOS/poke" ]]; then
+  echo "Post-swap verification failed; restoring previous installation..." >&2
+  rm -rf "$DEST_APP"
+  if [[ -d "$BACKUP_APP" ]]; then
+    mv "$BACKUP_APP" "$DEST_APP"
+  fi
+  exit 1
+fi
+
+SWAPPED=1
+
+# Update CLI symlinks only AFTER the bundle swap succeeds.
 ln -sf "${DEST_APP}/Contents/MacOS/poke" "${BIN_DIR}/poke"
 ln -sf "${DEST_APP}/Contents/MacOS/poke-gui" "${BIN_DIR}/poke-gui"
 
@@ -77,6 +189,9 @@ if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
   echo "Note: Add ${BIN_DIR} to your PATH to use the 'poke' command in terminal:"
   echo "  export PATH=\"${BIN_DIR}:\$PATH\""
 fi
+echo ""
+echo "macOS Gatekeeper note: This installer preserves macOS trust checks and does not strip quarantine attributes."
+echo "If macOS prompts on first launch for an unnotarized build, approve PokeCompanion.app via System Settings -> Privacy & Security -> Open Anyway."
 echo ""
 echo "Launch now:"
 echo "  open \"${DEST_APP}\""
