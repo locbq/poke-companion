@@ -27,12 +27,12 @@ import zipfile
 from pathlib import Path
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
+def sha256_text_bytes(data: bytes) -> str:
+    return hashlib.sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+
+
+def sha256_text_file(path: Path) -> str:
+    return sha256_text_bytes(path.read_bytes())
 
 
 def run_git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -62,8 +62,8 @@ def cmd_write_manifest(args: argparse.Namespace) -> int:
         "version": args.version,
         "tag": args.tag,
         "prev_tag": args.prev_tag,
-        "cargo_toml_sha256": sha256_file(repo / "Cargo.toml"),
-        "cargo_lock_sha256": sha256_file(repo / "Cargo.lock"),
+        "cargo_toml_sha256": sha256_text_file(repo / "Cargo.toml"),
+        "cargo_lock_sha256": sha256_text_file(repo / "Cargo.lock"),
     }
     out = Path(args.output)
     out.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -81,8 +81,8 @@ def cmd_verify_inputs(args: argparse.Namespace) -> int:
             f"Checked-out HEAD {head_sha} does not match manifest source_sha {manifest['source_sha']}"
         )
 
-    actual_toml = sha256_file(repo / "Cargo.toml")
-    actual_lock = sha256_file(repo / "Cargo.lock")
+    actual_toml = sha256_text_file(repo / "Cargo.toml")
+    actual_lock = sha256_text_file(repo / "Cargo.lock")
     if actual_toml != manifest["cargo_toml_sha256"]:
         raise RuntimeError("Cargo.toml digest does not match prepared release manifest")
     if actual_lock != manifest["cargo_lock_sha256"]:
@@ -193,8 +193,8 @@ def _tag_matches_manifest(repo: Path, tag_commit: str, manifest: dict[str, str])
     )
     if toml_res.returncode != 0 or lock_res.returncode != 0:
         return False
-    toml_hash = hashlib.sha256(toml_res.stdout).hexdigest()
-    lock_hash = hashlib.sha256(lock_res.stdout).hexdigest()
+    toml_hash = sha256_text_bytes(toml_res.stdout)
+    lock_hash = sha256_text_bytes(lock_res.stdout)
     return (
         toml_hash == manifest["cargo_toml_sha256"]
         and lock_hash == manifest["cargo_lock_sha256"]
