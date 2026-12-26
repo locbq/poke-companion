@@ -3,14 +3,15 @@ use crate::config::{AppConfig, AppPaths, HudLayoutMode};
 use crate::data::Pokedex;
 use crate::data::species::pretty_item_key;
 use crate::db::Store;
-use crate::game::GameEngine;
 use crate::game::evolution::all_ready_evolutions;
 use crate::game::shop::format_price;
+use crate::game::{AwardResult, GameEngine};
 use crate::pet::speech::{SpeechEvent, random_speech};
 use crate::pet::{self, SessionLease};
 use crate::pty::emulator::{TerminalEmulator, TerminalPaneWidget};
 use crate::pty::{
-    EmbeddedPty, PtyEvent, PtyHandle, encode_key_event, encode_paste, matches_focus_hotkey,
+    EmbeddedPty, PtyEvent, PtyHandle, PtyReceiver, encode_key_event, encode_paste,
+    matches_focus_hotkey,
 };
 use crate::signals::adapters::spawn_native_log_watcher;
 use crate::signals::git_watcher::spawn_git_watcher;
@@ -22,20 +23,28 @@ use crate::ui::dex_view::DexViewState;
 use crate::ui::hud::{HudRenderState, render_bar, render_sidebar};
 use crate::ui::mart_view::MartViewState;
 use crate::ui::{GB_GOLD, MUTED, SOFT_WHITE, TerminalGuard, centered_rect};
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
-use std::thread;
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+/// Maximum PTY output bytes drained per pass-through / TUI iteration before flushing and polling input.
+pub const SESSION_DRAIN_BYTE_BUDGET: usize = 256 * 1024;
+/// Maximum wall time spent draining PTY output per iteration before servicing input, resize, and timers.
+pub const SESSION_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(4);
+/// Bounded capacity for off-hot-path reward persistence signals.
+pub const REWARD_QUEUE_CAPACITY: usize = 64;
 
 struct RawModeGuard;
 
@@ -52,11 +61,495 @@ impl Drop for RawModeGuard {
     }
 }
 
-enum PassthroughMsg {
+/// Shared wakeup primitive so either PTY output OR priority input/resize/cancel wakes the loop
+/// immediately without needing an intermediate unbounded forwarding queue.
+#[derive(Default)]
+pub struct PassthroughNotifier {
+    signaled: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl PassthroughNotifier {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn notify(&self) {
+        if let Ok(mut flag) = self.signaled.lock() {
+            *flag = true;
+            self.cvar.notify_one();
+        }
+    }
+
+    pub fn wait_timeout(&self, timeout: Duration) {
+        if let Ok(mut flag) = self.signaled.lock() {
+            if *flag {
+                *flag = false;
+                return;
+            }
+            if let Ok((mut guard, _)) = self.cvar.wait_timeout(flag, timeout) {
+                *guard = false;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PassthroughControl {
     Stdin(Vec<u8>),
-    PtyOut(Vec<u8>),
-    PtyExit(i32),
-    Signal(SignalEvent),
+    Resize { rows: u16, cols: u16 },
+    Cancel,
+}
+
+/// Priority control channel completely separate from the bounded PTY output stream so user
+/// input, terminal resize, and cancellation are always deliverable even when PTY output is saturated.
+#[derive(Clone)]
+pub struct PassthroughControlQueue {
+    inner: Arc<Mutex<VecDeque<(PassthroughControl, Instant)>>>,
+    closed: Arc<AtomicBool>,
+    notifier: Arc<PassthroughNotifier>,
+}
+
+impl PassthroughControlQueue {
+    pub fn new(notifier: Arc<PassthroughNotifier>) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(VecDeque::new())),
+            closed: Arc::new(AtomicBool::new(false)),
+            notifier,
+        }
+    }
+
+    pub fn push(&self, ctrl: PassthroughControl) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        let Ok(mut q) = self.inner.lock() else {
+            return false;
+        };
+        // Coalesce consecutive pending resize events so only the newest dimensions are applied.
+        if matches!(ctrl, PassthroughControl::Resize { .. })
+            && matches!(q.back(), Some((PassthroughControl::Resize { .. }, _)))
+        {
+            q.pop_back();
+        }
+        q.push_back((ctrl, Instant::now()));
+        drop(q);
+        self.notifier.notify();
+        true
+    }
+
+    pub fn try_pop(&self) -> Option<(PassthroughControl, Instant)> {
+        self.inner.lock().ok()?.pop_front()
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notifier.notify();
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PassthroughBudget {
+    pub max_bytes_per_iter: usize,
+    pub max_time_per_iter: Duration,
+    pub timer_interval: Duration,
+}
+
+impl Default for PassthroughBudget {
+    fn default() -> Self {
+        Self {
+            max_bytes_per_iter: SESSION_DRAIN_BYTE_BUDGET,
+            max_time_per_iter: SESSION_DRAIN_TIME_BUDGET,
+            timer_interval: Duration::from_millis(120),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PassthroughStats {
+    pub output_bytes: u64,
+    pub flush_count: u64,
+    pub control_events_handled: u64,
+    pub input_latencies_us: Vec<u64>,
+    pub peak_pty_queue_chunks: usize,
+    pub peak_pty_queue_bytes: usize,
+    pub cancelled: bool,
+    pub sink_closed: bool,
+}
+
+/// Completed reward persistence outcome sent back from the dedicated `RewardWorker` thread.
+pub enum RewardOutcome {
+    Awarded {
+        res: Box<AwardResult>,
+        summary: String,
+        toast: Option<String>,
+        celebrating: bool,
+    },
+    Error(String),
+}
+
+struct RewardQueueState {
+    queue: VecDeque<SignalEvent>,
+    finish: bool,
+    cancel: bool,
+}
+
+/// Dedicated background worker that persists signal rewards using its own SQLite connection
+/// so database I/O never stalls the PTY pass-through or TUI hot path.
+pub struct RewardWorker {
+    state: Arc<(Mutex<RewardQueueState>, Condvar)>,
+    outcome_rx: mpsc::Receiver<RewardOutcome>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RewardWorker {
+    pub fn spawn(
+        paths: AppPaths,
+        pokedex: Pokedex,
+        config: AppConfig,
+        provider: String,
+        write_floating_mood: bool,
+    ) -> Self {
+        let state = Arc::new((
+            Mutex::new(RewardQueueState {
+                queue: VecDeque::new(),
+                finish: false,
+                cancel: false,
+            }),
+            Condvar::new(),
+        ));
+        let (outcome_tx, outcome_rx) = mpsc::channel();
+
+        let state_bg = state.clone();
+        let handle = thread::Builder::new()
+            .name("poke-reward-worker".to_string())
+            .spawn(move || {
+                let mut worker_store = match Store::open(&paths.db_file, &config.trainer_name) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let msg = format!("Save error: {err}");
+                        if write_floating_mood {
+                            let _ = pet::write_cli_mood(
+                                &paths,
+                                &provider,
+                                CompanionMood::Idle,
+                                Some(msg.clone()),
+                            );
+                        }
+                        let _ = outcome_tx.send(RewardOutcome::Error(msg));
+                        return;
+                    }
+                };
+
+                let (lock, cvar) = &*state_bg;
+                loop {
+                    let sig = {
+                        let Ok(mut st) = lock.lock() else {
+                            return;
+                        };
+                        loop {
+                            if st.cancel {
+                                return;
+                            }
+                            if let Some(sig) = st.queue.pop_front() {
+                                break sig;
+                            }
+                            if st.finish {
+                                return;
+                            }
+                            st = match cvar.wait(st) {
+                                Ok(g) => g,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+
+                    match GameEngine::award_signal_event(&mut worker_store, &pokedex, &config, &sig)
+                    {
+                        Ok(res) if res.exp_gained > 0 => {
+                            let ptype = res
+                                .partner_species_id
+                                .and_then(|id| pokedex.get(id))
+                                .map(|s| s.primary_type());
+                            let (toast, mood) = pet::speech_from_award(
+                                &res,
+                                Some(sig.kind),
+                                ptype,
+                                &pokedex,
+                                &config,
+                            );
+                            let celebrating = mood == CompanionMood::Celebrating;
+                            if write_floating_mood {
+                                let _ =
+                                    pet::write_cli_mood(&paths, &provider, mood, toast.clone());
+                            }
+                            let _ = outcome_tx.send(RewardOutcome::Awarded {
+                                res: Box::new(res),
+                                summary: sig.summary,
+                                toast,
+                                celebrating,
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            let msg = format!("Save error: {err}");
+                            if write_floating_mood {
+                                let _ = pet::write_cli_mood(
+                                    &paths,
+                                    &provider,
+                                    CompanionMood::Idle,
+                                    Some(msg.clone()),
+                                );
+                            }
+                            let _ = outcome_tx.send(RewardOutcome::Error(msg));
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            state,
+            outcome_rx,
+            handle,
+        }
+    }
+
+    /// Non-blocking enqueue onto the bounded reward worker queue. Never stalls PTY I/O.
+    pub fn enqueue(&self, sig: SignalEvent) -> bool {
+        let (lock, cvar) = &*self.state;
+        let Ok(mut st) = lock.lock() else {
+            return false;
+        };
+        if st.cancel || st.finish {
+            return false;
+        }
+        if st.queue.len() >= REWARD_QUEUE_CAPACITY {
+            // Bounded drop of oldest redundant queue item only when reward DB is severely backed up.
+            st.queue.pop_front();
+        }
+        st.queue.push_back(sig);
+        cvar.notify_one();
+        true
+    }
+
+    pub fn try_recv_outcome(&self) -> Option<RewardOutcome> {
+        self.outcome_rx.try_recv().ok()
+    }
+
+    /// Stops the reward worker. When `drain` is false (cancellation), pending items are cleared
+    /// immediately so shutdown never blocks; when `drain` is true, queued rewards flush cleanly.
+    pub fn shutdown(&mut self, drain: bool) {
+        {
+            let (lock, cvar) = &*self.state;
+            if let Ok(mut st) = lock.lock() {
+                if drain {
+                    st.finish = true;
+                } else {
+                    st.cancel = true;
+                    st.queue.clear();
+                }
+                cvar.notify_all();
+            }
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for RewardWorker {
+    fn drop(&mut self) {
+        self.shutdown(false);
+    }
+}
+
+/// Core testable floating pass-through loop: reads directly from the bounded `PtyReceiver`
+/// (zero forwarding queue), services priority input/resize/cancel BEFORE and AFTER every
+/// bounded output drain, flushes `sink` once per iteration, and never drops terminal bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn run_floating_passthrough_loop<W, FResize, FMood>(
+    pty: &mut PtyHandle,
+    pty_rx: &PtyReceiver,
+    control: &PassthroughControlQueue,
+    notifier: &Arc<PassthroughNotifier>,
+    sink: &mut W,
+    detector: &mut PtyTurnDetector,
+    reward_worker: Option<&RewardWorker>,
+    budget: PassthroughBudget,
+    mut poll_resize: FResize,
+    mut on_mood_change: FMood,
+) -> Result<(i32, PassthroughStats)>
+where
+    W: Write,
+    FResize: FnMut() -> Option<(u16, u16)>,
+    FMood: FnMut(CompanionMood),
+{
+    let notify_pty = notifier.clone();
+    pty_rx.set_wakeup(Some(Arc::new(move || notify_pty.notify())));
+
+    let mut stats = PassthroughStats::default();
+    let mut last_mood = detector.mood();
+    let mut last_timer = Instant::now();
+    let mut exit_code: Option<i32> = None;
+    let mut fatal_err: Option<anyhow::Error> = None;
+
+    let service_control = |control_q: &PassthroughControlQueue,
+                           pty_ref: &mut PtyHandle,
+                           pty_rx_ref: &PtyReceiver,
+                           det: &mut PtyTurnDetector,
+                           st: &mut PassthroughStats|
+     -> bool {
+        while let Some((ev, enqueued_at)) = control_q.try_pop() {
+            st.control_events_handled += 1;
+            match ev {
+                PassthroughControl::Stdin(bytes) => {
+                    st.input_latencies_us
+                        .push(enqueued_at.elapsed().as_micros() as u64);
+                    let is_enter = bytes.contains(&b'\r') || bytes.contains(&b'\n');
+                    let _ = pty_ref.write_bytes(&bytes);
+                    det.on_user_key(is_enter);
+                }
+                PassthroughControl::Resize { rows, cols } => {
+                    st.input_latencies_us
+                        .push(enqueued_at.elapsed().as_micros() as u64);
+                    let _ = pty_ref.resize(rows, cols);
+                }
+                PassthroughControl::Cancel => {
+                    st.input_latencies_us
+                        .push(enqueued_at.elapsed().as_micros() as u64);
+                    st.cancelled = true;
+                    pty_rx_ref.close();
+                    pty_ref.cancel();
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    'outer: loop {
+        // 1. Priority control events ALWAYS run before draining output bursts.
+        if service_control(control, pty, pty_rx, detector, &mut stats) {
+            break 'outer;
+        }
+
+        // 2. Drain bounded byte / time budget directly from bounded PtyReceiver (never drops bytes).
+        let drain_start = Instant::now();
+        let mut iter_bytes = 0usize;
+        let mut hit_budget = false;
+
+        loop {
+            match pty_rx.try_recv() {
+                Ok(PtyEvent::Output(bytes)) => {
+                    if let Err(_err) = sink.write_all(&bytes) {
+                        // Early sink close (e.g. BrokenPipe): close receiver to unblock reader & cancel child.
+                        stats.sink_closed = true;
+                        pty_rx.close();
+                        pty.cancel();
+                        break 'outer;
+                    }
+                    iter_bytes += bytes.len();
+                    stats.output_bytes += bytes.len() as u64;
+                    if let Some(sig) = detector.on_pty_output(&bytes)
+                        && let Some(rw) = reward_worker
+                    {
+                        rw.enqueue(sig);
+                    }
+                    if iter_bytes >= budget.max_bytes_per_iter
+                        || drain_start.elapsed() >= budget.max_time_per_iter
+                    {
+                        hit_budget = true;
+                        break;
+                    }
+                }
+                Ok(PtyEvent::Exited(code)) => {
+                    exit_code = Some(code);
+                    break;
+                }
+                Ok(PtyEvent::Error(err)) => {
+                    fatal_err = Some(anyhow!(err));
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    if exit_code.is_none() && fatal_err.is_none() {
+                        fatal_err = Some(anyhow!(
+                            "PTY stream disconnected before reporting child exit status"
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 3. Flush once per drain batch.
+        if iter_bytes > 0 {
+            if sink.flush().is_err() {
+                stats.sink_closed = true;
+                pty_rx.close();
+                pty.cancel();
+                break 'outer;
+            }
+            stats.flush_count += 1;
+        }
+
+        if let Some(err) = fatal_err {
+            let m = pty_rx.metrics();
+            stats.peak_pty_queue_chunks = m.peak_chunks;
+            stats.peak_pty_queue_bytes = m.peak_bytes;
+            pty_rx.set_wakeup(None);
+            return Err(err);
+        }
+        if exit_code.is_some() {
+            break 'outer;
+        }
+
+        // 4. Service any priority input/resize/cancel that arrived during the drain/flush window.
+        if service_control(control, pty, pty_rx, detector, &mut stats) {
+            break 'outer;
+        }
+
+        // 5. Run due detector / resize / coalesced mood timers.
+        if let Some(sig) = detector.poll_tick()
+            && let Some(rw) = reward_worker
+        {
+            rw.enqueue(sig);
+        }
+        if let Some(rw) = reward_worker {
+            while let Some(out) = rw.try_recv_outcome() {
+                if let RewardOutcome::Awarded { celebrating: true, .. } = out {
+                    detector.trigger_celebration(5);
+                }
+            }
+        }
+        if last_timer.elapsed() >= budget.timer_interval {
+            last_timer = Instant::now();
+            if let Some((rows, cols)) = poll_resize() {
+                let _ = pty.resize(rows, cols);
+            }
+            let cur_mood = detector.mood();
+            if cur_mood != last_mood {
+                last_mood = cur_mood;
+                on_mood_change(cur_mood);
+            }
+        }
+
+        // 6. If more output is waiting behind our budget, loop immediately; otherwise wait for wakeup.
+        if !hit_budget && !pty_rx.has_pending() {
+            let wait_for = budget
+                .timer_interval
+                .saturating_sub(last_timer.elapsed())
+                .max(Duration::from_millis(5));
+            notifier.wait_timeout(wait_for);
+        }
+    }
+
+    let m = pty_rx.metrics();
+    stats.peak_pty_queue_chunks = m.peak_chunks;
+    stats.peak_pty_queue_bytes = m.peak_bytes;
+    pty_rx.set_wakeup(None);
+    Ok((exit_code.unwrap_or(0), stats))
 }
 
 /// Runs the AI CLI at 100% full native terminal width & scrollback (transparent pass-through PTY)
@@ -67,7 +560,7 @@ pub fn run_floating_pet_session(
     program: &str,
     args: &[String],
     cwd: PathBuf,
-    store: &mut Store,
+    _store: &mut Store,
     pokedex: &Pokedex,
     config: &AppConfig,
     paths: &AppPaths,
@@ -81,210 +574,165 @@ pub fn run_floating_pet_session(
     let _ = pet::write_cli_mood(paths, provider, CompanionMood::Idle, None);
     let _ = pet::ensure_gui_running(paths);
 
+    // RawModeGuard guarantees disable_raw_mode() on every normal or error exit.
     let _raw_guard = RawModeGuard::enter()?;
     let mut detector = PtyTurnDetector::new(provider, config.gameplay.turn_cooldown_secs);
 
-    // Unified event-driven channel: 0ms keystroke/stdout pass-through latency + ~0% idle CPU
-    let (ev_tx, ev_rx) = mpsc::channel::<PassthroughMsg>();
+    let notifier = PassthroughNotifier::new();
+    let control = PassthroughControlQueue::new(notifier.clone());
 
-    let tx_pty = ev_tx.clone();
-    thread::spawn(move || {
-        while let Ok(ev) = pty_rx.recv() {
-            let msg = match ev {
-                PtyEvent::Output(b) => PassthroughMsg::PtyOut(b),
-                PtyEvent::Exited(code) => {
-                    let _ = tx_pty.send(PassthroughMsg::PtyExit(code));
-                    break;
-                }
-            };
-            if tx_pty.send(msg).is_err() {
-                break;
-            }
-        }
-    });
-
-    let tx_in = ev_tx.clone();
-    thread::spawn(move || {
-        let mut stdin = io::stdin();
-        let mut buf = [0u8; 1024];
-        loop {
-            match stdin.read(&mut buf) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if tx_in.send(PassthroughMsg::Stdin(buf[..n].to_vec())).is_err() {
-                        break;
+    // Stdin reader pushes directly onto the priority control queue (never blocked behind PTY output).
+    let ctrl_in = control.clone();
+    thread::Builder::new()
+        .name("poke-stdin-reader".to_string())
+        .spawn(move || {
+            let mut stdin = io::stdin();
+            let mut buf = [0u8; 1024];
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if !ctrl_in.push(PassthroughControl::Stdin(buf[..n].to_vec())) {
+                            break;
+                        }
                     }
                 }
             }
-        }
-    });
+        })
+        .ok();
+
+    // Dedicated off-hot-path reward persistence worker with its own SQLite connection.
+    let mut reward_worker = RewardWorker::spawn(
+        paths.clone(),
+        pokedex.clone(),
+        config.clone(),
+        provider.to_string(),
+        true,
+    );
 
     let (sig_tx, sig_rx) = mpsc::channel::<SignalEvent>();
     let stop_flag = Arc::new(AtomicBool::new(false));
     spawn_git_watcher(
-        cwd.clone(),
+        cwd,
         provider.to_string(),
         sig_tx.clone(),
         stop_flag.clone(),
     );
     spawn_native_log_watcher(provider.to_string(), sig_tx, stop_flag.clone());
 
-    let tx_sig = ev_tx;
+    let rw_state = reward_worker.state.clone();
     let stop_sig = stop_flag.clone();
-    thread::spawn(move || {
-        while !stop_sig.load(Ordering::Relaxed) {
-            match sig_rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(sig) => {
-                    if tx_sig.send(PassthroughMsg::Signal(sig)).is_err() {
-                        break;
+    thread::Builder::new()
+        .name("poke-signal-bridge".to_string())
+        .spawn(move || {
+            while !stop_sig.load(Ordering::Relaxed) {
+                match sig_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(sig) => {
+                        let (lock, cvar) = &*rw_state;
+                        if let Ok(mut st) = lock.lock() {
+                            if st.cancel || st.finish {
+                                break;
+                            }
+                            if st.queue.len() >= REWARD_QUEUE_CAPACITY {
+                                st.queue.pop_front();
+                            }
+                            st.queue.push_back(sig);
+                            cvar.notify_one();
+                        }
                     }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-        }
-    });
+        })
+        .ok();
 
     let mut stdout = io::stdout();
-    let mut last_mood = CompanionMood::Idle;
-    let mut last_sync = Instant::now();
-    let mut exit_code = 0i32;
-
-    'outer: loop {
-        let first = ev_rx.recv_timeout(Duration::from_millis(120));
-        let mut had_output = false;
-
-        let handle_msg = |msg: PassthroughMsg,
-                              pty_ref: &mut PtyHandle,
-                              stdout_ref: &mut io::Stdout,
-                              det: &mut PtyTurnDetector,
-                              st: &mut Store,
-                              out_flag: &mut bool,
-                              code_out: &mut i32|
-         -> bool {
-            match msg {
-                PassthroughMsg::Stdin(bytes) => {
-                    let is_enter = bytes.contains(&b'\r') || bytes.contains(&b'\n');
-                    let _ = pty_ref.write_bytes(&bytes);
-                    det.on_user_key(is_enter);
-                    false
-                }
-                PassthroughMsg::PtyOut(bytes) => {
-                    *out_flag = true;
-                    let _ = stdout_ref.write_all(&bytes);
-                    if let Some(sig) = det.on_pty_output(&bytes) {
-                        handle_floating_signal(st, pokedex, config, paths, provider, &sig, det);
-                    }
-                    false
-                }
-                PassthroughMsg::PtyExit(code) => {
-                    *code_out = code;
-                    true
-                }
-                PassthroughMsg::Signal(sig) => {
-                    handle_floating_signal(st, pokedex, config, paths, provider, &sig, det);
-                    false
-                }
-            }
-        };
-
-        if let Ok(msg) = first {
-            if handle_msg(
-                msg,
-                &mut pty,
-                &mut stdout,
-                &mut detector,
-                store,
-                &mut had_output,
-                &mut exit_code,
-            ) {
-                if had_output {
-                    let _ = stdout.flush();
-                }
-                break 'outer;
-            }
-            while let Ok(more) = ev_rx.try_recv() {
-                if handle_msg(
-                    more,
-                    &mut pty,
-                    &mut stdout,
-                    &mut detector,
-                    store,
-                    &mut had_output,
-                    &mut exit_code,
-                ) {
-                    if had_output {
-                        let _ = stdout.flush();
-                    }
-                    break 'outer;
-                }
-            }
-        }
-        if had_output {
-            let _ = stdout.flush();
-        }
-
-        if let Some(sig) = detector.poll_tick() {
-            handle_floating_signal(store, pokedex, config, paths, provider, &sig, &mut detector);
-        }
-
-        if last_sync.elapsed() >= Duration::from_millis(120) {
-            last_sync = Instant::now();
+    let result = run_floating_passthrough_loop(
+        &mut pty,
+        &pty_rx,
+        &control,
+        &notifier,
+        &mut stdout,
+        &mut detector,
+        Some(&reward_worker),
+        PassthroughBudget::default(),
+        || {
             if let Ok((cols, rows)) = crossterm::terminal::size()
                 && (cols != cur_cols || rows != cur_rows)
             {
                 cur_cols = cols;
                 cur_rows = rows;
-                let _ = pty.resize(rows, cols);
+                return Some((rows, cols));
             }
+            None
+        },
+        |mood| {
+            let _ = pet::write_cli_mood(paths, provider, mood, None);
+        },
+    );
 
-            let cur_mood = detector.mood();
-            if cur_mood != last_mood {
-                last_mood = cur_mood;
-                let _ = pet::write_cli_mood(paths, provider, cur_mood, None);
-            }
-        }
-    }
-
-    let _ = pet::write_cli_mood(paths, "", CompanionMood::Idle, None);
+    control.close();
     stop_flag.store(true, Ordering::Relaxed);
-    Ok(exit_code)
+    let drain_rewards = matches!(result, Ok((_, ref s)) if !s.cancelled && !s.sink_closed);
+    reward_worker.shutdown(drain_rewards);
+    let _ = pet::write_cli_mood(paths, "", CompanionMood::Idle, None);
+
+    result.map(|(code, _)| code)
 }
 
-fn handle_floating_signal(
-    store: &mut Store,
-    pokedex: &Pokedex,
-    config: &AppConfig,
-    paths: &AppPaths,
-    provider: &str,
-    sig: &SignalEvent,
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SplitDrainOutcome {
+    pub bytes_drained: usize,
+    pub hit_budget: bool,
+    pub exited: Option<i32>,
+}
+
+/// Drains at most `max_bytes` or `max_time` from the bounded `PtyReceiver` into the VT100
+/// terminal emulator without dropping terminal bytes or blocking on reward DB persistence.
+pub fn drain_pty_into_emulator_budgeted(
+    pty_rx: &PtyReceiver,
+    emu: &mut TerminalEmulator,
     detector: &mut PtyTurnDetector,
-) {
-    let res = match GameEngine::award_signal_event(store, pokedex, config, sig) {
-        Ok(res) => res,
-        Err(err) => {
-            let _ = pet::write_cli_mood(
-                paths,
-                provider,
-                detector.mood(),
-                Some(format!("Save error: {err}")),
-            );
-            return;
+    reward_worker: Option<&RewardWorker>,
+    max_bytes: usize,
+    max_time: Duration,
+) -> Result<SplitDrainOutcome> {
+    let start = Instant::now();
+    let mut out = SplitDrainOutcome::default();
+
+    loop {
+        match pty_rx.try_recv() {
+            Ok(PtyEvent::Output(bytes)) => {
+                emu.process(&bytes);
+                out.bytes_drained += bytes.len();
+                if let Some(sig) = detector.on_pty_output(&bytes)
+                    && let Some(rw) = reward_worker
+                {
+                    rw.enqueue(sig);
+                }
+                if out.bytes_drained >= max_bytes || start.elapsed() >= max_time {
+                    out.hit_budget = true;
+                    break;
+                }
+            }
+            Ok(PtyEvent::Exited(code)) => {
+                out.exited = Some(code);
+                break;
+            }
+            Ok(PtyEvent::Error(err)) => {
+                return Err(anyhow!(err));
+            }
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => {
+                return Err(anyhow!(
+                    "PTY stream disconnected before reporting child exit status"
+                ));
+            }
         }
-    };
-    if res.exp_gained == 0 {
-        return;
     }
 
-    let ptype = res
-        .partner_species_id
-        .and_then(|id| pokedex.get(id))
-        .map(|s| s.primary_type());
-    let (toast, mood) = pet::speech_from_award(&res, Some(sig.kind), ptype, pokedex, config);
-    if mood == CompanionMood::Celebrating {
-        detector.trigger_celebration(5);
-    }
-    let _ = pet::write_cli_mood(paths, provider, detector.mood(), toast);
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +763,7 @@ pub fn run_wrapped_session(
     config: &mut AppConfig,
     paths: &AppPaths,
 ) -> Result<i32> {
+    // TerminalGuard guarantees raw mode & alternate screen restoration on every normal or error exit.
     let mut guard = TerminalGuard::enter()?;
 
     let mut layout_mode = config.hud.mode;
@@ -333,6 +782,14 @@ pub fn run_wrapped_session(
     let mut emu = TerminalEmulator::new(init_cli_rect.height, init_cli_rect.width);
     let mut detector = PtyTurnDetector::new(provider, config.gameplay.turn_cooldown_secs);
 
+    let mut reward_worker = RewardWorker::spawn(
+        paths.clone(),
+        pokedex.clone(),
+        config.clone(),
+        provider.to_string(),
+        false,
+    );
+
     let (sig_tx, sig_rx) = mpsc::channel::<SignalEvent>();
     let stop_flag = Arc::new(AtomicBool::new(false));
     spawn_git_watcher(
@@ -346,41 +803,46 @@ pub fn run_wrapped_session(
     let mut snapshot = store.load_snapshot()?;
     let mut known_revision = snapshot.profile.revision;
     let mut last_db_poll = Instant::now();
+    let mut last_draw = Instant::now() - Duration::from_secs(1);
 
     let mut hud_focused = false;
     let mut modal = SessionModal::None;
     let mut evolution_anim: Option<EvolutionAnimation> = None;
     let mut catch_anim: Option<CatchAnimation> = None;
     let mut toast: Option<(String, Instant)> = None;
-    let mut exit_code = 0i32;
+    let exit_code;
 
     loop {
-        // 1. Drain all pending PTY output bytes before redrawing
-        let mut child_exited = false;
-        while let Ok(ev) = pty.rx.try_recv() {
-            match ev {
-                PtyEvent::Output(bytes) => {
-                    emu.process(&bytes);
-                    if let Some(sig) = detector.on_pty_output(&bytes) {
-                        handle_signal(store, pokedex, config, &sig, &mut detector, &mut toast);
-                    }
-                }
-                PtyEvent::Exited(code) => {
-                    exit_code = code;
-                    child_exited = true;
-                }
-            }
-        }
-        if child_exited {
+        // 1. Drain a bounded slice of PTY output (256 KiB / 4 ms max) so bursts never starve input/resize.
+        let drain = drain_pty_into_emulator_budgeted(
+            &pty.rx,
+            &mut emu,
+            &mut detector,
+            Some(&reward_worker),
+            SESSION_DRAIN_BYTE_BUDGET,
+            SESSION_DRAIN_TIME_BUDGET,
+        )?;
+        if let Some(code) = drain.exited {
+            exit_code = code;
             break;
         }
 
-        // 2. Drain background signals + PTY settle tick
+        // 2. Forward background watcher signals & PTY settle ticks to off-hot-path RewardWorker,
+        //    and drain any completed reward outcomes onto the HUD.
         while let Ok(sig) = sig_rx.try_recv() {
-            handle_signal(store, pokedex, config, &sig, &mut detector, &mut toast);
+            reward_worker.enqueue(sig);
         }
         if let Some(sig) = detector.poll_tick() {
-            handle_signal(store, pokedex, config, &sig, &mut detector, &mut toast);
+            reward_worker.enqueue(sig);
+        }
+        while let Some(outcome) = reward_worker.try_recv_outcome() {
+            apply_reward_outcome(
+                outcome,
+                pokedex,
+                config,
+                &mut detector,
+                &mut toast,
+            );
         }
 
         // 3. Advance Evolution & Catch animations
@@ -440,123 +902,133 @@ pub fn run_wrapped_session(
             }
         }
 
-        // 5. Render TUI frame (100% clean text, zero terminal sprites)
-        let term_size = guard.terminal.size()?;
-        let full_area = Rect::new(0, 0, term_size.width, term_size.height);
-        let (cli_rect, hud_rect, resolved) =
-            compute_split(full_area, layout_mode, config, hud_focused);
+        // 5. Render TUI frame (coalescing redundant redraws to ~60fps during heavy PTY bursts
+        //    so throughput and input polling stay snappy without dropping terminal bytes).
+        let should_draw = !drain.hit_budget || last_draw.elapsed() >= Duration::from_millis(16);
+        if should_draw {
+            last_draw = Instant::now();
+            let term_size = guard.terminal.size()?;
+            let full_area = Rect::new(0, 0, term_size.width, term_size.height);
+            let (cli_rect, hud_rect, resolved) =
+                compute_split(full_area, layout_mode, config, hud_focused);
 
-        if emu.size() != (cli_rect.height.max(2), cli_rect.width.max(10)) {
-            emu.resize(cli_rect.height, cli_rect.width);
-            let _ = pty.resize(cli_rect.height, cli_rect.width);
+            if emu.size() != (cli_rect.height.max(2), cli_rect.width.max(10)) {
+                emu.resize(cli_rect.height, cli_rect.width);
+                let _ = pty.resize(cli_rect.height, cli_rect.width);
+            }
+
+            let mood = detector.mood();
+            let toast_str = toast.as_ref().map(|(s, _)| s.as_str());
+            let focus_hotkey_label = config.hud.focus_hotkey.clone();
+            let audio_enabled = config.audio.enabled;
+
+            guard.terminal.draw(|frame| {
+                let term_widget = TerminalPaneWidget::new(emu.screen(), !hud_focused);
+                frame.render_widget(term_widget, cli_rect);
+
+                if let Some(hrect) = hud_rect {
+                    let hud_state = HudRenderState {
+                        snapshot: &snapshot,
+                        pokedex,
+                        mood,
+                        hud_focused,
+                        audio_enabled,
+                        focus_hotkey_label: &focus_hotkey_label,
+                        provider_name: provider,
+                        toast: toast_str,
+                        evolution_anim: evolution_anim.as_ref(),
+                        catch_anim: catch_anim.as_ref(),
+                    };
+                    match resolved {
+                        ResolvedLayout::Sidebar => render_sidebar(frame, hrect, &hud_state),
+                        ResolvedLayout::BarTop | ResolvedLayout::BarBottom => {
+                            render_bar(frame, hrect, &hud_state)
+                        }
+                        ResolvedLayout::Hidden => {}
+                    }
+                }
+
+                match &mut modal {
+                    SessionModal::None => {}
+                    SessionModal::Box(st) => {
+                        let r = centered_rect(88, 86, full_area);
+                        st.render(frame, r, &snapshot, pokedex, true);
+                    }
+                    SessionModal::Dex(st) => {
+                        let r = centered_rect(88, 86, full_area);
+                        st.render(frame, r, &snapshot, pokedex, true);
+                    }
+                    SessionModal::Mart(st) => {
+                        let r = centered_rect(80, 80, full_area);
+                        st.render(frame, r, &snapshot, true);
+                    }
+                    SessionModal::BallPicker => {
+                        let r = centered_rect(54, 30, full_area);
+                        frame.render_widget(Clear, r);
+                        let p_qty = snapshot.item_qty("poke_ball");
+                        let g_qty = snapshot.item_qty("great_ball");
+                        let u_qty = snapshot.item_qty("ultra_ball");
+                        let wild_name = snapshot
+                            .wild_encounter
+                            .as_ref()
+                            .and_then(|w| pokedex.get(w.species_id))
+                            .map(|s| s.name.as_str())
+                            .unwrap_or("Wild Pokemon");
+                        let para = Paragraph::new(vec![
+                            Line::from(Span::styled(
+                                format!("Throw a Ball at wild {wild_name}!"),
+                                Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
+                            )),
+                            Line::raw(""),
+                            Line::from(Span::styled(
+                                format!("[1] Poke Ball  (1.0x) — Owned: {p_qty}"),
+                                Style::default().fg(SOFT_WHITE),
+                            )),
+                            Line::from(Span::styled(
+                                format!("[2] Great Ball (1.6x) — Owned: {g_qty}"),
+                                Style::default().fg(SOFT_WHITE),
+                            )),
+                            Line::from(Span::styled(
+                                format!("[3] Ultra Ball (2.4x) — Owned: {u_qty}"),
+                                Style::default().fg(SOFT_WHITE),
+                            )),
+                            Line::raw(""),
+                            Line::from(Span::styled(
+                                "[Enter] Quick Throw  •  [r] Run Away  •  [Esc] Cancel",
+                                Style::default().fg(MUTED),
+                            )),
+                        ])
+                        .alignment(Alignment::Center)
+                        .block(
+                            Block::default()
+                                .borders(Borders::ALL)
+                                .border_style(Style::default().fg(GB_GOLD))
+                                .title(" Catch Wild Pokemon "),
+                        );
+                        frame.render_widget(para, r);
+                    }
+                }
+
+                if !hud_focused
+                    && matches!(modal, SessionModal::None)
+                    && !emu.screen().hide_cursor()
+                    && emu.scrollback() == 0
+                {
+                    let (cr, cc) = emu.screen().cursor_position();
+                    if cr < cli_rect.height && cc < cli_rect.width {
+                        frame.set_cursor_position((cli_rect.x + cc, cli_rect.y + cr));
+                    }
+                }
+            })?;
         }
 
-        let mood = detector.mood();
-        let toast_str = toast.as_ref().map(|(s, _)| s.as_str());
-        let focus_hotkey_label = config.hud.focus_hotkey.clone();
-        let audio_enabled = config.audio.enabled;
-
-        guard.terminal.draw(|frame| {
-            let term_widget = TerminalPaneWidget::new(emu.screen(), !hud_focused);
-            frame.render_widget(term_widget, cli_rect);
-
-            if let Some(hrect) = hud_rect {
-                let hud_state = HudRenderState {
-                    snapshot: &snapshot,
-                    pokedex,
-                    mood,
-                    hud_focused,
-                    audio_enabled,
-                    focus_hotkey_label: &focus_hotkey_label,
-                    provider_name: provider,
-                    toast: toast_str,
-                    evolution_anim: evolution_anim.as_ref(),
-                    catch_anim: catch_anim.as_ref(),
-                };
-                match resolved {
-                    ResolvedLayout::Sidebar => render_sidebar(frame, hrect, &hud_state),
-                    ResolvedLayout::BarTop | ResolvedLayout::BarBottom => {
-                        render_bar(frame, hrect, &hud_state)
-                    }
-                    ResolvedLayout::Hidden => {}
-                }
-            }
-
-            match &mut modal {
-                SessionModal::None => {}
-                SessionModal::Box(st) => {
-                    let r = centered_rect(88, 86, full_area);
-                    st.render(frame, r, &snapshot, pokedex, true);
-                }
-                SessionModal::Dex(st) => {
-                    let r = centered_rect(88, 86, full_area);
-                    st.render(frame, r, &snapshot, pokedex, true);
-                }
-                SessionModal::Mart(st) => {
-                    let r = centered_rect(80, 80, full_area);
-                    st.render(frame, r, &snapshot, true);
-                }
-                SessionModal::BallPicker => {
-                    let r = centered_rect(54, 30, full_area);
-                    frame.render_widget(Clear, r);
-                    let p_qty = snapshot.item_qty("poke_ball");
-                    let g_qty = snapshot.item_qty("great_ball");
-                    let u_qty = snapshot.item_qty("ultra_ball");
-                    let wild_name = snapshot
-                        .wild_encounter
-                        .as_ref()
-                        .and_then(|w| pokedex.get(w.species_id))
-                        .map(|s| s.name.as_str())
-                        .unwrap_or("Wild Pokemon");
-                    let para = Paragraph::new(vec![
-                        Line::from(Span::styled(
-                            format!("Throw a Ball at wild {wild_name}!"),
-                            Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
-                        )),
-                        Line::raw(""),
-                        Line::from(Span::styled(
-                            format!("[1] Poke Ball  (1.0x) — Owned: {p_qty}"),
-                            Style::default().fg(SOFT_WHITE),
-                        )),
-                        Line::from(Span::styled(
-                            format!("[2] Great Ball (1.6x) — Owned: {g_qty}"),
-                            Style::default().fg(SOFT_WHITE),
-                        )),
-                        Line::from(Span::styled(
-                            format!("[3] Ultra Ball (2.4x) — Owned: {u_qty}"),
-                            Style::default().fg(SOFT_WHITE),
-                        )),
-                        Line::raw(""),
-                        Line::from(Span::styled(
-                            "[Enter] Quick Throw  •  [r] Run Away  •  [Esc] Cancel",
-                            Style::default().fg(MUTED),
-                        )),
-                    ])
-                    .alignment(Alignment::Center)
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(GB_GOLD))
-                            .title(" Catch Wild Pokemon "),
-                    );
-                    frame.render_widget(para, r);
-                }
-            }
-
-            if !hud_focused
-                && matches!(modal, SessionModal::None)
-                && !emu.screen().hide_cursor()
-                && emu.scrollback() == 0
-            {
-                let (cr, cc) = emu.screen().cursor_position();
-                if cr < cli_rect.height && cc < cli_rect.width {
-                    frame.set_cursor_position((cli_rect.x + cc, cli_rect.y + cr));
-                }
-            }
-        })?;
-
-        // 6. Poll input (~33ms)
-        if event::poll(Duration::from_millis(33))? {
+        // 6. Poll input immediately (0ms wait when more PTY chunks are queued, ~16ms when idle)
+        let poll_timeout = if drain.hit_budget || pty.rx.has_pending() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(16)
+        };
+        if event::poll(poll_timeout)? {
             match event::read()? {
                 Event::Resize(cols, rows) => {
                     let area = Rect::new(0, 0, cols, rows);
@@ -861,6 +1333,7 @@ pub fn run_wrapped_session(
     }
 
     stop_flag.store(true, Ordering::Relaxed);
+    reward_worker.shutdown(true);
     Ok(exit_code)
 }
 
@@ -930,20 +1403,19 @@ fn compute_split(
     }
 }
 
-fn handle_signal(
-    store: &mut Store,
+fn apply_reward_outcome(
+    outcome: RewardOutcome,
     pokedex: &Pokedex,
     config: &AppConfig,
-    sig: &SignalEvent,
     detector: &mut PtyTurnDetector,
     toast: &mut Option<(String, Instant)>,
 ) {
-    let res = match GameEngine::award_signal_event(store, pokedex, config, sig) {
-        Ok(res) => res,
-        Err(err) => {
-            set_toast(toast, format!("Save error: {err}"), 4);
+    let (res, summary) = match outcome {
+        RewardOutcome::Error(msg) => {
+            set_toast(toast, msg, 4);
             return;
         }
+        RewardOutcome::Awarded { res, summary, .. } => (res, summary),
     };
 
     if res.exp_gained == 0 {
@@ -996,7 +1468,7 @@ fn handle_signal(
                 "+{} XP (+{}) {}",
                 res.exp_gained,
                 format_price(res.coins_gained),
-                sig.summary
+                summary
             ),
             4,
         );

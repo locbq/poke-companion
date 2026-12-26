@@ -75,6 +75,7 @@ fn cli_smoke_status_init_and_wrapped_pty_work_in_all_feature_modes() {
                 exited = Some(code);
                 break;
             }
+            Ok(PtyEvent::Error(err)) => panic!("unexpected PTY error: {err}"),
             Err(_) => {}
         }
     }
