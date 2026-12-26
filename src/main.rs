@@ -98,7 +98,7 @@ fn main() -> Result<()> {
         payload,
     }) = cli.command
     {
-        let Some((kind, summary)) = poke_core::signals::hooks::resolve_hook_emit_signal(
+        let Some(sig) = poke_core::signals::hooks::resolve_hook_emit_event(
             &provider,
             &event,
             detail.as_deref(),
@@ -106,14 +106,14 @@ fn main() -> Result<()> {
         ) else {
             return Ok(());
         };
-        let res = GameEngine::award_signal(&mut store, &pokedex, &config, &provider, kind, &summary)?;
+        let res = GameEngine::award_signal_event(&mut store, &pokedex, &config, &sig)?;
         if res.exp_gained > 0 {
             let ptype = res
                 .partner_species_id
                 .and_then(|id| pokedex.get(id))
                 .map(|s| s.primary_type());
             let (toast, mood) =
-                pet::speech_from_award(&res, Some(kind), ptype, &pokedex, &config);
+                pet::speech_from_award(&res, Some(sig.kind), ptype, &pokedex, &config);
             let _ = pet::write_cli_mood(&paths, &provider, mood, toast);
         }
         return Ok(());

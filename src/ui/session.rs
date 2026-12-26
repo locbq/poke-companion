@@ -260,14 +260,7 @@ fn handle_floating_signal(
     sig: &SignalEvent,
     detector: &mut PtyTurnDetector,
 ) {
-    let res = match GameEngine::award_signal(
-        store,
-        pokedex,
-        config,
-        &sig.provider,
-        sig.kind,
-        &sig.summary,
-    ) {
+    let res = match GameEngine::award_signal_event(store, pokedex, config, sig) {
         Ok(res) => res,
         Err(err) => {
             let _ = pet::write_cli_mood(
@@ -945,14 +938,7 @@ fn handle_signal(
     detector: &mut PtyTurnDetector,
     toast: &mut Option<(String, Instant)>,
 ) {
-    let res = match GameEngine::award_signal(
-        store,
-        pokedex,
-        config,
-        &sig.provider,
-        sig.kind,
-        &sig.summary,
-    ) {
+    let res = match GameEngine::award_signal_event(store, pokedex, config, sig) {
         Ok(res) => res,
         Err(err) => {
             set_toast(toast, format!("Save error: {err}"), 4);

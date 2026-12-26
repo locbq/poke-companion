@@ -1,17 +1,18 @@
 use crate::config::ConnectionsConfig;
 use crate::game::TaskSignalKind;
-use crate::signals::SignalEvent;
-use crate::signals::adapters::{classify_log_line, count_gemini_json_events};
 use crate::signals::hooks::is_hook_installed;
+use crate::signals::log_tail::{
+    DesktopActivityTracker, LogTailMetrics, ProviderLogTracker, SessionCooldownFilter,
+};
+use crate::signals::{SignalEvent, SignalSource};
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct ConnectorStatus {
@@ -29,6 +30,7 @@ pub struct ConnectorStatus {
 pub enum ConnectorUpdate {
     Signal(SignalEvent),
     ActiveApp(Option<&'static str>),
+    Statuses(Vec<ConnectorStatus>),
 }
 
 pub const CONNECTOR_IDS: &[&str] = &[
@@ -260,50 +262,91 @@ pub fn classify_foreground_app(raw: &str) -> Option<&'static str> {
     None
 }
 
+/// Caches the last observed macOS ASN so unchanged foreground apps avoid invoking a second
+/// `lsappinfo info` subprocess on every poll.
+#[derive(Default)]
+struct ForegroundAppCache {
+    #[cfg(target_os = "macos")]
+    last_asn: Option<String>,
+    #[cfg(target_os = "macos")]
+    last_app: Option<&'static str>,
+}
+
+impl ForegroundAppCache {
+    fn detect(&mut self, child_processes: &mut usize) -> Option<&'static str> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::process::{Command, Stdio};
+            *child_processes += 1;
+            let front_out = Command::new("/usr/bin/lsappinfo")
+                .arg("front")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !front_out.status.success() {
+                return None;
+            }
+            let asn = String::from_utf8_lossy(&front_out.stdout).trim().to_string();
+            if asn.is_empty() {
+                return None;
+            }
+            if self.last_asn.as_deref() == Some(asn.as_str()) {
+                return self.last_app;
+            }
+            *child_processes += 1;
+            let info_out = Command::new("/usr/bin/lsappinfo")
+                .args(["info", "-only", "bundleid", "-only", "name", &asn])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .ok()?;
+            if !info_out.status.success() {
+                return None;
+            }
+            let info = String::from_utf8_lossy(&info_out.stdout);
+            let mut matched = None;
+            for line in info.lines() {
+                let trimmed = line.trim();
+                if let Some(rest) = trimmed.strip_prefix('"')
+                    && let Some((quoted, _)) = rest.split_once('"')
+                    && let Some(id) = classify_foreground_app(quoted)
+                {
+                    matched = Some(id);
+                    break;
+                }
+                if let Some((_, rhs)) = trimmed.split_once('=') {
+                    let cleaned = rhs.trim().trim_matches('"');
+                    if let Some(id) = classify_foreground_app(cleaned) {
+                        matched = Some(id);
+                        break;
+                    }
+                }
+            }
+            self.last_asn = Some(asn);
+            self.last_app = matched;
+            matched
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = child_processes;
+            detect_foreground_ai_app()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = child_processes;
+            None
+        }
+    }
+}
+
 /// Detects the current foreground AI desktop app without requesting Accessibility,
 /// Automation, or Screen Recording permissions (read-only OS metadata only).
 #[cfg(target_os = "macos")]
 pub fn detect_foreground_ai_app() -> Option<&'static str> {
-    use std::process::{Command, Stdio};
-    let front_out = Command::new("/usr/bin/lsappinfo")
-        .arg("front")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !front_out.status.success() {
-        return None;
-    }
-    let asn = String::from_utf8_lossy(&front_out.stdout).trim().to_string();
-    if asn.is_empty() {
-        return None;
-    }
-    let info_out = Command::new("/usr/bin/lsappinfo")
-        .args(["info", "-only", "bundleid", "-only", "name", &asn])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !info_out.status.success() {
-        return None;
-    }
-    let info = String::from_utf8_lossy(&info_out.stdout);
-    for line in info.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix('"')
-            && let Some((quoted, _)) = rest.split_once('"')
-            && let Some(id) = classify_foreground_app(quoted)
-        {
-            return Some(id);
-        }
-        if let Some((_, rhs)) = trimmed.split_once('=') {
-            let cleaned = rhs.trim().trim_matches('"');
-            if let Some(id) = classify_foreground_app(cleaned) {
-                return Some(id);
-            }
-        }
-    }
-    None
+    let mut cache = ForegroundAppCache::default();
+    let mut procs = 0usize;
+    cache.detect(&mut procs)
 }
 
 #[cfg(target_os = "windows")]
@@ -332,308 +375,283 @@ pub fn detect_foreground_ai_app() -> Option<&'static str> {
     None
 }
 
-struct TranscriptTrack {
-    path: Option<PathBuf>,
-    offset: u64,
-    last_json_mtime: Option<SystemTime>,
-    last_json_counts: (usize, usize),
-    last_turn: Instant,
-    last_tool: Instant,
+pub const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_secs(6);
+pub const STATUS_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Privacy-safe aggregate counters for connector daemon steady-state verification.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ConnectorDaemonMetrics {
+    pub dir_visits: usize,
+    pub file_stats: usize,
+    pub file_reads: usize,
+    pub reconcile_walks: usize,
+    pub hook_reads: usize,
+    pub child_processes: usize,
 }
 
-impl TranscriptTrack {
-    fn new() -> Self {
-        let old = Instant::now() - Duration::from_secs(120);
-        Self {
-            path: None,
-            offset: 0,
-            last_json_mtime: None,
-            last_json_counts: (0, 0),
-            last_turn: old,
-            last_tool: old,
-        }
-    }
-}
-
-struct DesktopBurstTrack {
-    last_mtime: Option<SystemTime>,
+struct DesktopBurstState {
+    tracker: DesktopActivityTracker,
     last_award: Instant,
     foreground_secs: u64,
 }
 
-impl DesktopBurstTrack {
-    fn new() -> Self {
+/// Deterministic, testable state machine for the unified background connector daemon.
+pub struct ConnectorDaemonState {
+    transcript_tracks: HashMap<&'static str, ProviderLogTracker>,
+    desktop_tracks: HashMap<&'static str, DesktopBurstState>,
+    cooldown: SessionCooldownFilter,
+    fg_cache: ForegroundAppCache,
+    last_fg_poll: Instant,
+    last_active_app: Option<&'static str>,
+    last_status_refresh: Option<Instant>,
+    last_cfg: Option<ConnectionsConfig>,
+    pub hook_reads: usize,
+    pub child_processes: usize,
+}
+
+impl ConnectorDaemonState {
+    pub fn new_with_roots(
+        transcript_roots: HashMap<&'static str, Vec<PathBuf>>,
+        desktop_roots: HashMap<&'static str, Vec<PathBuf>>,
+        now: Instant,
+    ) -> Self {
+        let transcript_tracks = transcript_roots
+            .into_iter()
+            .map(|(id, roots)| {
+                let adapter_key = adapter_provider_key(id);
+                (id, ProviderLogTracker::new(id, adapter_key, roots, now))
+            })
+            .collect();
+        let desktop_tracks = desktop_roots
+            .into_iter()
+            .map(|(id, roots)| {
+                (
+                    id,
+                    DesktopBurstState {
+                        tracker: DesktopActivityTracker::new(roots, now),
+                        last_award: now - Duration::from_secs(120),
+                        foreground_secs: 0,
+                    },
+                )
+            })
+            .collect();
+
         Self {
-            last_mtime: None,
-            last_award: Instant::now() - Duration::from_secs(120),
-            foreground_secs: 0,
+            transcript_tracks,
+            desktop_tracks,
+            cooldown: SessionCooldownFilter::new(Duration::from_secs(15), Duration::from_secs(20)),
+            fg_cache: ForegroundAppCache::default(),
+            last_fg_poll: now - FOREGROUND_POLL_INTERVAL,
+            last_active_app: None,
+            last_status_refresh: None,
+            last_cfg: None,
+            hook_reads: 0,
+            child_processes: 0,
         }
+    }
+
+    pub fn new_default(now: Instant) -> Self {
+        let transcript_roots = ["antigravity", "codex", "claude_code", "gemini"]
+            .into_iter()
+            .map(|id| (id, current_connector_paths(id)))
+            .collect();
+        let desktop_roots = ["claude_desktop", "chatgpt_desktop"]
+            .into_iter()
+            .map(|id| (id, current_connector_paths(id)))
+            .collect();
+        Self::new_with_roots(transcript_roots, desktop_roots, now)
+    }
+
+    /// Aggregates privacy-safe counters across all trackers without exposing paths or contents.
+    pub fn metrics(&self) -> ConnectorDaemonMetrics {
+        let mut agg = LogTailMetrics::default();
+        for tr in self.transcript_tracks.values() {
+            agg.dir_visits += tr.metrics.dir_visits;
+            agg.file_stats += tr.metrics.file_stats;
+            agg.file_reads += tr.metrics.file_reads;
+            agg.reconcile_walks += tr.metrics.reconcile_walks;
+        }
+        for dt in self.desktop_tracks.values() {
+            agg.dir_visits += dt.tracker.metrics.dir_visits;
+            agg.file_stats += dt.tracker.metrics.file_stats;
+            agg.file_reads += dt.tracker.metrics.file_reads;
+            agg.reconcile_walks += dt.tracker.metrics.reconcile_walks;
+        }
+        ConnectorDaemonMetrics {
+            dir_visits: agg.dir_visits,
+            file_stats: agg.file_stats,
+            file_reads: agg.file_reads,
+            reconcile_walks: agg.reconcile_walks,
+            hook_reads: self.hook_reads,
+            child_processes: self.child_processes,
+        }
+    }
+
+    /// Executes one poll cycle at `now`, returning all emitted `ConnectorUpdate`s.
+    /// When `refresh_statuses` is true (or config changed / 30s reconciliation due), refreshes
+    /// `ConnectorStatus` off the UI thread.
+    pub fn poll_tick(
+        &mut self,
+        now: Instant,
+        cfg: &ConnectionsConfig,
+        force_status_refresh: bool,
+        elapsed_secs: u64,
+    ) -> Vec<ConnectorUpdate> {
+        let mut updates = Vec::new();
+
+        // 0. Off-UI-thread connector status cache refresh (never on per-frame redraws!)
+        let cfg_changed = self.last_cfg.as_ref().is_none_or(|prev| prev != cfg);
+        let status_due = force_status_refresh
+            || cfg_changed
+            || self
+                .last_status_refresh
+                .is_none_or(|t| now.duration_since(t) >= STATUS_RECONCILE_INTERVAL);
+        if status_due {
+            self.last_status_refresh = Some(now);
+            self.last_cfg = Some(cfg.clone());
+            // inspect_connectors reads hook config for 3 hook-capable providers (claude, codex, gemini)
+            self.hook_reads += 3;
+            updates.push(ConnectorUpdate::Statuses(inspect_connectors(cfg)));
+        }
+
+        // 1. Exact local transcript / session log watchers (skip all disk access for disabled providers!)
+        for (&id, tr) in &mut self.transcript_tracks {
+            let enabled = is_connector_enabled(cfg, id);
+            tr.set_enabled(enabled);
+            if !enabled {
+                continue;
+            }
+            for ev in tr.poll(now) {
+                if self.cooldown.allow(&ev, now) {
+                    updates.push(ConnectorUpdate::Signal(ev));
+                }
+            }
+        }
+
+        // 2. Foreground AI app live presence (skipped unless presence fallback AND a desktop app are enabled)
+        let any_desktop_enabled = self
+            .desktop_tracks
+            .keys()
+            .any(|&id| is_connector_enabled(cfg, id));
+        let any_connector_enabled = any_desktop_enabled
+            || self
+                .transcript_tracks
+                .keys()
+                .any(|&id| is_connector_enabled(cfg, id));
+
+        let fg_app = if cfg.desktop_presence_fallback && any_connector_enabled {
+            if now.duration_since(self.last_fg_poll) >= FOREGROUND_POLL_INTERVAL {
+                self.last_fg_poll = now;
+                let detected = self
+                    .fg_cache
+                    .detect(&mut self.child_processes)
+                    .filter(|id| is_connector_enabled(cfg, id));
+                if detected != self.last_active_app {
+                    self.last_active_app = detected;
+                    updates.push(ConnectorUpdate::ActiveApp(detected));
+                }
+            }
+            self.last_active_app
+        } else {
+            if self.last_active_app.is_some() {
+                self.last_active_app = None;
+                updates.push(ConnectorUpdate::ActiveApp(None));
+            }
+            None
+        };
+
+        // 3. Encrypted desktop app activity (bounded dir-mtime + backoff, zero work when disabled)
+        for (&id, st) in &mut self.desktop_tracks {
+            let enabled = is_connector_enabled(cfg, id);
+            st.tracker.set_enabled(enabled);
+            if !enabled {
+                st.foreground_secs = 0;
+                continue;
+            }
+            let file_burst = st.tracker.poll_burst(now);
+
+            let is_front = fg_app == Some(id);
+            if is_front {
+                st.foreground_secs = st.foreground_secs.saturating_add(elapsed_secs);
+            } else {
+                st.foreground_secs = 0;
+            }
+
+            let emit_from_file =
+                file_burst && now.duration_since(st.last_award) >= Duration::from_secs(45);
+            let emit_from_presence = cfg.desktop_presence_fallback
+                && is_front
+                && st.foreground_secs >= 90
+                && now.duration_since(st.last_award) >= Duration::from_secs(85);
+
+            if emit_from_file || emit_from_presence {
+                st.last_award = now;
+                st.foreground_secs = 0;
+                let summary = if emit_from_file {
+                    format!("{} conversation activity", app_display_name(id))
+                } else {
+                    format!("{} active session", app_display_name(id))
+                };
+                updates.push(ConnectorUpdate::Signal(SignalEvent {
+                    provider: id.to_string(),
+                    kind: TaskSignalKind::AiTurn,
+                    summary,
+                    source: SignalSource::Desktop,
+                    event_key: None,
+                    session_key: None,
+                }));
+            }
+        }
+
+        updates
     }
 }
 
 /// Spawns the unified cross-platform background daemon that monitors all enabled desktop & CLI
-/// AI apps (Antigravity, Codex, ChatGPT Desktop, Claude Code, Claude Desktop, Gemini CLI).
+/// AI apps (Antigravity, Codex, ChatGPT Desktop, Claude Code, Claude Desktop, Gemini CLI)
+/// and publishes cached `ConnectorStatus` snapshots off the UI thread.
 pub fn spawn_connector_daemon(
     config: Arc<RwLock<ConnectionsConfig>>,
     stop: Arc<AtomicBool>,
+    refresh_statuses: Arc<AtomicBool>,
 ) -> Receiver<ConnectorUpdate> {
     let (tx, rx) = mpsc::channel();
 
     thread::spawn(move || {
-        let transcript_ids = ["antigravity", "codex", "claude_code", "gemini"];
-        let desktop_ids = ["claude_desktop", "chatgpt_desktop"];
-
-        let mut tracks: HashMap<&'static str, TranscriptTrack> = transcript_ids
-            .iter()
-            .map(|&id| (id, TranscriptTrack::new()))
-            .collect();
-        let mut bursts: HashMap<&'static str, DesktopBurstTrack> = desktop_ids
-            .iter()
-            .map(|&id| (id, DesktopBurstTrack::new()))
-            .collect();
-
-        // Seed all watchers at EOF / baseline mtime so historical sessions never replay on launch.
-        for &id in &transcript_ids {
-            let roots = current_connector_paths(id);
-            if let Some(latest) = find_newest_file(&roots, id)
-                && let Some(tr) = tracks.get_mut(id)
-            {
-                if is_whole_json(&latest) {
-                    tr.last_json_mtime = fs::metadata(&latest).and_then(|m| m.modified()).ok();
-                    tr.last_json_counts = count_gemini_json_events(&latest);
-                } else {
-                    tr.offset = fs::metadata(&latest).map(|m| m.len()).unwrap_or(0);
-                }
-                tr.path = Some(latest);
-            }
-        }
-        for &id in &desktop_ids {
-            let roots = current_connector_paths(id);
-            if let Some(tr) = bursts.get_mut(id) {
-                tr.last_mtime = newest_mtime_in_roots(&roots);
+        let mut daemon = ConnectorDaemonState::new_default(Instant::now());
+        // Initial seed + off-UI-thread status inspection ONLY for currently enabled providers
+        let init_cfg = config.read().map(|g| g.clone()).unwrap_or_default();
+        for upd in daemon.poll_tick(Instant::now(), &init_cfg, true, 0) {
+            if tx.send(upd).is_err() {
+                return;
             }
         }
 
-        let mut last_active_app: Option<&'static str> = None;
-
+        let mut last_tick = Instant::now();
         while !stop.load(Ordering::Relaxed) {
-            for _ in 0..4 {
+            // Wake promptly (<=250ms) when the UI requests an explicit status refresh after hook/toggle changes.
+            let mut waited_ms = 0u64;
+            let mut explicit_refresh = false;
+            while waited_ms < 2_000 {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
-                thread::sleep(Duration::from_millis(500));
+                if refresh_statuses.swap(false, Ordering::AcqRel) {
+                    explicit_refresh = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(250));
+                waited_ms += 250;
             }
 
+            let now = Instant::now();
+            let elapsed_secs = now.duration_since(last_tick).as_secs().max(1);
+            last_tick = now;
             let cfg_snap = config.read().map(|g| g.clone()).unwrap_or_default();
 
-            // 1. Exact local transcript / session log watchers
-            for &id in &transcript_ids {
-                if !is_connector_enabled(&cfg_snap, id) {
-                    continue;
-                }
-                let roots = current_connector_paths(id);
-                let Some(tr) = tracks.get_mut(id) else {
-                    continue;
-                };
-                if let Some(newest) = find_newest_file(&roots, id)
-                    && tr.path.as_ref() != Some(&newest)
-                {
-                    let fresh = fs::metadata(&newest)
-                        .and_then(|m| m.modified())
-                        .map(|t| {
-                            SystemTime::now().duration_since(t).unwrap_or_default()
-                                < Duration::from_secs(12)
-                        })
-                        .unwrap_or(false);
-                    if is_whole_json(&newest) {
-                        tr.last_json_mtime = None;
-                        tr.last_json_counts = if fresh {
-                            (0, 0)
-                        } else {
-                            count_gemini_json_events(&newest)
-                        };
-                    } else {
-                        tr.offset = if fresh {
-                            0
-                        } else {
-                            fs::metadata(&newest).map(|m| m.len()).unwrap_or(0)
-                        };
-                    }
-                    tr.path = Some(newest);
-                }
-
-                let Some(ref path) = tr.path else {
-                    continue;
-                };
-                let adapter_key = adapter_provider_key(id);
-
-                if is_whole_json(path) {
-                    let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
-                    if mtime.is_some() && mtime != tr.last_json_mtime {
-                        tr.last_json_mtime = mtime;
-                        let (turns, tools) = count_gemini_json_events(path);
-                        let prev = tr.last_json_counts;
-                        tr.last_json_counts = (turns, tools);
-
-                        if turns > prev.0 && tr.last_turn.elapsed() >= Duration::from_secs(15) {
-                            tr.last_turn = Instant::now();
-                            if tx
-                                .send(ConnectorUpdate::Signal(SignalEvent {
-                                    provider: id.to_string(),
-                                    kind: TaskSignalKind::AiTurn,
-                                    summary: format!("{} turn completed", app_display_name(id)),
-                                }))
-                                .is_err()
-                            {
-                                return;
-                            }
-                        } else if tools > prev.1
-                            && tr.last_tool.elapsed() >= Duration::from_secs(20)
-                        {
-                            tr.last_tool = Instant::now();
-                            if tx
-                                .send(ConnectorUpdate::Signal(SignalEvent {
-                                    provider: id.to_string(),
-                                    kind: TaskSignalKind::ToolBurst,
-                                    summary: format!("{} tool execution", app_display_name(id)),
-                                }))
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                let Ok(meta) = fs::metadata(path) else {
-                    continue;
-                };
-                if meta.len() < tr.offset {
-                    tr.offset = 0;
-                }
-                if meta.len() == tr.offset {
-                    continue;
-                }
-                let Ok(mut file) = File::open(path) else {
-                    continue;
-                };
-                if file.seek(SeekFrom::Start(tr.offset)).is_err() {
-                    continue;
-                }
-                let mut reader = BufReader::new(file);
-                let mut line = String::new();
-                let is_codex_history = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n == "history.jsonl");
-
-                while let Ok(n) = reader.read_line(&mut line) {
-                    if n == 0 {
-                        break;
-                    }
-                    tr.offset += n as u64;
-                    let classified = if is_codex_history && !line.trim().is_empty() {
-                        Some((TaskSignalKind::AiTurn, "Codex prompt completed".to_string()))
-                    } else {
-                        classify_log_line(adapter_key, &line)
-                    };
-                    if let Some((kind, summary)) = classified {
-                        let allowed = match kind {
-                            TaskSignalKind::AiTurn => {
-                                if tr.last_turn.elapsed() >= Duration::from_secs(15) {
-                                    tr.last_turn = Instant::now();
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            TaskSignalKind::ToolBurst => {
-                                if tr.last_tool.elapsed() >= Duration::from_secs(20) {
-                                    tr.last_tool = Instant::now();
-                                    true
-                                } else {
-                                    false
-                                }
-                            }
-                            _ => true,
-                        };
-                        if allowed
-                            && tx
-                                .send(ConnectorUpdate::Signal(SignalEvent {
-                                    provider: id.to_string(),
-                                    kind,
-                                    summary,
-                                }))
-                                .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    line.clear();
-                }
-            }
-
-            // 2. Foreground AI app live presence + encrypted desktop app activity
-            let fg_app = if cfg_snap.desktop_presence_fallback {
-                detect_foreground_ai_app().filter(|id| is_connector_enabled(&cfg_snap, id))
-            } else {
-                None
-            };
-            if fg_app != last_active_app {
-                last_active_app = fg_app;
-                if tx.send(ConnectorUpdate::ActiveApp(fg_app)).is_err() {
+            for upd in daemon.poll_tick(now, &cfg_snap, explicit_refresh, elapsed_secs) {
+                if tx.send(upd).is_err() {
                     return;
-                }
-            }
-
-            for &id in &desktop_ids {
-                if !is_connector_enabled(&cfg_snap, id) {
-                    continue;
-                }
-                let Some(tr) = bursts.get_mut(id) else {
-                    continue;
-                };
-                let roots = current_connector_paths(id);
-                let cur_mtime = newest_mtime_in_roots(&roots);
-                let file_burst = cur_mtime.is_some() && cur_mtime != tr.last_mtime;
-                if file_burst {
-                    tr.last_mtime = cur_mtime;
-                }
-
-                let is_front = fg_app == Some(id);
-                if is_front {
-                    tr.foreground_secs += 2;
-                } else {
-                    tr.foreground_secs = 0;
-                }
-
-                // Prefer real local file write bursts (45s cooldown); fall back to 90s active foreground session
-                let emit_from_file =
-                    file_burst && tr.last_award.elapsed() >= Duration::from_secs(45);
-                let emit_from_presence = cfg_snap.desktop_presence_fallback
-                    && is_front
-                    && tr.foreground_secs >= 90
-                    && tr.last_award.elapsed() >= Duration::from_secs(85);
-
-                if emit_from_file || emit_from_presence {
-                    tr.last_award = Instant::now();
-                    tr.foreground_secs = 0;
-                    let summary = if emit_from_file {
-                        format!("{} conversation activity", app_display_name(id))
-                    } else {
-                        format!("{} active session", app_display_name(id))
-                    };
-                    if tx
-                        .send(ConnectorUpdate::Signal(SignalEvent {
-                            provider: id.to_string(),
-                            kind: TaskSignalKind::AiTurn,
-                            summary,
-                        }))
-                        .is_err()
-                    {
-                        return;
-                    }
                 }
             }
         }
@@ -649,90 +667,5 @@ fn adapter_provider_key(id: &str) -> &'static str {
         "codex" => "codex",
         "gemini" => "gemini",
         _ => "generic",
-    }
-}
-
-fn is_whole_json(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()) == Some("json")
-}
-
-fn find_newest_file(roots: &[PathBuf], id: &str) -> Option<PathBuf> {
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    for root in roots {
-        if root.is_file() {
-            if let Ok(mtime) = fs::metadata(root).and_then(|m| m.modified())
-                && best.as_ref().map(|(bt, _)| mtime > *bt).unwrap_or(true)
-            {
-                best = Some((mtime, root.clone()));
-            }
-        } else if root.is_dir() {
-            walk_recent(root, id, 0, &mut best);
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
-fn walk_recent(dir: &Path, id: &str, depth: usize, best: &mut Option<(SystemTime, PathBuf)>) {
-    if depth > 4 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            walk_recent(&path, id, depth + 1, best);
-        } else if is_target_file(&path, id)
-            && let Ok(mtime) = meta.modified()
-            && best.as_ref().map(|(bt, _)| mtime > *bt).unwrap_or(true)
-        {
-            *best = Some((mtime, path));
-        }
-    }
-}
-
-fn is_target_file(path: &Path, id: &str) -> bool {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    match id {
-        "antigravity" => name == "transcript.jsonl",
-        "codex" | "claude_code" => ext == "jsonl",
-        "gemini" => ext == "json" || ext == "jsonl",
-        _ => false,
-    }
-}
-
-fn newest_mtime_in_roots(roots: &[PathBuf]) -> Option<SystemTime> {
-    let mut best: Option<SystemTime> = None;
-    for root in roots {
-        if root.exists() {
-            walk_newest_mtime(root, 0, &mut best);
-        }
-    }
-    best
-}
-
-fn walk_newest_mtime(dir: &Path, depth: usize, best: &mut Option<SystemTime>) {
-    if depth > 2 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            walk_newest_mtime(&entry.path(), depth + 1, best);
-        } else if let Ok(mtime) = meta.modified()
-            && best.map(|b| mtime > b).unwrap_or(true)
-        {
-            *best = Some(mtime);
-        }
     }
 }

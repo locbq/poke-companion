@@ -1,13 +1,15 @@
 use crate::game::TaskSignalKind;
 use crate::signals::SignalEvent;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use crate::signals::log_tail::{
+    ProviderLogTracker, SessionCooldownFilter, parse_gemini_json_counts,
+};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 /// Supported first-class AI CLI providers.
 pub const KNOWN_PROVIDERS: &[(&str, &str)] = &[
@@ -17,9 +19,8 @@ pub const KNOWN_PROVIDERS: &[(&str, &str)] = &[
     ("gemini", "Gemini CLI"),
 ];
 
-/// Spawns a non-destructive passive session log/transcript watcher for the active CLI provider.
-/// Handles both append-only JSONL transcripts (`claude`, `codex`, `agy`) and in-place rewritten
-/// JSON chat session files (`gemini`). Never modifies any global CLI config files!
+/// Spawns a non-destructive passive session log/transcript watcher for the active CLI provider
+/// backed by the shared `ProviderLogTracker` state machine.
 pub fn spawn_native_log_watcher(
     provider: String,
     tx: Sender<SignalEvent>,
@@ -28,25 +29,17 @@ pub fn spawn_native_log_watcher(
     let Some(roots) = log_roots_for_provider(&provider) else {
         return;
     };
+    let Some(adapter_key) = adapter_key_for_provider(&provider) else {
+        return;
+    };
 
     thread::spawn(move || {
-        let mut tracked_path: Option<PathBuf> = None;
-        let mut offset: u64 = 0;
-        let mut last_json_mtime: Option<SystemTime> = None;
-        let mut last_json_counts: (usize, usize) = (0, 0);
-        let mut last_turn = Instant::now() - Duration::from_secs(60);
-        let mut last_tool = Instant::now() - Duration::from_secs(60);
-
-        // Initial seed: jump to EOF / baseline counts so historical sessions don't replay.
-        if let Some(latest) = find_newest_log(&roots, &provider) {
-            if is_whole_json_file(&latest) {
-                last_json_mtime = fs::metadata(&latest).and_then(|m| m.modified()).ok();
-                last_json_counts = count_gemini_json_events(&latest);
-            } else {
-                offset = fs::metadata(&latest).map(|m| m.len()).unwrap_or(0);
-            }
-            tracked_path = Some(latest);
-        }
+        let mut tracker = ProviderLogTracker::new(provider, adapter_key, roots, Instant::now());
+        tracker.set_enabled(true);
+        // Initial seed at EOF / baseline counts so historical sessions don't replay.
+        let _ = tracker.poll(Instant::now());
+        let mut cooldown =
+            SessionCooldownFilter::new(Duration::from_secs(12), Duration::from_secs(20));
 
         while !stop.load(Ordering::Relaxed) {
             for _ in 0..4 {
@@ -56,142 +49,28 @@ pub fn spawn_native_log_watcher(
                 thread::sleep(Duration::from_millis(500));
             }
 
-            if let Some(newest) = find_newest_log(&roots, &provider)
-                && tracked_path.as_ref() != Some(&newest)
-            {
-                let fresh = fs::metadata(&newest)
-                    .and_then(|m| m.modified())
-                    .map(|t| {
-                        SystemTime::now().duration_since(t).unwrap_or_default()
-                            < Duration::from_secs(10)
-                    })
-                    .unwrap_or(false);
-                if is_whole_json_file(&newest) {
-                    last_json_mtime = None;
-                    last_json_counts = if fresh {
-                        (0, 0)
-                    } else {
-                        count_gemini_json_events(&newest)
-                    };
-                } else {
-                    offset = if fresh {
-                        0
-                    } else {
-                        fs::metadata(&newest).map(|m| m.len()).unwrap_or(0)
-                    };
+            let now = Instant::now();
+            for ev in tracker.poll(now) {
+                if cooldown.allow(&ev, now) && tx.send(ev).is_err() {
+                    return;
                 }
-                tracked_path = Some(newest);
-            }
-
-            let Some(ref path) = tracked_path else {
-                continue;
-            };
-
-            // Whole-file JSON chat tracker (e.g. Gemini CLI `~/.gemini/tmp/**/chats/*.json`)
-            if is_whole_json_file(path) {
-                let mtime = fs::metadata(path).and_then(|m| m.modified()).ok();
-                if mtime.is_some() && mtime != last_json_mtime {
-                    last_json_mtime = mtime;
-                    let (turns, tools) = count_gemini_json_events(path);
-                    let prev = last_json_counts;
-                    last_json_counts = (turns, tools);
-
-                    if turns > prev.0 && last_turn.elapsed() >= Duration::from_secs(12) {
-                        last_turn = Instant::now();
-                        if tx
-                            .send(SignalEvent {
-                                provider: provider.clone(),
-                                kind: TaskSignalKind::AiTurn,
-                                summary: "Gemini task completed".to_string(),
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    } else if tools > prev.1 && last_tool.elapsed() >= Duration::from_secs(20) {
-                        last_tool = Instant::now();
-                        if tx
-                            .send(SignalEvent {
-                                provider: provider.clone(),
-                                kind: TaskSignalKind::ToolBurst,
-                                summary: "Gemini tool execution".to_string(),
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                }
-                continue;
-            }
-
-            // Append-only JSONL transcript tailer (`claude`, `codex`, `agy`)
-            let Ok(meta) = fs::metadata(path) else {
-                continue;
-            };
-            if meta.len() < offset {
-                offset = 0;
-            }
-            if meta.len() == offset {
-                continue;
-            }
-
-            let Ok(mut file) = File::open(path) else {
-                continue;
-            };
-            if file.seek(SeekFrom::Start(offset)).is_err() {
-                continue;
-            }
-            let mut reader = BufReader::new(file);
-            let mut line = String::new();
-            while let Ok(bytes_read) = reader.read_line(&mut line) {
-                if bytes_read == 0 {
-                    break;
-                }
-                offset += bytes_read as u64;
-                if let Some((kind, summary)) = classify_log_line(&provider, &line) {
-                    let allowed = match kind {
-                        TaskSignalKind::AiTurn => {
-                            if last_turn.elapsed() >= Duration::from_secs(12) {
-                                last_turn = Instant::now();
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        TaskSignalKind::ToolBurst => {
-                            if last_tool.elapsed() >= Duration::from_secs(20) {
-                                last_tool = Instant::now();
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        _ => true,
-                    };
-                    if allowed
-                        && tx
-                            .send(SignalEvent {
-                                provider: provider.clone(),
-                                kind,
-                                summary,
-                            })
-                            .is_err()
-                    {
-                        return;
-                    }
-                }
-                line.clear();
             }
         }
     });
 }
 
-fn is_whole_json_file(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()) == Some("json")
+fn adapter_key_for_provider(provider: &str) -> Option<&'static str> {
+    match provider {
+        "claude" | "claude_code" => Some("claude"),
+        "codex" => Some("codex"),
+        "agy" | "antigravity" => Some("agy"),
+        "gemini" => Some("gemini"),
+        _ => None,
+    }
 }
 
 /// Counts completed model turns and tool calls inside a rewritten Gemini CLI JSON chat log.
+/// Returns `(0, 0)` if the file is missing or incomplete JSON.
 pub fn count_gemini_json_events(path: &Path) -> (usize, usize) {
     let Ok(raw) = fs::read_to_string(path) else {
         return (0, 0);
@@ -200,12 +79,7 @@ pub fn count_gemini_json_events(path: &Path) -> (usize, usize) {
 }
 
 pub fn count_gemini_json_str(raw: &str) -> (usize, usize) {
-    let turns = raw.matches("\"type\":\"gemini\"").count()
-        + raw.matches("\"type\": \"gemini\"").count()
-        + raw.matches("\"role\":\"model\"").count()
-        + raw.matches("\"role\": \"model\"").count();
-    let tools = raw.matches("\"toolCalls\"").count() + raw.matches("\"functionCall\"").count();
-    (turns, tools)
+    parse_gemini_json_counts(raw).unwrap_or((0, 0))
 }
 
 fn log_roots_for_provider(provider: &str) -> Option<Vec<PathBuf>> {
@@ -218,50 +92,6 @@ fn log_roots_for_provider(provider: &str) -> Option<Vec<PathBuf>> {
         _ => return None,
     };
     Some(paths)
-}
-
-fn find_newest_log(roots: &[PathBuf], provider: &str) -> Option<PathBuf> {
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    for root in roots {
-        if root.exists() {
-            walk_recent(root, provider, 0, &mut best);
-        }
-    }
-    best.map(|(_, p)| p)
-}
-
-fn walk_recent(dir: &Path, provider: &str, depth: usize, best: &mut Option<(SystemTime, PathBuf)>) {
-    if depth > 4 {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.is_dir() {
-            walk_recent(&path, provider, depth + 1, best);
-        } else if is_target_log_file(&path, provider)
-            && let Ok(mtime) = meta.modified()
-            && best.as_ref().map(|(bt, _)| mtime > *bt).unwrap_or(true)
-        {
-            *best = Some((mtime, path));
-        }
-    }
-}
-
-fn is_target_log_file(path: &Path, provider: &str) -> bool {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    match provider {
-        "claude" | "codex" => ext == "jsonl",
-        "agy" => name == "transcript.jsonl",
-        "gemini" => ext == "json" || ext == "jsonl",
-        _ => false,
-    }
 }
 
 pub fn classify_log_line(provider: &str, line: &str) -> Option<(TaskSignalKind, String)> {
