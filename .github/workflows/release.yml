@@ -26,13 +26,15 @@ concurrency:
 
 jobs:
   prepare:
-    name: Compute Release Version & Prepare Lockfile
+    name: Compute Release Version & Prepare Immutable Manifest
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (!contains(github.event.head_commit.message, '[skip ci]') &&
-       github.actor != 'github-actions[bot]')
+      github.ref == 'refs/heads/master' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (!contains(github.event.head_commit.message, '[skip ci]') &&
+        github.actor != 'github-actions[bot]'))
     runs-on: ubuntu-latest
     outputs:
+      source_sha: ${{ steps.source.outputs.sha }}
       version: ${{ steps.bump.outputs.version }}
       tag: ${{ steps.bump.outputs.tag }}
       prev_tag: ${{ steps.bump.outputs.prev_tag }}
@@ -42,6 +44,13 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Record immutable source SHA
+        id: source
+        run: |
+          SHA="$(git rev-parse HEAD)"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "Preparing immutable release from master @ ${SHA}"
 
       - name: Compute next SemVer version
         id: bump
@@ -56,6 +65,14 @@ jobs:
             --set-version "${{ steps.bump.outputs.version }}" \
             --verify-diff
           git diff -- Cargo.toml Cargo.lock
+          python3 scripts/publish_release_guard.py write-manifest \
+            --source-sha "${{ steps.source.outputs.sha }}" \
+            --branch "master" \
+            --version "${{ steps.bump.outputs.version }}" \
+            --tag "${{ steps.bump.outputs.tag }}" \
+            --prev-tag "${{ steps.bump.outputs.prev_tag }}" \
+            --output release-manifest.json
+          cat release-manifest.json
 
       - name: Upload prepared manifests for build jobs
         uses: actions/upload-artifact@v4
@@ -66,6 +83,7 @@ jobs:
           path: |
             Cargo.toml
             Cargo.lock
+            release-manifest.json
 
   build-macos:
     name: Verify & Package macOS (arm64 + x64)
@@ -73,14 +91,19 @@ jobs:
     runs-on: macos-latest
 
     steps:
-      - name: Checkout source commit
+      - name: Checkout exact prepared source SHA
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
 
-      - name: Apply prepared Cargo.toml and Cargo.lock
+      - name: Apply prepared Cargo.toml, Cargo.lock, and release manifest
         uses: actions/download-artifact@v4
         with:
           name: release-manifests
           path: .
+
+      - name: Verify checked-out tree and lockfile match release manifest
+        run: python3 scripts/publish_release_guard.py verify-inputs --manifest release-manifest.json
 
       - name: Install pinned Rust toolchain (arm64 + x64)
         uses: dtolnay/rust-toolchain@1.101.0
@@ -146,6 +169,7 @@ jobs:
           ELAPSED="$((END_EPOCH - ${{ steps.meta.outputs.start_epoch }}))"
           {
             echo "### macOS Release Build (${TAG})"
+            echo "- Source SHA: \`${{ needs.prepare.outputs.source_sha }}\`"
             echo "- Compiler: \`${{ steps.meta.outputs.rustc }}\`"
             echo "- Job build+package elapsed: ${ELAPSED}s"
             echo ""
@@ -190,14 +214,19 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout source commit
+      - name: Checkout exact prepared source SHA
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
 
-      - name: Apply prepared Cargo.toml and Cargo.lock
+      - name: Apply prepared Cargo.toml, Cargo.lock, and release manifest
         uses: actions/download-artifact@v4
         with:
           name: release-manifests
           path: .
+
+      - name: Verify checked-out tree and lockfile match release manifest
+        run: python scripts/publish_release_guard.py verify-inputs --manifest release-manifest.json
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@1.101.0
@@ -283,6 +312,7 @@ jobs:
 
           @(
             "### Windows Release Build ($Tag)"
+            "- Source SHA: ``${{ needs.prepare.outputs.source_sha }}``"
             "- Compiler: ``${{ steps.meta.outputs.rustc }}``"
             "- Step timings: Clippy ${{ steps.clippy.outputs.secs }}s | Test ${{ steps.test.outputs.secs }}s | Release build ${{ steps.build.outputs.secs }}s | Total ${elapsed}s"
             ""
@@ -310,14 +340,16 @@ jobs:
           path: target/cargo-timings
 
   publish-release:
-    name: Tag, Update Changelog & Publish GitHub Release
+    name: Validate, Atomic Tag & Publish GitHub Release
+    if: github.ref == 'refs/heads/master'
     needs: [prepare, build-macos, build-windows]
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout full history
+      - name: Checkout exact prepared source SHA with full history
         uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.source_sha }}
           fetch-depth: 0
 
       - name: Download release package artifacts only
@@ -327,19 +359,18 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Download prepared Cargo.toml and Cargo.lock
+      - name: Download prepared Cargo.toml, Cargo.lock, and release manifest
         uses: actions/download-artifact@v4
         with:
           name: release-manifests
           path: .
 
-      - name: Verify release artifacts contain no timing or debug files
+      - name: Validate release inputs, lockfile parity, and package layouts
         run: |
-          if find artifacts -type f \( -name '*.html' -o -name '*.pdb' -o -name '*.dSYM' \) | grep -q .; then
-            echo "Found forbidden timing or debug artifacts in release payload!" >&2
-            find artifacts -type f >&2
-            exit 1
-          fi
+          python3 scripts/publish_release_guard.py verify-inputs --manifest release-manifest.json
+          python3 scripts/publish_release_guard.py validate-artifacts \
+            --artifacts-dir artifacts \
+            --tag "${{ needs.prepare.outputs.tag }}"
           ls -lh artifacts
 
       - name: Generate SHA256SUMS.txt
@@ -359,34 +390,43 @@ jobs:
             --output artifacts/release_notes.md \
             --changelog CHANGELOG.md
 
-      - name: Commit bumped version, lockfile, CHANGELOG & push release tag
+      - name: Verify branch alignment & atomically push release commit + tag (no rebase)
+        id: guard
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          TAG="${{ needs.prepare.outputs.tag }}"
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
-            echo "Tag ${TAG} already exists on origin; skipping release commit and tag push."
-          else
-            git add Cargo.toml Cargo.lock CHANGELOG.md
-            if ! git diff --cached --quiet; then
-              git commit -m "chore(release): ${TAG} [skip ci]"
-              if ! git push origin HEAD:master; then
-                git pull --rebase origin master
-                git push origin HEAD:master
-              fi
-            fi
-            git tag -a "${TAG}" -m "Poke Companion ${TAG}"
-            git push origin "${TAG}"
-          fi
+          python3 scripts/publish_release_guard.py commit-and-push \
+            --remote origin \
+            --target-branch master \
+            --manifest release-manifest.json
 
-      - name: Create GitHub Release
+      - name: Note skipped stale release run
+        if: steps.guard.outputs.publish_action == 'skip_stale'
+        run: |
+          echo "### Skipped Stale Release (${{ needs.prepare.outputs.tag }})" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`master\` advanced beyond built source \`${{ needs.prepare.outputs.source_sha }}\`. Skipped publication without rebasing so the newer revision builds and publishes cleanly." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create or resume GitHub Release for verified remote tag
+        if: steps.guard.outputs.publish_action == 'publish' || steps.guard.outputs.publish_action == 'resume_retry'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ needs.prepare.outputs.tag }}"
-          gh release create "$TAG" \
-            artifacts/PokeCompanion-* \
-            artifacts/SHA256SUMS.txt \
-            --repo "${{ github.repository }}" \
-            --title "Poke Companion $TAG" \
-            --notes-file artifacts/release_notes.md
+          # Explicitly verify remote tag exists before creating/uploading release
+          git ls-remote --exit-code --tags origin "refs/tags/${TAG}"
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists for matching source SHA; resuming asset upload."
+            gh release upload "$TAG" \
+              artifacts/PokeCompanion-* \
+              artifacts/SHA256SUMS.txt \
+              --repo "${{ github.repository }}" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              artifacts/PokeCompanion-* \
+              artifacts/SHA256SUMS.txt \
+              --repo "${{ github.repository }}" \
+              --title "Poke Companion $TAG" \
+              --notes-file artifacts/release_notes.md \
+              --verify-tag
+          fi

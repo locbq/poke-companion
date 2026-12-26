@@ -49,3 +49,11 @@ jobs:
 
       - name: Run test suite (default desktop, locked)
         run: cargo test --locked --all-targets
+
+      - name: Run release alignment & installer verification tests
+        run: python3 scripts/test_release_and_install.py
+        if: runner.os != 'Windows'
+
+      - name: Run release alignment & installer verification tests (Windows)
+        run: python scripts/test_release_and_install.py
+        if: runner.os == 'Windows'
