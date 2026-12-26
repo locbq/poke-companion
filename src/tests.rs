@@ -459,6 +459,7 @@ fn pty_detector_strips_ansi_and_real_embedded_pty_renders_in_vt100() {
                 exit_code = Some(code);
                 break;
             }
+            Ok(PtyEvent::Error(err)) => panic!("unexpected PTY error: {err}"),
             Err(_) => {}
         }
     }

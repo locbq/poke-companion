@@ -2,32 +2,328 @@ pub mod emulator;
 
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
-use std::io::{Read, Write};
+use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::collections::VecDeque;
+use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
+
+/// Fixed read buffer size per PTY chunk (8 KiB).
+pub const PTY_CHUNK_BYTES: usize = 8192;
+
+/// Default bounded output queue capacity (64 × 8 KiB = 512 KiB max buffered output).
+pub const PTY_QUEUE_CAPACITY: usize = 64;
+
+pub type PtyWakeup = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Debug)]
 pub enum PtyEvent {
     Output(Vec<u8>),
     Exited(i32),
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PtyQueueMetrics {
+    pub capacity_chunks: usize,
+    pub queued_chunks: usize,
+    pub peak_chunks: usize,
+    pub queued_bytes: usize,
+    pub peak_bytes: usize,
+    pub total_chunks: u64,
+    pub total_bytes: u64,
+}
+
+struct BoundedPtyState {
+    queue: VecDeque<PtyEvent>,
+    capacity: usize,
+    receiver_closed: bool,
+    sender_closed: bool,
+    queued_output_chunks: usize,
+    peak_output_chunks: usize,
+    queued_output_bytes: usize,
+    peak_output_bytes: usize,
+    total_output_chunks: u64,
+    total_output_bytes: u64,
+    wakeup: Option<PtyWakeup>,
+}
+
+struct BoundedPtyInner {
+    state: Mutex<BoundedPtyState>,
+    not_full: Condvar,
+    not_empty: Condvar,
+}
+
+/// Bounded sender side applying backpressure directly to the PTY reader thread.
+struct PtySender {
+    inner: Arc<BoundedPtyInner>,
+}
+
+impl PtySender {
+    /// Sends an output chunk, blocking until queue space is available or the receiver closes.
+    /// Returns `false` if the receiver was closed/dropped (cancellation / early sink close).
+    fn send_output(&self, bytes: Vec<u8>) -> bool {
+        let len = bytes.len();
+        let mut st = match self.inner.state.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        while !st.receiver_closed && st.queued_output_chunks >= st.capacity {
+            st = match self.inner.not_full.wait(st) {
+                Ok(g) => g,
+                Err(_) => return false,
+            };
+        }
+        if st.receiver_closed {
+            return false;
+        }
+        st.queued_output_chunks += 1;
+        st.peak_output_chunks = st.peak_output_chunks.max(st.queued_output_chunks);
+        st.queued_output_bytes += len;
+        st.peak_output_bytes = st.peak_output_bytes.max(st.queued_output_bytes);
+        st.total_output_chunks += 1;
+        st.total_output_bytes += len as u64;
+        st.queue.push_back(PtyEvent::Output(bytes));
+        let wakeup = st.wakeup.clone();
+        self.inner.not_empty.notify_one();
+        drop(st);
+        if let Some(wake) = wakeup {
+            wake();
+        }
+        true
+    }
+
+    /// Sends the terminal event (`Exited` or `Error`) strictly after all output chunks.
+    /// Terminal events never stall forever behind full output buffers once the receiver closes.
+    fn send_terminal(&self, ev: PtyEvent) {
+        let mut st = match self.inner.state.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if st.receiver_closed {
+            return;
+        }
+        st.queue.push_back(ev);
+        st.sender_closed = true;
+        let wakeup = st.wakeup.clone();
+        self.inner.not_empty.notify_all();
+        drop(st);
+        if let Some(wake) = wakeup {
+            wake();
+        }
+    }
+}
+
+impl Drop for PtySender {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.sender_closed = true;
+            let wakeup = st.wakeup.clone();
+            self.inner.not_empty.notify_all();
+            drop(st);
+            if let Some(wake) = wakeup {
+                wake();
+            }
+        }
+    }
+}
+
+/// Bounded receiver for PTY output and terminal status events with backpressure telemetry
+/// and optional external wakeup notification (eliminating intermediate forwarding queues).
+pub struct PtyReceiver {
+    inner: Arc<BoundedPtyInner>,
+}
+
+impl PtyReceiver {
+    fn pop_locked(st: &mut BoundedPtyState) -> Option<PtyEvent> {
+        let ev = st.queue.pop_front()?;
+        if let PtyEvent::Output(ref bytes) = ev {
+            st.queued_output_chunks = st.queued_output_chunks.saturating_sub(1);
+            st.queued_output_bytes = st.queued_output_bytes.saturating_sub(bytes.len());
+        }
+        Some(ev)
+    }
+
+    pub fn set_wakeup(&self, wakeup: Option<PtyWakeup>) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.wakeup = wakeup;
+        }
+    }
+
+    /// Explicitly closes the receiver to immediately unblock any PTY reader waiting on backpressure.
+    pub fn close(&self) {
+        if let Ok(mut st) = self.inner.state.lock() {
+            st.receiver_closed = true;
+            st.queue.clear();
+            st.queued_output_chunks = 0;
+            st.queued_output_bytes = 0;
+            self.inner.not_full.notify_all();
+            self.inner.not_empty.notify_all();
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .map(|st| !st.queue.is_empty())
+            .unwrap_or(false)
+    }
+
+    pub fn metrics(&self) -> PtyQueueMetrics {
+        self.inner
+            .state
+            .lock()
+            .map(|st| PtyQueueMetrics {
+                capacity_chunks: st.capacity,
+                queued_chunks: st.queued_output_chunks,
+                peak_chunks: st.peak_output_chunks,
+                queued_bytes: st.queued_output_bytes,
+                peak_bytes: st.peak_output_bytes,
+                total_chunks: st.total_output_chunks,
+                total_bytes: st.total_output_bytes,
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn try_recv(&self) -> Result<PtyEvent, TryRecvError> {
+        let mut st = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| TryRecvError::Disconnected)?;
+        if let Some(ev) = Self::pop_locked(&mut st) {
+            self.inner.not_full.notify_one();
+            return Ok(ev);
+        }
+        if st.sender_closed || st.receiver_closed {
+            Err(TryRecvError::Disconnected)
+        } else {
+            Err(TryRecvError::Empty)
+        }
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<PtyEvent, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let mut st = self
+            .inner
+            .state
+            .lock()
+            .map_err(|_| RecvTimeoutError::Disconnected)?;
+        loop {
+            if let Some(ev) = Self::pop_locked(&mut st) {
+                self.inner.not_full.notify_one();
+                return Ok(ev);
+            }
+            if st.sender_closed || st.receiver_closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            let wait_for = deadline.saturating_duration_since(now);
+            let (guard, wait_res) = self
+                .inner
+                .not_empty
+                .wait_timeout(st, wait_for)
+                .map_err(|_| RecvTimeoutError::Disconnected)?;
+            st = guard;
+            if wait_res.timed_out() && st.queue.is_empty() {
+                if st.sender_closed || st.receiver_closed {
+                    return Err(RecvTimeoutError::Disconnected);
+                }
+                return Err(RecvTimeoutError::Timeout);
+            }
+        }
+    }
+}
+
+impl Drop for PtyReceiver {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+fn bounded_pty_channel(capacity: usize) -> (PtySender, PtyReceiver) {
+    let inner = Arc::new(BoundedPtyInner {
+        state: Mutex::new(BoundedPtyState {
+            queue: VecDeque::with_capacity(capacity.min(256)),
+            capacity: capacity.max(1),
+            receiver_closed: false,
+            sender_closed: false,
+            queued_output_chunks: 0,
+            peak_output_chunks: 0,
+            queued_output_bytes: 0,
+            peak_output_bytes: 0,
+            total_output_chunks: 0,
+            total_output_bytes: 0,
+            wakeup: None,
+        }),
+        not_full: Condvar::new(),
+        not_empty: Condvar::new(),
+    });
+    (
+        PtySender {
+            inner: inner.clone(),
+        },
+        PtyReceiver { inner },
+    )
+}
+
+fn is_normal_pty_eof_error(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::BrokenPipe {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // Linux and BSD/macOS PTYs signal slave closure on the master fd via EIO (errno 5).
+        if err.raw_os_error() == Some(5) {
+            return true;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Windows ERROR_BROKEN_PIPE (109) / ERROR_NO_DATA (232) when ConPTY closes the pipe.
+        if matches!(err.raw_os_error(), Some(109) | Some(232)) {
+            return true;
+        }
+    }
+    false
 }
 
 pub struct PtyHandle {
-    master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
+    writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
+    killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
 }
 
 impl PtyHandle {
     pub fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
-        self.writer.write_all(data)?;
-        self.writer.flush()?;
+        let mut guard = self
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PTY writer lock poisoned"))?;
+        let Some(ref mut writer) = *guard else {
+            anyhow::bail!("PTY writer is closed");
+        };
+        writer.write_all(data)?;
+        writer.flush()?;
         Ok(())
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
-        self.master.resize(PtySize {
+        let guard = self
+            .master
+            .lock()
+            .map_err(|_| anyhow::anyhow!("PTY master lock poisoned"))?;
+        let Some(ref master) = *guard else {
+            return Ok(());
+        };
+        master.resize(PtySize {
             rows: rows.max(2),
             cols: cols.max(10),
             pixel_width: 0,
@@ -35,24 +331,32 @@ impl PtyHandle {
         })?;
         Ok(())
     }
+
+    /// Terminates the wrapped child process and closes the PTY writer & master handles so
+    /// background reader/waiter threads unblock immediately (including Windows ConPTY).
+    pub fn cancel(&self) {
+        if let Ok(mut killer) = self.killer.lock() {
+            let _ = killer.kill();
+        }
+        if let Ok(mut writer) = self.writer.lock() {
+            let _ = writer.take();
+        }
+        if let Ok(mut master) = self.master.lock() {
+            let _ = master.take();
+        }
+    }
 }
 
 pub struct EmbeddedPty {
-    master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
-    pub rx: Receiver<PtyEvent>,
+    handle: PtyHandle,
+    pub rx: PtyReceiver,
 }
 
 impl EmbeddedPty {
-    pub fn split(self) -> (PtyHandle, Receiver<PtyEvent>) {
-        (
-            PtyHandle {
-                master: self.master,
-                writer: self.writer,
-            },
-            self.rx,
-        )
+    pub fn split(self) -> (PtyHandle, PtyReceiver) {
+        (self.handle, self.rx)
     }
+
     pub fn spawn(
         program: &str,
         args: &[String],
@@ -60,6 +364,26 @@ impl EmbeddedPty {
         provider_tag: &str,
         rows: u16,
         cols: u16,
+    ) -> Result<Self> {
+        Self::spawn_with_capacity(
+            program,
+            args,
+            cwd,
+            provider_tag,
+            rows,
+            cols,
+            PTY_QUEUE_CAPACITY,
+        )
+    }
+
+    pub fn spawn_with_capacity(
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        provider_tag: &str,
+        rows: u16,
+        cols: u16,
+        queue_capacity_chunks: usize,
     ) -> Result<Self> {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -85,6 +409,7 @@ impl EmbeddedPty {
             .with_context(|| format!("Failed to spawn '{program}' inside PTY"))?;
         drop(pair.slave);
 
+        let killer = Arc::new(Mutex::new(child.clone_killer()));
         let mut reader = pair
             .master
             .try_clone_reader()
@@ -94,81 +419,119 @@ impl EmbeddedPty {
             .take_writer()
             .context("Failed to acquire PTY writer")?;
 
-        let (tx, rx) = mpsc::channel();
-        #[cfg(target_os = "windows")]
-        {
-            let (done_tx, done_rx) = mpsc::channel();
-            let tx_out = tx.clone();
-            thread::spawn(move || {
-                let mut buf = [0u8; 8192];
+        let master_arc: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>> =
+            Arc::new(Mutex::new(Some(pair.master)));
+        let writer_arc: Arc<Mutex<Option<Box<dyn Write + Send>>>> =
+            Arc::new(Mutex::new(Some(writer)));
+
+        let (tx, rx) = bounded_pty_channel(queue_capacity_chunks);
+        let (wait_tx, wait_rx) = mpsc::sync_channel::<Result<i32, String>>(1);
+
+        // Waiter thread: reaps child and records its exact exit code (or explicit wait error).
+        // On Windows ConPTY, once the child exits, explicitly drop writer + master so
+        // ClosePseudoConsole flushes all remaining console output and delivers EOF cleanly
+        // to the reader without an arbitrary timeout that truncates slow consumers.
+        let master_for_waiter = master_arc.clone();
+        let writer_for_waiter = writer_arc.clone();
+        thread::Builder::new()
+            .name("poke-pty-waiter".to_string())
+            .spawn(move || {
+                let wait_res = child
+                    .wait()
+                    .map(|st| st.exit_code() as i32)
+                    .map_err(|e| format!("Failed waiting for PTY child: {e}"));
+                let _ = wait_tx.send(wait_res);
+                #[cfg(target_os = "windows")]
+                {
+                    if let Ok(mut w) = writer_for_waiter.lock() {
+                        let _ = w.take();
+                    }
+                    if let Ok(mut m) = master_for_waiter.lock() {
+                        let _ = m.take();
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = (master_for_waiter, writer_for_waiter);
+                }
+            })
+            .context("Failed to spawn PTY waiter thread")?;
+
+        // Reader thread: reads bounded 8 KiB chunks with direct backpressure until true EOF,
+        // then coordinates with the waiter thread so every output byte is delivered strictly
+        // before Exited(code) or Error(msg).
+        let killer_for_reader = killer.clone();
+        thread::Builder::new()
+            .name("poke-pty-reader".to_string())
+            .spawn(move || {
+                let mut buf = [0u8; PTY_CHUNK_BYTES];
+                let mut reader_err: Option<String> = None;
+                let mut consumer_closed = false;
+
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if tx_out.send(PtyEvent::Output(buf[..n].to_vec())).is_err() {
+                            if !tx.send_output(buf[..n].to_vec()) {
+                                consumer_closed = true;
                                 break;
                             }
                         }
-                        Err(_) => break,
-                    }
-                }
-                let _ = done_tx.send(());
-            });
-            thread::spawn(move || {
-                let code = child
-                    .wait()
-                    .map(|st| st.exit_code() as i32)
-                    .unwrap_or(0);
-                // Windows ConPTY can keep the output pipe open while MasterPty is alive;
-                // allow a brief window for trailing output to flush before reporting exit.
-                let _ = done_rx.recv_timeout(std::time::Duration::from_millis(250));
-                let _ = tx.send(PtyEvent::Exited(code));
-            });
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            thread::spawn(move || {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            if tx.send(PtyEvent::Output(buf[..n].to_vec())).is_err() {
-                                break;
-                            }
+                        Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                        Err(err) if is_normal_pty_eof_error(&err) => break,
+                        Err(err) => {
+                            reader_err = Some(format!("PTY read error: {err}"));
+                            break;
                         }
-                        Err(_) => break,
                     }
                 }
-                let code = child
-                    .wait()
-                    .map(|st| st.exit_code() as i32)
-                    .unwrap_or(0);
-                let _ = tx.send(PtyEvent::Exited(code));
-            });
-        }
+
+                // Drop reader fd/handle BEFORE waiting so ConPTY/pipe writers see closed read end on cancel.
+                drop(reader);
+
+                if consumer_closed {
+                    if let Ok(mut k) = killer_for_reader.lock() {
+                        let _ = k.kill();
+                    }
+                    return;
+                }
+
+                if let Some(err_msg) = reader_err {
+                    tx.send_terminal(PtyEvent::Error(err_msg));
+                    return;
+                }
+
+                match wait_rx.recv() {
+                    Ok(Ok(code)) => tx.send_terminal(PtyEvent::Exited(code)),
+                    Ok(Err(err_msg)) => tx.send_terminal(PtyEvent::Error(err_msg)),
+                    Err(_) => tx.send_terminal(PtyEvent::Error(
+                        "PTY waiter terminated without reporting child exit status".to_string(),
+                    )),
+                }
+            })
+            .context("Failed to spawn PTY reader thread")?;
 
         Ok(Self {
-            master: pair.master,
-            writer,
+            handle: PtyHandle {
+                master: master_arc,
+                writer: writer_arc,
+                killer,
+            },
             rx,
         })
     }
 
     pub fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
-        self.writer.write_all(data)?;
-        self.writer.flush()?;
-        Ok(())
+        self.handle.write_bytes(data)
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
-        self.master.resize(PtySize {
-            rows: rows.max(2),
-            cols: cols.max(10),
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
-        Ok(())
+        self.handle.resize(rows, cols)
+    }
+
+    pub fn cancel(&self) {
+        self.rx.close();
+        self.handle.cancel();
     }
 }
 
