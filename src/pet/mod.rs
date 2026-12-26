@@ -230,7 +230,9 @@ impl Drop for GuiInstanceGuard {
         }
         let my_id = self.instance_id();
         remove_instance_state_if_owned(&self.paths, &my_id);
-        // `_lock_file` is dropped last, releasing `gui.lock` only after cleanup finishes.
+        // Explicitly release the OS lock before closing the fd so concurrent fork-to-exec
+        // windows on Unix cannot transiently keep `gui.lock` held after cleanup finishes.
+        let _ = self._lock_file.unlock();
     }
 }
 
