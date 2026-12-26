@@ -38,6 +38,28 @@ impl Pokedex {
         Ok(Self { species })
     }
 
+    /// Replaces only the species belonging to `gen_num` without reloading Gen 1 or other packs.
+    pub fn replace_generation(&mut self, gen_num: u8, entries: Vec<Species>) {
+        if let Some(info) = packs::gen_info(gen_num) {
+            self.species
+                .retain(|&id, _| id < info.start_id || id > info.end_id);
+        }
+        for sp in entries {
+            self.species.insert(sp.id, sp);
+        }
+    }
+
+    /// Removes species belonging to `gen_num` (never removes bundled Gen 1).
+    pub fn remove_generation(&mut self, gen_num: u8) {
+        if gen_num <= 1 {
+            return;
+        }
+        if let Some(info) = packs::gen_info(gen_num) {
+            self.species
+                .retain(|&id, _| id < info.start_id || id > info.end_id);
+        }
+    }
+
     pub fn get(&self, id: u16) -> Option<&Species> {
         self.species.get(&id)
     }

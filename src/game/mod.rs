@@ -1099,13 +1099,7 @@ impl GameEngine {
             config.save(paths)?;
             let pos_file = paths.runtime_dir.join("pet_pos.json");
             let _ = std::fs::remove_file(&pos_file);
-            if paths.packs_dir.exists()
-                && let Ok(entries) = std::fs::read_dir(&paths.packs_dir)
-            {
-                for entry in entries.flatten() {
-                    let _ = std::fs::remove_file(entry.path());
-                }
-            }
+            let _ = crate::data::packs::clear_packs_and_bump_reset_token(&paths.packs_dir);
         }
 
         Ok(())
