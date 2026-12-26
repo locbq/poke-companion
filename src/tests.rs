@@ -2007,5 +2007,394 @@ fn cli_sanitizes_macos_launchservices_args_and_handles_poke_gui_alias() {
     }
 }
 
+#[test]
+fn windows_pathext_cli_availability_resolution() {
+    use crate::signals::adapters::is_cli_available_with_env;
+    use std::ffi::OsStr;
+
+    let tmp = TempDir::new().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::fs::write(bin_dir.join("claude.CMD"), b"@echo off\r\n").unwrap();
+    std::fs::write(bin_dir.join("codex.exe"), b"MZ").unwrap();
+    std::fs::write(bin_dir.join("gemini.bat"), b"@echo off\r\n").unwrap();
+    std::fs::write(bin_dir.join("plain_unix"), b"#!/bin/sh\n").unwrap();
+
+    let path_var = std::env::join_paths([&bin_dir]).unwrap();
+    let pathext = OsStr::new(".COM;.EXE;.BAT;.CMD");
+
+    // Windows mode resolves extensionless command names against PATHEXT
+    assert!(is_cli_available_with_env("claude", Some(&path_var), Some(pathext), true));
+    assert!(is_cli_available_with_env("codex", Some(&path_var), Some(pathext), true));
+    assert!(is_cli_available_with_env("gemini", Some(&path_var), Some(pathext), true));
+    assert!(is_cli_available_with_env("codex.exe", Some(&path_var), Some(pathext), true));
+    assert!(!is_cli_available_with_env("missing_cli", Some(&path_var), Some(pathext), true));
+
+    // Direct path without extension also resolves via PATHEXT on Windows
+    let direct_claude = bin_dir.join("claude");
+    assert!(is_cli_available_with_env(
+        direct_claude.to_str().unwrap(),
+        None,
+        Some(pathext),
+        true
+    ));
+
+    // Non-Windows mode does NOT append Windows extensions
+    assert!(!is_cli_available_with_env("claude", Some(&path_var), Some(pathext), false));
+    assert!(is_cli_available_with_env("plain_unix", Some(&path_var), Some(pathext), false));
+}
+
+#[test]
+fn launcher_idle_one_minute_avoids_snapshot_reloads_cli_scans_and_idle_redraws() {
+    use crate::pet::{GuiAcquireOutcome, GuiInstanceGuard};
+    use crate::ui::launcher::LauncherController;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::time::{Duration, Instant};
+
+    for (large_box, with_gui) in [(false, false), (true, true)] {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(tmp.path());
+        let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+        let cfg = AppConfig::default();
+        let mut store = Store::open(&paths.db_file, "IdleTester").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
+
+        if large_box {
+            store
+                .transact(|tx| {
+                    for _ in 0..500 {
+                        tx.execute(
+                            "INSERT INTO pokemon (species_id, nickname, level, exp, is_shiny, friendship, everstone, caught_at, caught_via)
+                             VALUES (16, NULL, 5, 125, 0, 10, 0, '2026-01-01T00:00:00Z', 'bench')",
+                            [],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        let _gui_guard = if with_gui {
+            match GuiInstanceGuard::try_acquire(&paths).unwrap() {
+                GuiAcquireOutcome::Acquired(g) => {
+                    g.mark_ready().unwrap();
+                    Some(g)
+                }
+                GuiAcquireOutcome::AlreadyRunning => panic!("expected fresh GUI lock"),
+            }
+        } else {
+            None
+        };
+
+        let start = Instant::now();
+        let mut ctrl =
+            LauncherController::new(&store, &dex, &cfg, &paths, tmp.path().to_path_buf(), start)
+                .unwrap();
+        assert_eq!(ctrl.pet_running, with_gui);
+
+        let backend = TestBackend::new(100, 32);
+        let mut term = Terminal::new(backend).unwrap();
+
+        // Simulate 1 full idle minute at 60ms cadence (1,000 loop iterations)
+        for step in 0..=1_000u64 {
+            let now = start + Duration::from_millis(step * 60);
+            if ctrl.dirty {
+                term.draw(|f| ctrl.draw(f, &dex, &cfg)).unwrap();
+            }
+            ctrl.tick(now, &store, &dex, &cfg, &paths).unwrap();
+        }
+
+        // Zero repeated full snapshot loads, zero idle redraws, zero repeated CLI PATH checks
+        assert_eq!(
+            ctrl.metrics.snapshot_loads, 1,
+            "idle launcher must not reload snapshot when revision is stable (large_box={large_box}, with_gui={with_gui})"
+        );
+        assert_eq!(
+            ctrl.metrics.redraws, 1,
+            "idle launcher must only draw initial frame when nothing changes"
+        );
+        assert_eq!(
+            ctrl.metrics.cli_checks, 4,
+            "CLI PATH availability must be cached until explicit refresh/config change/launch"
+        );
+        assert!(
+            (29..=31).contains(&ctrl.metrics.pet_status_polls),
+            "GUI running status should poll on 2s timer (got {})",
+            ctrl.metrics.pet_status_polls
+        );
+        assert!(
+            (110..=121).contains(&ctrl.metrics.revision_polls),
+            "revision poll should run on 500ms timer (got {})",
+            ctrl.metrics.revision_polls
+        );
+    }
+}
+
+#[test]
+fn launcher_responds_to_input_resize_external_updates_countdown_and_cli_recheck() {
+    use crate::ui::launcher::LauncherController;
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let mut cfg = AppConfig::default();
+    let mut store = Store::open(&paths.db_file, "Responsive").unwrap();
+    GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
+
+    let t0 = Instant::now();
+    let mut ctrl =
+        LauncherController::new(&store, &dex, &cfg, &paths, tmp.path().to_path_buf(), t0).unwrap();
+    ctrl.dirty = false;
+
+    // 1. Keyboard input marks dirty and updates selection
+    let down_ev = Event::Key(KeyEvent {
+        code: KeyCode::Down,
+        modifiers: KeyModifiers::NONE,
+        kind: KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    });
+    ctrl.handle_event(down_ev, &mut store, &dex, &mut cfg, &paths)
+        .unwrap();
+    assert!(ctrl.dirty);
+    assert_eq!(ctrl.selected, 1);
+    ctrl.dirty = false;
+
+    // 2. Terminal resize marks dirty
+    ctrl.handle_event(Event::Resize(120, 40), &mut store, &dex, &mut cfg, &paths)
+        .unwrap();
+    assert!(ctrl.dirty);
+    ctrl.dirty = false;
+
+    // 3. External process updates SQLite (separate Store connection) -> picked up on revision poll
+    let mut external_store = Store::open(&paths.db_file, "Responsive").unwrap();
+    GameEngine::award_signal(
+        &mut external_store,
+        &dex,
+        &cfg,
+        "claude",
+        TaskSignalKind::AiTurn,
+        "External turn",
+    )
+    .unwrap();
+    let t1 = t0 + Duration::from_millis(600);
+    assert!(ctrl.tick(t1, &store, &dex, &cfg, &paths).unwrap());
+    assert_eq!(ctrl.metrics.snapshot_loads, 2);
+    assert_eq!(ctrl.snapshot.profile.total_tasks, 1);
+    ctrl.dirty = false;
+
+    // 4. Wild encounter countdown boundary marks dirty only when integer second changes
+    let wild_ts = (chrono::Utc::now() - chrono::Duration::seconds(10)).to_rfc3339();
+    external_store
+        .transact(|tx| {
+            tx.execute(
+                "INSERT INTO wild_encounter (id, encounter_id, species_id, level, is_shiny, spawned_at, source_reason)
+                 VALUES (1, 1, 16, 4, 0, ?1, 'test')",
+                [&wild_ts],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let t2 = t1 + Duration::from_millis(600);
+    assert!(ctrl.tick(t2, &store, &dex, &cfg, &paths).unwrap());
+    assert!(ctrl.snapshot.wild_encounter.is_some());
+    ctrl.dirty = false;
+
+    // Wait >1s real time so Utc::now()-based remaining seconds decreases by at least 1
+    std::thread::sleep(Duration::from_millis(1100));
+    let t3 = t2 + Duration::from_secs(2);
+    assert!(
+        ctrl.tick(t3, &store, &dex, &cfg, &paths).unwrap(),
+        "wild countdown boundary must trigger redraw"
+    );
+    ctrl.dirty = false;
+
+    // 5. CLI availability cache rechecks selected program before launch and on config change
+    let checks_before = ctrl.metrics.cli_checks;
+    let fake_bin = tmp.path().join("my_claude_bin");
+    std::fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
+    cfg.cli_bins
+        .insert("claude".to_string(), fake_bin.display().to_string());
+    let t4 = t3 + Duration::from_millis(100);
+    ctrl.tick(t4, &store, &dex, &cfg, &paths).unwrap();
+    assert_eq!(ctrl.metrics.cli_checks, checks_before + 1);
+    assert!(ctrl.cached_cli_available("claude"));
+
+    // Pressing Enter on claude (selected == 1) rechecks right before spawning
+    let enter_ev = Event::Key(KeyEvent {
+        code: KeyCode::Enter,
+        modifiers: KeyModifiers::NONE,
+        kind: KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    });
+    let choice = ctrl
+        .handle_event(enter_ev, &mut store, &dex, &mut cfg, &paths)
+        .unwrap();
+    assert_eq!(ctrl.metrics.cli_checks, checks_before + 2);
+    assert!(matches!(
+        choice,
+        Some(crate::ui::launcher::LauncherChoice::LaunchCli { ref provider, .. }) if provider == "claude"
+    ));
+}
+
+#[test]
+fn gui_single_instance_lock_control_channel_stale_state_unrelated_pid_and_graceful_stop() {
+    use crate::pet::{
+        GuiAcquireOutcome, GuiControlCommand, GuiInstanceGuard, GuiInstanceState, SessionLease,
+        ensure_gui_running_with_spawner, gui_instance_path, gui_pid_path, is_gui_ready,
+        is_pet_running, signal_existing_gui_focus, stop_gui_process,
+        stop_gui_process_with_timeout,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    paths.ensure_dirs().unwrap();
+
+    // 1. Stale state + unrelated PID protection:
+    // Write OUR OWN live PID into legacy poke-gui.pid and a fake gui.instance.json while gui.lock is NOT held.
+    // stop_gui_process must clean stale files and NEVER signal our process!
+    std::fs::write(gui_pid_path(&paths), format!("{}", std::process::id())).unwrap();
+    let fake_state = GuiInstanceState {
+        instance_id: "stale-dead-owner".to_string(),
+        pid: std::process::id(),
+        control_endpoint: "tcp:127.0.0.1:1".to_string(),
+        auth_token: "dead".to_string(),
+        ready: true,
+        started_at_ms: 0,
+    };
+    std::fs::write(
+        gui_instance_path(&paths),
+        serde_json::to_vec(&fake_state).unwrap(),
+    )
+    .unwrap();
+    assert!(!is_pet_running(&paths));
+    stop_gui_process(&paths).unwrap();
+    assert!(!gui_pid_path(&paths).exists());
+    assert!(!gui_instance_path(&paths).exists());
+
+    // 2. Simultaneous starts: 2 threads race to acquire single-instance ownership; exactly 1 wins.
+    let barrier = Arc::new(Barrier::new(2));
+    let paths_a = paths.clone();
+    let paths_b = paths.clone();
+    let b_a = Arc::clone(&barrier);
+    let b_b = Arc::clone(&barrier);
+
+    let (tx_done, rx_done) = std::sync::mpsc::channel::<()>();
+    let t_a = std::thread::spawn(move || {
+        b_a.wait();
+        let outcome = GuiInstanceGuard::try_acquire(&paths_a).unwrap();
+        let won = matches!(outcome, GuiAcquireOutcome::Acquired(_));
+        if let GuiAcquireOutcome::Acquired(guard) = outcome {
+            let _ = rx_done.recv_timeout(Duration::from_secs(5));
+            drop(guard);
+        }
+        won
+    });
+    let t_b = std::thread::spawn(move || {
+        b_b.wait();
+        let outcome = GuiInstanceGuard::try_acquire(&paths_b).unwrap();
+        let won = matches!(outcome, GuiAcquireOutcome::Acquired(_));
+        if let GuiAcquireOutcome::Acquired(guard) = outcome {
+            std::thread::sleep(Duration::from_millis(80));
+            drop(guard);
+        }
+        let _ = tx_done.send(());
+        won
+    });
+    let won_a = t_a.join().unwrap();
+    let won_b = t_b.join().unwrap();
+    assert_ne!(won_a, won_b, "exactly one concurrent starter must win the single-instance lock");
+    assert!(!is_pet_running(&paths));
+
+    // 3. Readiness reporting, Focus signal + wakeup callback, and graceful Shutdown
+    let owner = match GuiInstanceGuard::try_acquire(&paths).unwrap() {
+        GuiAcquireOutcome::Acquired(g) => g,
+        GuiAcquireOutcome::AlreadyRunning => panic!("expected owner acquisition"),
+    };
+    assert!(is_pet_running(&paths));
+    assert!(!is_gui_ready(&paths), "must NOT report ready before mark_ready()");
+
+    let woke = Arc::new(AtomicBool::new(false));
+    let woke_clone = Arc::clone(&woke);
+    owner.set_wakeup(Arc::new(move || {
+        woke_clone.store(true, Ordering::SeqCst);
+    }));
+    owner.mark_ready().unwrap();
+    assert!(is_gui_ready(&paths));
+
+    // Second launch sees AlreadyRunning and signals Focus
+    assert!(matches!(
+        GuiInstanceGuard::try_acquire(&paths).unwrap(),
+        GuiAcquireOutcome::AlreadyRunning
+    ));
+    assert!(signal_existing_gui_focus(&paths).unwrap());
+    assert!(woke.load(Ordering::SeqCst));
+    assert_eq!(owner.drain_commands(), vec![GuiControlCommand::Focus]);
+
+    // Unresponsive owner that ignores Shutdown must return an Err without force-killing or deleting state
+    let stop_err = stop_gui_process_with_timeout(&paths, Duration::from_millis(180));
+    assert!(stop_err.is_err());
+    assert!(gui_instance_path(&paths).exists());
+    assert_eq!(owner.drain_commands(), vec![GuiControlCommand::Shutdown]);
+
+    // Responsive owner honors Shutdown and releases lock cleanly
+    let owner_thread = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if owner
+                .drain_commands()
+                .contains(&GuiControlCommand::Shutdown)
+            {
+                drop(owner);
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        false
+    });
+    stop_gui_process_with_timeout(&paths, Duration::from_secs(3)).unwrap();
+    assert!(owner_thread.join().unwrap());
+    assert!(!is_pet_running(&paths));
+    assert!(!gui_instance_path(&paths).exists());
+
+    // 4. GUI init failure: child exits before reporting ready -> ensure_gui_running returns Err
+    let init_fail = ensure_gui_running_with_spawner(
+        &paths,
+        |_p| {
+            #[cfg(unix)]
+            let child = std::process::Command::new("sh")
+                .args(["-c", "exit 2"])
+                .spawn()?;
+            #[cfg(target_os = "windows")]
+            let child = std::process::Command::new("cmd")
+                .args(["/C", "exit /B 2"])
+                .spawn()?;
+            Ok(Some(child))
+        },
+        Duration::from_secs(2),
+    );
+    assert!(
+        init_fail.is_err(),
+        "ensure_gui_running must fail when GUI exits before reporting ready"
+    );
+
+    // 5. SessionLease lock-based active_count (zero subprocess spawns)
+    let lease1 = SessionLease::acquire(&paths).unwrap();
+    let lease2 = SessionLease::acquire(&paths).unwrap();
+    assert_eq!(SessionLease::active_count(&paths), 2);
+    drop(lease1);
+    assert_eq!(SessionLease::active_count(&paths), 1);
+    // Stale unlocked session file is cleaned up automatically
+    std::fs::write(paths.runtime_dir.join("sessions").join("stale.lock"), b"").unwrap();
+    assert_eq!(SessionLease::active_count(&paths), 1);
+    drop(lease2);
+    assert_eq!(SessionLease::active_count(&paths), 0);
+}
+
 
 

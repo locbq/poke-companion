@@ -2,6 +2,8 @@ use crate::audio::{SfxKind, play_sfx};
 use crate::config::{AppConfig, AppPaths, PacingPreset};
 use crate::data::Pokedex;
 use crate::db::Store;
+use crate::db::models::TrainerSnapshot;
+use crate::game::encounter::{format_countdown, wild_remaining_secs};
 use crate::game::evolution::all_ready_evolutions;
 use crate::game::{GameEngine, exp_progress_in_level, streak_multiplier};
 use crate::pet;
@@ -14,13 +16,19 @@ use crate::ui::{
     centered_rect, exp_bar_line, hearts_span, type_spans,
 };
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const PROVIDERS: &[&str] = &["claude", "codex", "agy", "gemini"];
+pub const LAUNCHER_REV_POLL_INTERVAL: Duration = Duration::from_millis(500);
+pub const LAUNCHER_PET_POLL_INTERVAL: Duration = Duration::from_secs(2);
+pub const LAUNCHER_COUNTDOWN_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub enum LauncherChoice {
@@ -36,6 +44,15 @@ pub enum LauncherChoice {
     Quit,
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LauncherMetrics {
+    pub snapshot_loads: usize,
+    pub revision_polls: usize,
+    pub cli_checks: usize,
+    pub pet_status_polls: usize,
+    pub redraws: usize,
+}
+
 enum SubView {
     Menu,
     Box(BoxViewState),
@@ -46,23 +63,219 @@ enum SubView {
     ConfirmReset,
 }
 
-/// Clean, 100% sprite-free text terminal dashboard (`poke --cli`).
-pub fn run_launcher(
-    store: &mut Store,
-    pokedex: &Pokedex,
-    config: &mut AppConfig,
-    paths: &AppPaths,
-) -> Result<LauncherChoice> {
-    let mut guard = TerminalGuard::enter()?;
-    let mut active_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+/// Stateful controller for the terminal launcher dashboard.
+/// Retains the trainer snapshot across frames, caches CLI availability and GUI running status,
+/// polls lightweight revision numbers on a timer, updates wild countdowns on 1-second boundaries,
+/// and marks frames dirty only on actual input, resize, status, or data changes.
+pub struct LauncherController {
+    pub snapshot: TrainerSnapshot,
+    pub known_revision: i64,
+    pub active_cwd: PathBuf,
+    pub selected: usize,
+    pub status_msg: Option<String>,
+    pub pet_running: bool,
+    pub dirty: bool,
+    pub metrics: LauncherMetrics,
+    subview: SubView,
+    cli_cache: HashMap<&'static str, (String, bool)>,
+    last_rev_poll: Instant,
+    last_pet_poll: Instant,
+    last_countdown_check: Instant,
+    displayed_wild_secs: Option<i64>,
+}
 
-    let mut selected = 0usize;
-    let mut subview = SubView::Menu;
-    let mut status_msg: Option<String> = None;
+impl LauncherController {
+    pub fn new(
+        store: &Store,
+        pokedex: &Pokedex,
+        config: &AppConfig,
+        paths: &AppPaths,
+        active_cwd: PathBuf,
+        now: Instant,
+    ) -> Result<Self> {
+        let snapshot = store.load_snapshot()?;
+        let known_revision = snapshot.profile.revision;
+        let displayed_wild_secs = snapshot
+            .wild_encounter
+            .as_ref()
+            .and_then(|w| wild_remaining_secs(w, pokedex));
+        let pet_running = pet::is_pet_running(paths);
 
-    loop {
-        let snap = store.load_snapshot()?;
-        let menu_items: Vec<(String, String, bool)> = vec![
+        let mut metrics = LauncherMetrics {
+            snapshot_loads: 1,
+            pet_status_polls: 1,
+            ..Default::default()
+        };
+
+        let mut cli_cache = HashMap::with_capacity(PROVIDERS.len());
+        for &provider in PROVIDERS {
+            let bin = config.resolve_cli_bin(provider);
+            let avail = is_cli_available(&bin);
+            metrics.cli_checks += 1;
+            cli_cache.insert(provider, (bin, avail));
+        }
+
+        Ok(Self {
+            snapshot,
+            known_revision,
+            active_cwd,
+            selected: 0,
+            status_msg: None,
+            pet_running,
+            dirty: true,
+            metrics,
+            subview: SubView::Menu,
+            cli_cache,
+            last_rev_poll: now,
+            last_pet_poll: now,
+            last_countdown_check: now,
+            displayed_wild_secs,
+        })
+    }
+
+    pub fn cached_cli_available(&self, provider: &str) -> bool {
+        self.cli_cache
+            .get(provider)
+            .map(|(_, avail)| *avail)
+            .unwrap_or(false)
+    }
+
+    /// Refreshes cached CLI availability for all known providers (e.g. on explicit `[r]` refresh).
+    pub fn refresh_all_cli_availability(&mut self, config: &AppConfig) {
+        for &provider in PROVIDERS {
+            let bin = config.resolve_cli_bin(provider);
+            let avail = is_cli_available(&bin);
+            self.metrics.cli_checks += 1;
+            let changed = self
+                .cli_cache
+                .insert(provider, (bin, avail))
+                .is_none_or(|(_, prev)| prev != avail);
+            if changed {
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Re-checks CLI entries whose configured command path changed since last cache population.
+    fn sync_cli_config_changes(&mut self, config: &AppConfig) {
+        for &provider in PROVIDERS {
+            let bin = config.resolve_cli_bin(provider);
+            let needs_check = self
+                .cli_cache
+                .get(provider)
+                .is_none_or(|(cached_bin, _)| cached_bin != &bin);
+            if needs_check {
+                let avail = is_cli_available(&bin);
+                self.metrics.cli_checks += 1;
+                self.cli_cache.insert(provider, (bin, avail));
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Rechecks a single selected provider right before spawning it.
+    pub fn recheck_provider_before_launch(&mut self, provider: &str, config: &AppConfig) -> (String, bool) {
+        let bin = config.resolve_cli_bin(provider);
+        let avail = is_cli_available(&bin);
+        self.metrics.cli_checks += 1;
+        if let Some(&key) = PROVIDERS.iter().find(|&&p| p == provider)
+            && self
+                .cli_cache
+                .insert(key, (bin.clone(), avail))
+                .is_none_or(|(_, prev)| prev != avail)
+        {
+            self.dirty = true;
+        }
+        (bin, avail)
+    }
+
+    /// Reloads the full trainer snapshot after a confirmed mutation or revision bump.
+    pub fn reload_snapshot(&mut self, store: &Store, pokedex: &Pokedex) -> Result<()> {
+        self.snapshot = store.load_snapshot()?;
+        self.known_revision = self.snapshot.profile.revision;
+        self.displayed_wild_secs = self
+            .snapshot
+            .wild_encounter
+            .as_ref()
+            .and_then(|w| wild_remaining_secs(w, pokedex));
+        self.metrics.snapshot_loads += 1;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Periodic non-blocking maintenance tick.
+    /// Returns `true` if any visible state changed and a redraw is now needed.
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        store: &Store,
+        pokedex: &Pokedex,
+        config: &AppConfig,
+        paths: &AppPaths,
+    ) -> Result<bool> {
+        self.sync_cli_config_changes(config);
+
+        if now.duration_since(self.last_rev_poll) >= LAUNCHER_REV_POLL_INTERVAL {
+            self.last_rev_poll = now;
+            self.metrics.revision_polls += 1;
+            let rev = store.revision()?;
+            if rev != self.known_revision {
+                self.reload_snapshot(store, pokedex)?;
+            }
+        }
+
+        if now.duration_since(self.last_pet_poll) >= LAUNCHER_PET_POLL_INTERVAL {
+            self.last_pet_poll = now;
+            self.metrics.pet_status_polls += 1;
+            let running = pet::is_pet_running(paths);
+            if running != self.pet_running {
+                self.pet_running = running;
+                self.dirty = true;
+            }
+        }
+
+        if self.snapshot.wild_encounter.is_some()
+            && now.duration_since(self.last_countdown_check) >= LAUNCHER_COUNTDOWN_INTERVAL
+        {
+            self.last_countdown_check = now;
+            let cur_secs = self
+                .snapshot
+                .wild_encounter
+                .as_ref()
+                .and_then(|w| wild_remaining_secs(w, pokedex));
+            if cur_secs != self.displayed_wild_secs {
+                self.displayed_wild_secs = cur_secs;
+                self.dirty = true;
+            }
+        }
+
+        Ok(self.dirty)
+    }
+
+    /// Computes how long `event::poll` should wait before the next due timer boundary.
+    pub fn next_poll_timeout(&self, now: Instant) -> Duration {
+        let rev_rem = LAUNCHER_REV_POLL_INTERVAL
+            .saturating_sub(now.duration_since(self.last_rev_poll));
+        let pet_rem = LAUNCHER_PET_POLL_INTERVAL
+            .saturating_sub(now.duration_since(self.last_pet_poll));
+        let mut wait = rev_rem.min(pet_rem);
+        if self.snapshot.wild_encounter.is_some() {
+            let cd_rem = LAUNCHER_COUNTDOWN_INTERVAL
+                .saturating_sub(now.duration_since(self.last_countdown_check));
+            wait = wait.min(cd_rem);
+        }
+        wait.clamp(Duration::from_millis(25), Duration::from_millis(250))
+    }
+
+    pub fn build_menu_items(&self, pokedex: &Pokedex, config: &AppConfig) -> Vec<(String, String, bool)> {
+        let ready_label = |provider: &str| {
+            if self.cached_cli_available(provider) {
+                "ready"
+            } else {
+                "not on PATH"
+            }
+        };
+        vec![
             (
                 "open_gui".to_string(),
                 "Open Native Visual GUI (Floating Pet + Trainer Hub)".to_string(),
@@ -70,50 +283,22 @@ pub fn run_launcher(
             ),
             (
                 "claude".to_string(),
-                format!(
-                    "Launch Claude Code  ({})",
-                    if is_cli_available(&config.resolve_cli_bin("claude")) {
-                        "ready"
-                    } else {
-                        "not on PATH"
-                    }
-                ),
+                format!("Launch Claude Code  ({})", ready_label("claude")),
                 true,
             ),
             (
                 "codex".to_string(),
-                format!(
-                    "Launch Codex CLI    ({})",
-                    if is_cli_available(&config.resolve_cli_bin("codex")) {
-                        "ready"
-                    } else {
-                        "not on PATH"
-                    }
-                ),
+                format!("Launch Codex CLI    ({})", ready_label("codex")),
                 true,
             ),
             (
                 "agy".to_string(),
-                format!(
-                    "Launch Antigravity  ({})",
-                    if is_cli_available(&config.resolve_cli_bin("agy")) {
-                        "ready"
-                    } else {
-                        "not on PATH"
-                    }
-                ),
+                format!("Launch Antigravity  ({})", ready_label("agy")),
                 true,
             ),
             (
                 "gemini".to_string(),
-                format!(
-                    "Launch Gemini CLI   ({})",
-                    if is_cli_available(&config.resolve_cli_bin("gemini")) {
-                        "ready"
-                    } else {
-                        "not on PATH"
-                    }
-                ),
+                format!("Launch Gemini CLI   ({})", ready_label("gemini")),
                 true,
             ),
             (
@@ -123,30 +308,37 @@ pub fn run_launcher(
             ),
             (
                 "cwd".to_string(),
-                format!("Change Working Directory ({})", active_cwd.display()),
+                format!("Change Working Directory ({})", self.active_cwd.display()),
                 false,
             ),
             (
                 "box".to_string(),
-                format!("PC Box — Switch Partner / Evolve ({} caught)", snap.box_pokemon.len()),
+                format!(
+                    "PC Box — Switch Partner / Evolve ({} caught)",
+                    self.snapshot.box_pokemon.len()
+                ),
                 false,
             ),
             (
                 "dex".to_string(),
                 format!(
                     "Pokedex ({}/{} caught, ★{} shiny)",
-                    snap.caught_species_count(),
+                    self.snapshot.caught_species_count(),
                     pokedex.count(),
-                    snap.shiny_species_count()
+                    self.snapshot.shiny_species_count()
                 ),
                 false,
             ),
             (
                 "mart".to_string(),
-                format!("PokeMart ({} PokeCoins)", snap.profile.pokecoins),
+                format!("PokeMart ({} PokeCoins)", self.snapshot.profile.pokecoins),
                 false,
             ),
-            ("card".to_string(), "Print Clean Text Trainer Card".to_string(), false),
+            (
+                "card".to_string(),
+                "Print Clean Text Trainer Card".to_string(),
+                false,
+            ),
             (
                 "pacing".to_string(),
                 format!("EXP Pacing: [{}]", config.gameplay.pacing.label()),
@@ -166,452 +358,553 @@ pub fn run_launcher(
                 false,
             ),
             ("quit".to_string(), "Quit".to_string(), false),
-        ];
+        ]
+    }
 
-        guard.terminal.draw(|frame| {
-            let area = frame.area();
-            let root = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Length(4),
-                    Constraint::Min(12),
-                    Constraint::Length(3),
-                ])
-                .split(area);
+    /// Handles a terminal event (keyboard or resize) and returns an optional `LauncherChoice`.
+    pub fn handle_event(
+        &mut self,
+        ev: Event,
+        store: &mut Store,
+        pokedex: &Pokedex,
+        config: &mut AppConfig,
+        paths: &AppPaths,
+    ) -> Result<Option<LauncherChoice>> {
+        match ev {
+            Event::Resize(_, _) => {
+                self.dirty = true;
+                Ok(None)
+            }
+            Event::Key(key) if key.kind == KeyEventKind::Press => {
+                self.dirty = true;
+                self.handle_key(key, store, pokedex, config, paths)
+            }
+            _ => Ok(None),
+        }
+    }
 
-            let header = Paragraph::new(vec![
-                Line::from(Span::styled(
-                    "★ POKE — POKEMON AI COMPANION (TEXT CLI) ★",
-                    Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled(
-                    format!("Working Directory: {}", active_cwd.display()),
-                    Style::default().fg(MUTED),
-                )),
+    fn handle_key(
+        &mut self,
+        key: KeyEvent,
+        store: &mut Store,
+        pokedex: &Pokedex,
+        config: &mut AppConfig,
+        paths: &AppPaths,
+    ) -> Result<Option<LauncherChoice>> {
+        let mut needs_reload = false;
+        let menu_items = self.build_menu_items(pokedex, config);
+
+        match &mut self.subview {
+            SubView::Box(st) => match st.handle_key(key, store, &self.snapshot, pokedex, config)? {
+                BoxAction::Close => self.subview = SubView::Menu,
+                BoxAction::TriggerEvolution(pending) => {
+                    match GameEngine::complete_evolution(store, pokedex, &pending) {
+                        Ok(evolved) => {
+                            play_sfx(&config.audio, SfxKind::Evolution);
+                            st.message =
+                                Some(format!("Congratulations! Evolved into {evolved}!"));
+                            needs_reload = true;
+                        }
+                        Err(err) => {
+                            st.message = Some(err.to_string());
+                            needs_reload = true;
+                        }
+                    }
+                }
+                BoxAction::Mutated(_) => {
+                    needs_reload = true;
+                }
+                BoxAction::None => {}
+            },
+            SubView::Dex(st) => {
+                if st.handle_key(key, pokedex) {
+                    self.subview = SubView::Menu;
+                }
+            }
+            SubView::Mart(st) => {
+                let (close, mutated) = st.handle_key(key, store);
+                if mutated {
+                    needs_reload = true;
+                }
+                if close {
+                    self.subview = SubView::Menu;
+                }
+            }
+            SubView::CustomCmd(buf) => match key.code {
+                KeyCode::Esc => self.subview = SubView::Menu,
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Enter => {
+                    let trimmed = buf.trim().to_string();
+                    if !trimmed.is_empty() {
+                        let mut parts = trimmed.split_whitespace();
+                        if let Some(prog) = parts.next() {
+                            let args: Vec<String> = parts.map(String::from).collect();
+                            return Ok(Some(LauncherChoice::LaunchCli {
+                                provider: prog.to_string(),
+                                program: prog.to_string(),
+                                args,
+                                cwd: self.active_cwd.clone(),
+                            }));
+                        }
+                    }
+                    self.subview = SubView::Menu;
+                }
+                KeyCode::Char(c) => buf.push(c),
+                _ => {}
+            },
+            SubView::ChangeDir(buf) => match key.code {
+                KeyCode::Esc => self.subview = SubView::Menu,
+                KeyCode::Backspace => {
+                    buf.pop();
+                }
+                KeyCode::Enter => {
+                    let candidate = expand_tilde(buf.trim());
+                    if candidate.is_dir() {
+                        self.active_cwd = candidate;
+                        self.status_msg = Some(format!(
+                            "Working directory set to {}",
+                            self.active_cwd.display()
+                        ));
+                    } else {
+                        self.status_msg = Some(format!(
+                            "Directory not found: {}",
+                            candidate.display()
+                        ));
+                    }
+                    self.subview = SubView::Menu;
+                }
+                KeyCode::Char(c) => buf.push(c),
+                _ => {}
+            },
+            SubView::ConfirmReset => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    GameEngine::reset_save(store, paths, config, false)?;
+                    return Ok(Some(LauncherChoice::ResetRequested));
+                }
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.subview = SubView::Menu;
+                }
+                _ => {}
+            },
+            SubView::Menu => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => return Ok(Some(LauncherChoice::Quit)),
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    self.refresh_all_cli_availability(config);
+                    self.pet_running = pet::is_pet_running(paths);
+                    self.metrics.pet_status_polls += 1;
+                    self.last_pet_poll = Instant::now();
+                    needs_reload = true;
+                    self.status_msg = Some("Refreshed CLI availability, save data, and GUI status.".to_string());
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.selected = self.selected.saturating_sub(1);
+                    self.status_msg = None;
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.selected + 1 < menu_items.len() {
+                        self.selected += 1;
+                    }
+                    self.status_msg = None;
+                }
+                KeyCode::Enter => {
+                    let key_id = menu_items[self.selected].0.as_str();
+                    match key_id {
+                        "open_gui" => return Ok(Some(LauncherChoice::LaunchGui)),
+                        "claude" | "codex" | "agy" | "gemini" => {
+                            let (bin, avail) = self.recheck_provider_before_launch(key_id, config);
+                            if !avail {
+                                self.status_msg = Some(format!(
+                                    "'{bin}' was not found on PATH. Install it or set cli_bins.{key_id} in config.toml."
+                                ));
+                            } else {
+                                return Ok(Some(LauncherChoice::LaunchCli {
+                                    provider: key_id.to_string(),
+                                    program: bin,
+                                    args: Vec::new(),
+                                    cwd: self.active_cwd.clone(),
+                                }));
+                            }
+                        }
+                        "custom" => {
+                            let default_shell = std::env::var("SHELL")
+                                .unwrap_or_else(|_| "zsh".to_string());
+                            self.subview = SubView::CustomCmd(default_shell);
+                        }
+                        "cwd" => {
+                            self.subview = SubView::ChangeDir(self.active_cwd.display().to_string());
+                        }
+                        "box" => self.subview = SubView::Box(BoxViewState::default()),
+                        "dex" => self.subview = SubView::Dex(DexViewState::default()),
+                        "mart" => self.subview = SubView::Mart(MartViewState::default()),
+                        "card" => return Ok(Some(LauncherChoice::PrintCard)),
+                        "pacing" => {
+                            config.gameplay.pacing = match config.gameplay.pacing {
+                                PacingPreset::Fast => PacingPreset::Normal,
+                                PacingPreset::Normal => PacingPreset::Slow,
+                                PacingPreset::Slow => PacingPreset::Fast,
+                            };
+                            let _ = config.save(paths);
+                            self.status_msg = Some(format!(
+                                "Saved EXP pacing: {}",
+                                config.gameplay.pacing.label()
+                            ));
+                        }
+                        "audio" => {
+                            config.audio.enabled = !config.audio.enabled;
+                            let _ = config.save(paths);
+                            if config.audio.enabled {
+                                play_sfx(&config.audio, SfxKind::LevelUp);
+                            }
+                            self.status_msg = Some(format!(
+                                "8-bit audio chimes: {}",
+                                if config.audio.enabled { "ON" } else { "OFF" }
+                            ));
+                        }
+                        "reset" => self.subview = SubView::ConfirmReset,
+                        "quit" => return Ok(Some(LauncherChoice::Quit)),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            },
+        }
+
+        if needs_reload {
+            self.reload_snapshot(store, pokedex)?;
+        }
+        Ok(None)
+    }
+
+    pub fn draw(&mut self, frame: &mut ratatui::Frame, pokedex: &Pokedex, config: &AppConfig) {
+        self.metrics.redraws += 1;
+        self.dirty = false;
+
+        let menu_items = self.build_menu_items(pokedex, config);
+        let area = frame.area();
+        let root = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(4),
+                Constraint::Min(12),
+                Constraint::Length(3),
             ])
-            .alignment(Alignment::Center)
+            .split(area);
+
+        let header = Paragraph::new(vec![
+            Line::from(Span::styled(
+                "★ POKE — POKEMON AI COMPANION (TEXT CLI) ★",
+                Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(
+                format!("Working Directory: {}", self.active_cwd.display()),
+                Style::default().fg(MUTED),
+            )),
+        ])
+        .alignment(Alignment::Center)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(POKE_RED)),
+        );
+        frame.render_widget(header, root[0]);
+
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(root[1]);
+
+        let items: Vec<ListItem> = menu_items
+            .iter()
+            .map(|(id, label, is_primary)| {
+                let color = if id == "reset" {
+                    POKE_RED
+                } else if *is_primary {
+                    SOFT_WHITE
+                } else {
+                    EXP_CYAN
+                };
+                ListItem::new(Line::from(Span::styled(
+                    label.clone(),
+                    Style::default().fg(color),
+                )))
+            })
+            .collect();
+        let mut list_state = ListState::default();
+        list_state.select(Some(self.selected));
+        let list = List::new(items)
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(POKE_RED)),
-            );
-            frame.render_widget(header, root[0]);
+                    .border_style(Style::default().fg(POKE_RED))
+                    .title(" Dashboard "),
+            )
+            .highlight_style(
+                Style::default()
+                    .bg(Color::Rgb(46, 54, 74))
+                    .fg(GB_GOLD)
+                    .add_modifier(Modifier::BOLD),
+            )
+            .highlight_symbol("▶ ");
+        frame.render_stateful_widget(list, body[0], &mut list_state);
 
-            let body = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-                .split(root[1]);
+        // Right: Clean text Trainer & Partner summary (zero terminal sprites)
+        let right_block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(GB_GOLD))
+            .title(format!(" Trainer {} ", self.snapshot.profile.name));
+        let right_inner = right_block.inner(body[1]);
+        frame.render_widget(right_block, body[1]);
 
-            let items: Vec<ListItem> = menu_items
-                .iter()
-                .map(|(id, label, is_primary)| {
-                    let color = if id == "reset" {
-                        POKE_RED
-                    } else if *is_primary {
-                        SOFT_WHITE
+        if let Some(ref partner) = self.snapshot.active_partner {
+            let sp = pokedex.get(partner.species_id);
+            let sp_name = sp.map(|s| s.name.as_str()).unwrap_or("Pokemon");
+            let (into, span) = exp_progress_in_level(partner);
+            let ready = all_ready_evolutions(partner, pokedex, &self.snapshot.inventory);
+
+            let mut info = vec![
+                Line::raw(""),
+                Line::from(Span::styled(
+                    format!("#{:03} {sp_name}", partner.species_id),
+                    Style::default().fg(MUTED),
+                )),
+                Line::from(vec![
+                    Span::styled(
+                        partner.display_name(sp_name).to_string(),
+                        Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
+                    ),
+                    if partner.is_shiny {
+                        Span::styled(" ★ SHINY", Style::default().fg(SHINY_GOLD))
                     } else {
-                        EXP_CYAN
-                    };
-                    ListItem::new(Line::from(Span::styled(label.clone(), Style::default().fg(color))))
-                })
-                .collect();
-            let mut list_state = ListState::default();
-            list_state.select(Some(selected));
-            let list = List::new(items)
+                        Span::raw("")
+                    },
+                    Span::styled(
+                        format!("   Lv.{}", partner.level),
+                        Style::default().fg(HP_GREEN).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::raw(""),
+                sp.map(|s| Line::from(type_spans(&s.types)))
+                    .unwrap_or_else(|| Line::raw("")),
+                Line::raw(""),
+                exp_bar_line(into, span, 22),
+                Line::from(vec![
+                    Span::styled(format!("{into}/{span} XP   "), Style::default().fg(MUTED)),
+                    hearts_span(partner.friendship),
+                ]),
+                Line::raw(""),
+            ];
+
+            if !ready.is_empty() {
+                info.push(Line::from(Span::styled(
+                    "↑ Ready to Evolve! (Open Box or Floating Pet GUI)",
+                    Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
+                )));
+                info.push(Line::raw(""));
+            }
+
+            info.push(Line::from(Span::styled(
+                format!(
+                    "Streak: {}d ({:.2}x)  •  Coins: {}P",
+                    self.snapshot.profile.streak_days,
+                    streak_multiplier(self.snapshot.profile.streak_days),
+                    self.snapshot.profile.pokecoins
+                ),
+                Style::default().fg(SOFT_WHITE),
+            )));
+            info.push(Line::from(Span::styled(
+                format!(
+                    "Tasks: {}  •  Commits: {}  •  Floating Pet: {}",
+                    self.snapshot.profile.total_tasks,
+                    self.snapshot.profile.total_commits,
+                    if self.pet_running { "running" } else { "stopped" }
+                ),
+                Style::default().fg(MUTED),
+            )));
+
+            if let Some(ref wild) = self.snapshot.wild_encounter {
+                let wname = pokedex
+                    .get(wild.species_id)
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("Wild");
+                let rem = self
+                    .displayed_wild_secs
+                    .or_else(|| wild_remaining_secs(wild, pokedex));
+                let text = match rem {
+                    Some(secs) => format!(
+                        "Wild {wname} (Lv.{}) waiting in tall grass! ({} left)",
+                        wild.level,
+                        format_countdown(secs)
+                    ),
+                    None => format!("Wild {wname} (Lv.{}) waiting in tall grass!", wild.level),
+                };
+                info.push(Line::raw(""));
+                info.push(Line::from(Span::styled(
+                    text,
+                    Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
+                )));
+            }
+
+            frame.render_widget(
+                Paragraph::new(info)
+                    .alignment(Alignment::Center)
+                    .wrap(Wrap { trim: true }),
+                right_inner,
+            );
+        }
+
+        let footer_text = self.status_msg.as_deref().unwrap_or(
+            "[↑/↓] Navigate  •  [Enter] Select  •  [r] Refresh  •  [q] Quit",
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                footer_text.to_string(),
+                Style::default().fg(if self.status_msg.is_some() {
+                    GB_GOLD
+                } else {
+                    MUTED
+                }),
+            )))
+            .alignment(Alignment::Center)
+            .block(Block::default().borders(Borders::ALL)),
+            root[2],
+        );
+
+        match &mut self.subview {
+            SubView::Menu => {}
+            SubView::Box(st) => {
+                let r = centered_rect(90, 88, area);
+                st.render(frame, r, &self.snapshot, pokedex, true);
+            }
+            SubView::Dex(st) => {
+                let r = centered_rect(90, 88, area);
+                st.render(frame, r, &self.snapshot, pokedex, true);
+            }
+            SubView::Mart(st) => {
+                let r = centered_rect(82, 82, area);
+                st.render(frame, r, &self.snapshot, true);
+            }
+            SubView::CustomCmd(buf) => {
+                let r = centered_rect(64, 24, area);
+                frame.render_widget(Clear, r);
+                let p = Paragraph::new(vec![
+                    Line::from(Span::styled(
+                        "Enter command to wrap (e.g. zsh, aider, opencode):",
+                        Style::default().fg(SOFT_WHITE),
+                    )),
+                    Line::raw(""),
+                    Line::from(Span::styled(
+                        format!("> {buf}_"),
+                        Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::raw(""),
+                    Line::from(Span::styled(
+                        "[Enter] Launch  •  [Esc] Cancel",
+                        Style::default().fg(MUTED),
+                    )),
+                ])
+                .alignment(Alignment::Center)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(GB_GOLD))
+                        .title(" Wrap Custom Command "),
+                );
+                frame.render_widget(p, r);
+            }
+            SubView::ChangeDir(buf) => {
+                let r = centered_rect(68, 24, area);
+                frame.render_widget(Clear, r);
+                let p = Paragraph::new(vec![
+                    Line::from(Span::styled(
+                        "Enter target repository / working directory (supports ~):",
+                        Style::default().fg(SOFT_WHITE),
+                    )),
+                    Line::raw(""),
+                    Line::from(Span::styled(
+                        format!("> {buf}_"),
+                        Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::raw(""),
+                    Line::from(Span::styled(
+                        "[Enter] Set Directory  •  [Esc] Cancel",
+                        Style::default().fg(MUTED),
+                    )),
+                ])
+                .alignment(Alignment::Center)
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(EXP_CYAN))
+                        .title(" Working Directory "),
+                );
+                frame.render_widget(p, r);
+            }
+            SubView::ConfirmReset => {
+                let r = centered_rect(64, 28, area);
+                frame.render_widget(Clear, r);
+                let p = Paragraph::new(vec![
+                    Line::from(Span::styled(
+                        "RESET ALL GAME PROGRESS?",
+                        Style::default().fg(POKE_RED).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::raw(""),
+                    Line::from(Span::styled(
+                        "This clears all caught Pokemon, Pokedex, EXP, Coins, and Streak",
+                        Style::default().fg(SOFT_WHITE),
+                    )),
+                    Line::from(Span::styled(
+                        "so you can pick a fresh starter (Settings & Connections are kept).",
+                        Style::default().fg(MUTED),
+                    )),
+                    Line::raw(""),
+                    Line::from(Span::styled(
+                        "[y] Reset Game Progress   •   [Esc/n] Cancel",
+                        Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
+                    )),
+                ])
+                .alignment(Alignment::Center)
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(POKE_RED))
-                        .title(" Dashboard "),
-                )
-                .highlight_style(
-                    Style::default()
-                        .bg(Color::Rgb(46, 54, 74))
-                        .fg(GB_GOLD)
-                        .add_modifier(Modifier::BOLD),
-                )
-                .highlight_symbol("▶ ");
-            frame.render_stateful_widget(list, body[0], &mut list_state);
-
-            // Right: Clean text Trainer & Partner summary (zero terminal sprites)
-            let right_block = Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(GB_GOLD))
-                .title(format!(" Trainer {} ", snap.profile.name));
-            let right_inner = right_block.inner(body[1]);
-            frame.render_widget(right_block, body[1]);
-
-            if let Some(ref partner) = snap.active_partner {
-                let sp = pokedex.get(partner.species_id);
-                let sp_name = sp.map(|s| s.name.as_str()).unwrap_or("Pokemon");
-                let (into, span) = exp_progress_in_level(partner);
-                let ready = all_ready_evolutions(partner, pokedex, &snap.inventory);
-
-                let mut info = vec![
-                    Line::raw(""),
-                    Line::from(Span::styled(
-                        format!("#{:03} {sp_name}", partner.species_id),
-                        Style::default().fg(MUTED),
-                    )),
-                    Line::from(vec![
-                        Span::styled(
-                            partner.display_name(sp_name).to_string(),
-                            Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
-                        ),
-                        if partner.is_shiny {
-                            Span::styled(" ★ SHINY", Style::default().fg(SHINY_GOLD))
-                        } else {
-                            Span::raw("")
-                        },
-                        Span::styled(
-                            format!("   Lv.{}", partner.level),
-                            Style::default().fg(HP_GREEN).add_modifier(Modifier::BOLD),
-                        ),
-                    ]),
-                    Line::raw(""),
-                    sp.map(|s| Line::from(type_spans(&s.types)))
-                        .unwrap_or_else(|| Line::raw("")),
-                    Line::raw(""),
-                    exp_bar_line(into, span, 22),
-                    Line::from(vec![
-                        Span::styled(format!("{into}/{span} XP   "), Style::default().fg(MUTED)),
-                        hearts_span(partner.friendship),
-                    ]),
-                    Line::raw(""),
-                ];
-
-                if !ready.is_empty() {
-                    info.push(Line::from(Span::styled(
-                        "↑ Ready to Evolve! (Open Box or Floating Pet GUI)",
-                        Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
-                    )));
-                    info.push(Line::raw(""));
-                }
-
-                info.push(Line::from(Span::styled(
-                    format!(
-                        "Streak: {}d ({:.2}x)  •  Coins: {}P",
-                        snap.profile.streak_days,
-                        streak_multiplier(snap.profile.streak_days),
-                        snap.profile.pokecoins
-                    ),
-                    Style::default().fg(SOFT_WHITE),
-                )));
-                info.push(Line::from(Span::styled(
-                    format!(
-                        "Tasks: {}  •  Commits: {}  •  Floating Pet: {}",
-                        snap.profile.total_tasks,
-                        snap.profile.total_commits,
-                        if pet::is_pet_running(paths) { "running" } else { "stopped" }
-                    ),
-                    Style::default().fg(MUTED),
-                )));
-
-                if let Some(ref wild) = snap.wild_encounter {
-                    let wname = pokedex
-                        .get(wild.species_id)
-                        .map(|s| s.name.as_str())
-                        .unwrap_or("Wild");
-                    info.push(Line::raw(""));
-                    info.push(Line::from(Span::styled(
-                        format!("Wild {wname} (Lv.{}) waiting in tall grass!", wild.level),
-                        Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
-                    )));
-                }
-
-                frame.render_widget(
-                    Paragraph::new(info)
-                        .alignment(Alignment::Center)
-                        .wrap(Wrap { trim: true }),
-                    right_inner,
+                        .title(" Confirm Reset "),
                 );
-            }
-
-            let footer_text = status_msg.as_deref().unwrap_or(
-                "[↑/↓] Navigate  •  [Enter] Select  •  Run `poke` for native GUI  •  [q] Quit",
-            );
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    footer_text.to_string(),
-                    Style::default().fg(if status_msg.is_some() { GB_GOLD } else { MUTED }),
-                )))
-                .alignment(Alignment::Center)
-                .block(Block::default().borders(Borders::ALL)),
-                root[2],
-            );
-
-            match &mut subview {
-                SubView::Menu => {}
-                SubView::Box(st) => {
-                    let r = centered_rect(90, 88, area);
-                    st.render(frame, r, &snap, pokedex, true);
-                }
-                SubView::Dex(st) => {
-                    let r = centered_rect(90, 88, area);
-                    st.render(frame, r, &snap, pokedex, true);
-                }
-                SubView::Mart(st) => {
-                    let r = centered_rect(82, 82, area);
-                    st.render(frame, r, &snap, true);
-                }
-                SubView::CustomCmd(buf) => {
-                    let r = centered_rect(64, 24, area);
-                    frame.render_widget(Clear, r);
-                    let p = Paragraph::new(vec![
-                        Line::from(Span::styled(
-                            "Enter command to wrap (e.g. zsh, aider, opencode):",
-                            Style::default().fg(SOFT_WHITE),
-                        )),
-                        Line::raw(""),
-                        Line::from(Span::styled(
-                            format!("> {buf}_"),
-                            Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
-                        )),
-                        Line::raw(""),
-                        Line::from(Span::styled(
-                            "[Enter] Launch  •  [Esc] Cancel",
-                            Style::default().fg(MUTED),
-                        )),
-                    ])
-                    .alignment(Alignment::Center)
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(GB_GOLD))
-                            .title(" Wrap Custom Command "),
-                    );
-                    frame.render_widget(p, r);
-                }
-                SubView::ChangeDir(buf) => {
-                    let r = centered_rect(68, 24, area);
-                    frame.render_widget(Clear, r);
-                    let p = Paragraph::new(vec![
-                        Line::from(Span::styled(
-                            "Enter target repository / working directory (supports ~):",
-                            Style::default().fg(SOFT_WHITE),
-                        )),
-                        Line::raw(""),
-                        Line::from(Span::styled(
-                            format!("> {buf}_"),
-                            Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
-                        )),
-                        Line::raw(""),
-                        Line::from(Span::styled(
-                            "[Enter] Set Directory  •  [Esc] Cancel",
-                            Style::default().fg(MUTED),
-                        )),
-                    ])
-                    .alignment(Alignment::Center)
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(EXP_CYAN))
-                            .title(" Working Directory "),
-                    );
-                    frame.render_widget(p, r);
-                }
-                SubView::ConfirmReset => {
-                    let r = centered_rect(64, 28, area);
-                    frame.render_widget(Clear, r);
-                    let p = Paragraph::new(vec![
-                        Line::from(Span::styled(
-                            "RESET ALL GAME PROGRESS?",
-                            Style::default().fg(POKE_RED).add_modifier(Modifier::BOLD),
-                        )),
-                        Line::raw(""),
-                        Line::from(Span::styled(
-                            "This clears all caught Pokemon, Pokedex, EXP, Coins, and Streak",
-                            Style::default().fg(SOFT_WHITE),
-                        )),
-                        Line::from(Span::styled(
-                            "so you can pick a fresh starter (Settings & Connections are kept).",
-                            Style::default().fg(MUTED),
-                        )),
-                        Line::raw(""),
-                        Line::from(Span::styled(
-                            "[y] Reset Game Progress   •   [Esc/n] Cancel",
-                            Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
-                        )),
-                    ])
-                    .alignment(Alignment::Center)
-                    .block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .border_style(Style::default().fg(POKE_RED))
-                            .title(" Confirm Reset "),
-                    );
-                    frame.render_widget(p, r);
-                }
-            }
-        })?;
-
-        if event::poll(Duration::from_millis(60))?
-            && let Event::Key(key) = event::read()?
-        {
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            match &mut subview {
-                SubView::Box(st) => match st.handle_key(key, store, &snap, pokedex, config)? {
-                    BoxAction::Close => subview = SubView::Menu,
-                    BoxAction::TriggerEvolution(pending) => {
-                        match GameEngine::complete_evolution(store, pokedex, &pending) {
-                            Ok(evolved) => {
-                                play_sfx(&config.audio, SfxKind::Evolution);
-                                st.message =
-                                    Some(format!("Congratulations! Evolved into {evolved}!"));
-                            }
-                            Err(err) => {
-                                st.message = Some(err.to_string());
-                            }
-                        }
-                    }
-                    BoxAction::Mutated(_) | BoxAction::None => {}
-                },
-                SubView::Dex(st) => {
-                    if st.handle_key(key, pokedex) {
-                        subview = SubView::Menu;
-                    }
-                }
-                SubView::Mart(st) => {
-                    let (close, _) = st.handle_key(key, store);
-                    if close {
-                        subview = SubView::Menu;
-                    }
-                }
-                SubView::CustomCmd(buf) => match key.code {
-                    KeyCode::Esc => subview = SubView::Menu,
-                    KeyCode::Backspace => {
-                        buf.pop();
-                    }
-                    KeyCode::Enter => {
-                        let trimmed = buf.trim().to_string();
-                        if !trimmed.is_empty() {
-                            let mut parts = trimmed.split_whitespace();
-                            if let Some(prog) = parts.next() {
-                                let args: Vec<String> = parts.map(String::from).collect();
-                                return Ok(LauncherChoice::LaunchCli {
-                                    provider: prog.to_string(),
-                                    program: prog.to_string(),
-                                    args,
-                                    cwd: active_cwd,
-                                });
-                            }
-                        }
-                        subview = SubView::Menu;
-                    }
-                    KeyCode::Char(c) => buf.push(c),
-                    _ => {}
-                },
-                SubView::ChangeDir(buf) => match key.code {
-                    KeyCode::Esc => subview = SubView::Menu,
-                    KeyCode::Backspace => {
-                        buf.pop();
-                    }
-                    KeyCode::Enter => {
-                        let candidate = expand_tilde(buf.trim());
-                        if candidate.is_dir() {
-                            active_cwd = candidate;
-                            status_msg = Some(format!(
-                                "Working directory set to {}",
-                                active_cwd.display()
-                            ));
-                        } else {
-                            status_msg = Some(format!(
-                                "Directory not found: {}",
-                                candidate.display()
-                            ));
-                        }
-                        subview = SubView::Menu;
-                    }
-                    KeyCode::Char(c) => buf.push(c),
-                    _ => {}
-                },
-                SubView::ConfirmReset => match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') => {
-                        GameEngine::reset_save(store, paths, config, false)?;
-                        return Ok(LauncherChoice::ResetRequested);
-                    }
-                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
-                        subview = SubView::Menu;
-                    }
-                    _ => {}
-                },
-                SubView::Menu => match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') => return Ok(LauncherChoice::Quit),
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        selected = selected.saturating_sub(1);
-                        status_msg = None;
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if selected + 1 < menu_items.len() {
-                            selected += 1;
-                        }
-                        status_msg = None;
-                    }
-                    KeyCode::Enter => {
-                        let key_id = menu_items[selected].0.as_str();
-                        match key_id {
-                            "open_gui" => return Ok(LauncherChoice::LaunchGui),
-                            "claude" | "codex" | "agy" | "gemini" => {
-                                let bin = config.resolve_cli_bin(key_id);
-                                if !is_cli_available(&bin) {
-                                    status_msg = Some(format!(
-                                        "'{bin}' was not found on PATH. Install it or set cli_bins.{key_id} in config.toml."
-                                    ));
-                                } else {
-                                    return Ok(LauncherChoice::LaunchCli {
-                                        provider: key_id.to_string(),
-                                        program: bin,
-                                        args: Vec::new(),
-                                        cwd: active_cwd,
-                                    });
-                                }
-                            }
-                            "custom" => {
-                                let default_shell = std::env::var("SHELL")
-                                    .unwrap_or_else(|_| "zsh".to_string());
-                                subview = SubView::CustomCmd(default_shell);
-                            }
-                            "cwd" => {
-                                subview = SubView::ChangeDir(active_cwd.display().to_string());
-                            }
-                            "box" => subview = SubView::Box(BoxViewState::default()),
-                            "dex" => subview = SubView::Dex(DexViewState::default()),
-                            "mart" => subview = SubView::Mart(MartViewState::default()),
-                            "card" => return Ok(LauncherChoice::PrintCard),
-                            "pacing" => {
-                                config.gameplay.pacing = match config.gameplay.pacing {
-                                    PacingPreset::Fast => PacingPreset::Normal,
-                                    PacingPreset::Normal => PacingPreset::Slow,
-                                    PacingPreset::Slow => PacingPreset::Fast,
-                                };
-                                let _ = config.save(paths);
-                                status_msg = Some(format!(
-                                    "Saved EXP pacing: {}",
-                                    config.gameplay.pacing.label()
-                                ));
-                            }
-                            "audio" => {
-                                config.audio.enabled = !config.audio.enabled;
-                                let _ = config.save(paths);
-                                if config.audio.enabled {
-                                    play_sfx(&config.audio, SfxKind::LevelUp);
-                                }
-                                status_msg = Some(format!(
-                                    "8-bit audio chimes: {}",
-                                    if config.audio.enabled { "ON" } else { "OFF" }
-                                ));
-                            }
-                            "reset" => subview = SubView::ConfirmReset,
-                            "quit" => return Ok(LauncherChoice::Quit),
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                },
+                frame.render_widget(p, r);
             }
         }
+    }
+}
+
+/// Clean, 100% sprite-free text terminal dashboard (`poke --cli`).
+pub fn run_launcher(
+    store: &mut Store,
+    pokedex: &Pokedex,
+    config: &mut AppConfig,
+    paths: &AppPaths,
+) -> Result<LauncherChoice> {
+    let mut guard = TerminalGuard::enter()?;
+    let active_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut ctrl =
+        LauncherController::new(store, pokedex, config, paths, active_cwd, Instant::now())?;
+
+    loop {
+        if ctrl.dirty {
+            guard.terminal.draw(|frame| {
+                ctrl.draw(frame, pokedex, config);
+            })?;
+        }
+
+        let wait = ctrl.next_poll_timeout(Instant::now());
+        if event::poll(wait)? {
+            let ev = event::read()?;
+            if let Some(choice) = ctrl.handle_event(ev, store, pokedex, config, paths)? {
+                return Ok(choice);
+            }
+        }
+
+        ctrl.tick(Instant::now(), store, pokedex, config, paths)?;
     }
 }
 

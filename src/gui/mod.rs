@@ -28,7 +28,7 @@ use crate::gui::pet_viewport::{
 use crate::gui::textures::{TextureBank, build_pokeball_rgba};
 use crate::gui::tray::{AppTray, TrayAction};
 use crate::pet::speech::{SpeechEvent, random_speech};
-use crate::pet::{self, PetPos};
+use crate::pet::{self, GuiAcquireOutcome, GuiControlCommand, GuiInstanceGuard, PetPos};
 use crate::signals::CompanionMood;
 use crate::signals::connectors::{ConnectorUpdate, spawn_connector_daemon};
 use crate::signals::hooks::{install_hooks, uninstall_hooks};
@@ -154,6 +154,9 @@ struct PokeGuiApp {
     hub: HubState,
     overlay_sync: OverlaySync,
 
+    // Single-instance OS lock & authenticated control channel (held for full GUI lifetime)
+    instance_guard: GuiInstanceGuard,
+
     // Async Gen 2-9 pack downloader
     pack_rx: Option<Receiver<PackMsg>>,
     pack_progress: Option<PackDownloadProgress>,
@@ -167,6 +170,7 @@ impl PokeGuiApp {
         sprites: SpriteBank,
         store: Store,
         snapshot: TrainerSnapshot,
+        instance_guard: GuiInstanceGuard,
     ) -> Self {
         let needs_starter = snapshot.active_partner.is_none();
         let known_revision = snapshot.profile.revision;
@@ -226,6 +230,7 @@ impl PokeGuiApp {
             hub_just_opened: needs_starter,
             hub,
             overlay_sync,
+            instance_guard,
             pack_rx: None,
             pack_progress: None,
         };
@@ -390,6 +395,24 @@ impl PokeGuiApp {
     }
 
     fn poll_background_events(&mut self, ctx: &egui::Context) {
+        // 0. Authenticated single-instance control channel commands (Focus / Shutdown)
+        for cmd in self.instance_guard.drain_commands() {
+            match cmd {
+                GuiControlCommand::Focus => {
+                    self.last_activity_at = Instant::now();
+                    self.pet_visible = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    self.hub_open = true;
+                    self.hub_just_opened = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                GuiControlCommand::Shutdown => {
+                    self.apply_action(ctx, GuiAction::Quit);
+                    return;
+                }
+            }
+        }
+
         // 1. Native Menu Bar / System Tray actions
         for action in self.tray.poll_actions() {
             match action {
@@ -608,7 +631,6 @@ impl PokeGuiApp {
             }
             GuiAction::Quit => {
                 self.conn_stop.store(true, Ordering::Relaxed);
-                pet::clear_gui_pid(&self.paths);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             GuiAction::PetPartner => {
@@ -957,7 +979,6 @@ impl PokeGuiApp {
 impl Drop for PokeGuiApp {
     fn drop(&mut self) {
         self.conn_stop.store(true, Ordering::Relaxed);
-        pet::clear_gui_pid(&self.paths);
     }
 }
 
@@ -1230,13 +1251,20 @@ impl eframe::App for PokeGuiApp {
 /// Launches the pure native Rust cross-platform GUI (Floating Pet + System Tray + Ceremony + Trainer Hub).
 pub fn run_native_gui() -> Result<()> {
     let paths = AppPaths::resolve()?;
+
+    let instance_guard = match GuiInstanceGuard::try_acquire(&paths)? {
+        GuiAcquireOutcome::Acquired(guard) => *guard,
+        GuiAcquireOutcome::AlreadyRunning => {
+            let _ = pet::signal_existing_gui_focus(&paths);
+            return Ok(());
+        }
+    };
+
     let config = AppConfig::load_or_create(&paths)?;
     let pokedex = Pokedex::load(&paths.packs_dir, &config.gameplay.enabled_generations)?;
     let sprites = SpriteBank::load(&paths.packs_dir, &config.gameplay.enabled_generations)?;
     let store = Store::open(&paths.db_file, &config.trainer_name)?;
     let snapshot = store.load_snapshot()?;
-
-    let _ = pet::register_gui_pid(&paths);
 
     let init_sz = pet_window_size(&config.hud.pet_size);
     let init_pos = pet::load_pet_pos(&paths)
@@ -1282,10 +1310,22 @@ pub fn run_native_gui() -> Result<()> {
     let res = eframe::run_native(
         "Poke Companion",
         options,
-        Box::new(move |_cc| {
-            Ok(Box::new(PokeGuiApp::new(
-                paths, config, pokedex, sprites, store, snapshot,
-            )))
+        Box::new(move |cc| {
+            let wake_ctx = cc.egui_ctx.clone();
+            instance_guard.set_wakeup(Arc::new(move || {
+                wake_ctx.request_repaint();
+            }));
+            let app = PokeGuiApp::new(
+                paths,
+                config,
+                pokedex,
+                sprites,
+                store,
+                snapshot,
+                instance_guard,
+            );
+            app.instance_guard.mark_ready()?;
+            Ok(Box::new(app))
         }),
     );
 
