@@ -1,4 +1,6 @@
 use clap::{Parser, Subcommand, ValueEnum};
+use std::ffi::OsString;
+use std::path::Path;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -18,6 +20,68 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Option<Command>,
+}
+
+impl Cli {
+    /// Parses CLI arguments from `std::env::args_os()`, sanitizing macOS LaunchServices
+    /// Finder-only arguments (such as `-psn_0_*` or `-ApplePersistenceIgnoreState YES`)
+    /// and supporting invocation via the `poke-gui -> poke` relative symlink.
+    pub fn parse_from_env() -> Self {
+        match Self::try_parse_sanitized(std::env::args_os()) {
+            Ok(cli) => cli,
+            Err(err) => err.exit(),
+        }
+    }
+
+    pub fn try_parse_sanitized<I, T>(raw_args: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<OsString>,
+    {
+        let raw: Vec<OsString> = raw_args.into_iter().map(Into::into).collect();
+        let invoked_as_gui = raw
+            .first()
+            .and_then(|a| Path::new(a).file_stem())
+            .and_then(|s| s.to_str())
+            .is_some_and(|stem| stem.eq_ignore_ascii_case("poke-gui"));
+
+        let mut filtered: Vec<OsString> = Vec::with_capacity(raw.len());
+        let mut iter = raw.into_iter().peekable();
+        if let Some(arg0) = iter.next() {
+            filtered.push(arg0);
+        }
+
+        // Strip leading macOS LaunchServices / Finder flags before any subcommand or user arg.
+        while let Some(arg) = iter.peek() {
+            let s = arg.to_string_lossy();
+            if s.starts_with("-psn_") {
+                iter.next();
+                continue;
+            }
+            if matches!(
+                s.as_ref(),
+                "-ApplePersistenceIgnoreState" | "-NSDocumentRevisionsDebugMode"
+            ) {
+                iter.next();
+                if iter.peek().is_some() {
+                    iter.next();
+                }
+                continue;
+            }
+            break;
+        }
+        filtered.extend(iter);
+
+        if invoked_as_gui && filtered.len() <= 1 {
+            return Ok(Self {
+                cli: false,
+                tui: false,
+                command: Some(Command::GuiInternal),
+            });
+        }
+
+        Self::try_parse_from(filtered)
+    }
 }
 
 #[derive(Debug, Subcommand)]

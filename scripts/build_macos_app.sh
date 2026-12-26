@@ -53,17 +53,28 @@ fi
 
 BUNDLE_DIR="$ROOT_DIR/dist/${APP_NAME}.app"
 
-echo "==> Building release binaries (v${VERSION}${TARGET_TRIPLE:+, target=${TARGET_TRIPLE}})..."
+echo "==> Building release binary --bin poke (v${VERSION}${TARGET_TRIPLE:+, target=${TARGET_TRIPLE}})..."
 MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-12.0}" \
-  cargo build "${CARGO_FLAGS[@]}" --manifest-path "$ROOT_DIR/Cargo.toml"
+  cargo build "${CARGO_FLAGS[@]}" --bin poke --manifest-path "$ROOT_DIR/Cargo.toml"
 
 echo "==> Assembling ${BUNDLE_DIR}..."
 rm -rf "$BUNDLE_DIR"
 mkdir -p "$BUNDLE_DIR/Contents/MacOS" "$BUNDLE_DIR/Contents/Resources"
 
-cp "$BIN_DIR/poke-gui" "$BUNDLE_DIR/Contents/MacOS/poke-gui"
 cp "$BIN_DIR/poke" "$BUNDLE_DIR/Contents/MacOS/poke"
-chmod +x "$BUNDLE_DIR/Contents/MacOS/poke-gui" "$BUNDLE_DIR/Contents/MacOS/poke"
+chmod +x "$BUNDLE_DIR/Contents/MacOS/poke"
+# Compatibility relative alias so existing /usr/local/bin/poke-gui links and sibling lookups
+# work without shipping a duplicate ~12 MB executable.
+ln -s poke "$BUNDLE_DIR/Contents/MacOS/poke-gui"
+
+if [[ ! -f "$BUNDLE_DIR/Contents/MacOS/poke" || -L "$BUNDLE_DIR/Contents/MacOS/poke" ]]; then
+  echo "Expected real executable at $BUNDLE_DIR/Contents/MacOS/poke" >&2
+  exit 1
+fi
+if [[ ! -L "$BUNDLE_DIR/Contents/MacOS/poke-gui" || "$(readlink "$BUNDLE_DIR/Contents/MacOS/poke-gui")" != "poke" ]]; then
+  echo "Expected relative symlink poke-gui -> poke in $BUNDLE_DIR/Contents/MacOS" >&2
+  exit 1
+fi
 
 # Generate crisp Poké Ball AppIcon.icns directly in pure Python stdlib (no Pillow or iconutil required)
 if command -v python3 >/dev/null 2>&1; then
@@ -148,7 +159,7 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" <<PLIST
     <key>CFBundleDisplayName</key>
     <string>Poke Companion</string>
     <key>CFBundleExecutable</key>
-    <string>poke-gui</string>
+    <string>poke</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
@@ -173,16 +184,22 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Ad-hoc sign so Apple Silicon macOS runs the bundle cleanly
+# Ad-hoc sign AFTER creating the relative symlink so Apple Silicon macOS runs the bundle cleanly
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$BUNDLE_DIR" >/dev/null 2>&1 || true
+  codesign --force --deep --sign - "$BUNDLE_DIR"
+  codesign --verify --deep --strict "$BUNDLE_DIR"
 fi
 
 if [[ -n "$DMG_OUT" ]]; then
   echo "==> Creating DMG installer at ${DMG_OUT}..."
   mkdir -p "$(dirname "$DMG_OUT")"
   STAGE_DIR="$(mktemp -d /tmp/poke-dmg.XXXXXX)"
-  cp -R "$BUNDLE_DIR" "$STAGE_DIR/${APP_NAME}.app"
+  cp -PR "$BUNDLE_DIR" "$STAGE_DIR/${APP_NAME}.app"
+  if [[ ! -L "$STAGE_DIR/${APP_NAME}.app/Contents/MacOS/poke-gui" || "$(readlink "$STAGE_DIR/${APP_NAME}.app/Contents/MacOS/poke-gui")" != "poke" ]]; then
+    echo "DMG staging failed to preserve relative poke-gui -> poke symlink" >&2
+    rm -rf "$STAGE_DIR"
+    exit 1
+  fi
   ln -s /Applications "$STAGE_DIR/Applications"
   rm -f "$DMG_OUT"
   hdiutil create \
@@ -198,6 +215,20 @@ if [[ -n "$TARBALL_OUT" ]]; then
   echo "==> Creating tar.gz archive at ${TARBALL_OUT}..."
   mkdir -p "$(dirname "$TARBALL_OUT")"
   tar -czf "$TARBALL_OUT" -C "$ROOT_DIR/dist" "${APP_NAME}.app"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$TARBALL_OUT" "${APP_NAME}.app" <<'PY'
+import sys, tarfile
+tar_path, app = sys.argv[1], sys.argv[2]
+with tarfile.open(tar_path, "r:gz") as tf:
+    members = {m.name.lstrip("./"): m for m in tf.getmembers()}
+poke = members.get(f"{app}/Contents/MacOS/poke")
+gui = members.get(f"{app}/Contents/MacOS/poke-gui")
+assert poke is not None and poke.isfile(), f"Expected regular poke binary in {tar_path}"
+assert gui is not None and gui.issym() and gui.linkname == "poke", (
+    f"Expected relative symlink poke-gui -> poke in {tar_path}, got {gui}"
+)
+PY
+  fi
 fi
 
 echo "==> Done! Launch with: open \"$BUNDLE_DIR\""

@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, bail};
-use clap::Parser;
 use poke_core::cli::{Cli, Command, HooksAction, PacksAction};
 use poke_core::config::{AppConfig, AppPaths};
 use poke_core::data::Pokedex;
@@ -26,7 +25,7 @@ use poke_core::ui::starter::run_starter_picker;
 use std::io::{self, Write};
 
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from_env();
 
     // Pure stdout commands that don't require reading or creating config files
     if let Some(Command::Init { shell }) = &cli.command {
