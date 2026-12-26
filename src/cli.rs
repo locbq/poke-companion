@@ -107,6 +107,8 @@ pub enum Command {
         /// Optional summary text
         #[arg(long)]
         detail: Option<String>,
+        /// Optional notification payload (e.g., JSON appended by Codex notify)
+        payload: Option<String>,
     },
     /// Internal flag to launch the native GUI directly
     #[command(hide = true)]
