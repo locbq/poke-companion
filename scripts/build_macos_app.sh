@@ -37,9 +37,12 @@ m = re.search(r"^version\s*=\s*\"([^\"]+)\"", text, re.MULTILINE)
 print(m.group(1) if m else "0.2.0")
 ')"
 
-CARGO_FLAGS=(--release)
+CARGO_FLAGS=(--release --locked)
 if [[ "${POKE_OFFLINE:-0}" == "1" ]]; then
   CARGO_FLAGS+=(--offline)
+fi
+if [[ "${POKE_TIMINGS:-0}" == "1" ]]; then
+  CARGO_FLAGS+=(--timings)
 fi
 if [[ -n "$TARGET_TRIPLE" ]]; then
   CARGO_FLAGS+=(--target "$TARGET_TRIPLE")

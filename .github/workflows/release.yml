@@ -26,7 +26,7 @@ concurrency:
 
 jobs:
   prepare:
-    name: Compute Release Version
+    name: Compute Release Version & Prepare Lockfile
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (!contains(github.event.head_commit.message, '[skip ci]') &&
@@ -50,6 +50,23 @@ jobs:
             --override "${{ inputs.bump_override || 'auto' }}" \
             --dry-run
 
+      - name: Update root version in Cargo.toml and Cargo.lock (verified diff)
+        run: |
+          python3 scripts/bump_version.py \
+            --set-version "${{ steps.bump.outputs.version }}" \
+            --verify-diff
+          git diff -- Cargo.toml Cargo.lock
+
+      - name: Upload prepared manifests for build jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-manifests
+          retention-days: 1
+          compression-level: 0
+          path: |
+            Cargo.toml
+            Cargo.lock
+
   build-macos:
     name: Verify & Package macOS (arm64 + x64)
     needs: prepare
@@ -59,51 +76,99 @@ jobs:
       - name: Checkout source commit
         uses: actions/checkout@v4
 
-      - name: Set release version in Cargo.toml
-        run: |
-          python3 scripts/bump_version.py \
-            --set-version "${{ needs.prepare.outputs.version }}"
+      - name: Apply prepared Cargo.toml and Cargo.lock
+        uses: actions/download-artifact@v4
+        with:
+          name: release-manifests
+          path: .
 
-      - name: Install Rust toolchain (arm64 + x64)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain (arm64 + x64)
+        uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: clippy
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
-      - name: Cache Cargo dependencies
+      - name: Record toolchain and job start
+        id: meta
+        run: |
+          echo "rustc=$(rustc --version)" >> "$GITHUB_OUTPUT"
+          echo "start_epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo dependencies (release macOS)
         uses: Swatinem/rust-cache@v2
         with:
-          key: macos-all
+          prefix-key: release-v2
+          shared-key: release-macos-arm64-x64
 
-      - name: Run Clippy & unit tests
-        run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test --all-targets
+      - name: Run Clippy (strict, locked)
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run test suite (locked)
+        run: cargo test --locked --all-targets
 
       - name: Build PokeCompanion.app, DMG & tar.gz (arm64)
         run: |
           chmod +x scripts/build_macos_app.sh
-          ./scripts/build_macos_app.sh \
+          POKE_TIMINGS=1 ./scripts/build_macos_app.sh \
             --target aarch64-apple-darwin \
             --dmg "dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-arm64.dmg" \
             --tarball "dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz"
 
       - name: Build PokeCompanion.app, DMG & tar.gz (x64)
         run: |
-          ./scripts/build_macos_app.sh \
+          POKE_TIMINGS=1 ./scripts/build_macos_app.sh \
             --target x86_64-apple-darwin \
             --dmg "dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-x64.dmg" \
             --tarball "dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-x64.tar.gz"
+
+      - name: Write macOS build & size summary
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          END_EPOCH="$(date +%s)"
+          ELAPSED="$((END_EPOCH - ${{ steps.meta.outputs.start_epoch }}))"
+          {
+            echo "### macOS Release Build (${TAG})"
+            echo "- Compiler: \`${{ steps.meta.outputs.rustc }}\`"
+            echo "- Job build+package elapsed: ${ELAPSED}s"
+            echo ""
+            echo "| Artifact / Binary | Bytes |"
+            echo "|---|---:|"
+            for f in \
+              "target/aarch64-apple-darwin/release/poke" \
+              "target/aarch64-apple-darwin/release/poke-gui" \
+              "target/x86_64-apple-darwin/release/poke" \
+              "target/x86_64-apple-darwin/release/poke-gui" \
+              "dist/PokeCompanion-${TAG}-macos-arm64.tar.gz" \
+              "dist/PokeCompanion-${TAG}-macos-arm64.dmg" \
+              "dist/PokeCompanion-${TAG}-macos-x64.tar.gz" \
+              "dist/PokeCompanion-${TAG}-macos-x64.dmg"; do
+              if [[ -f "$f" ]]; then
+                echo "| \`$f\` | $(wc -c < "$f" | tr -d ' ') |"
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload macOS release packages
         uses: actions/upload-artifact@v4
         with:
           name: pkg-macos
+          compression-level: 0
           path: |
             dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-arm64.dmg
             dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz
             dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-x64.dmg
             dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-x64.tar.gz
+
+      - name: Upload macOS build timings (private)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: timings-macos
+          retention-days: 14
+          if-no-files-found: ignore
+          path: target/cargo-timings
 
   build-windows:
     name: Verify & Package Windows (x64)
@@ -114,42 +179,121 @@ jobs:
       - name: Checkout source commit
         uses: actions/checkout@v4
 
-      - name: Set release version in Cargo.toml
-        run: python scripts/bump_version.py --set-version "${{ needs.prepare.outputs.version }}"
+      - name: Apply prepared Cargo.toml and Cargo.lock
+        uses: actions/download-artifact@v4
+        with:
+          name: release-manifests
+          path: .
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: clippy
 
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-x64
-
-      - name: Run Windows Clippy, tests & build release binaries
-        run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo test --all-targets
-          cargo build --release
-
-      - name: Package Windows x64 ZIP
+      - name: Record toolchain and job start
+        id: meta
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          $rustcVer = (rustc --version)
+          "rustc=$rustcVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "start_epoch=$([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host $rustcVer
+          cargo --version
+
+      - name: Cache Cargo dependencies (release Windows)
+        uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-v2
+          shared-key: release-windows-x64
+
+      - name: Run Windows Clippy (strict, locked)
+        id: clippy
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          cargo clippy --locked --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sw.Stop()
+          "secs=$([math]::Round($sw.Elapsed.TotalSeconds, 1))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Run Windows test suite (locked)
+        id: test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          cargo test --locked --all-targets
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sw.Stop()
+          "secs=$([math]::Round($sw.Elapsed.TotalSeconds, 1))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build Windows release binaries (locked, timings)
+        id: build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sw = [System.Diagnostics.Stopwatch]::StartNew()
+          cargo build --release --locked --timings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sw.Stop()
+          "secs=$([math]::Round($sw.Elapsed.TotalSeconds, 1))" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Package Windows x64 ZIP & write size summary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
           $Tag = "${{ needs.prepare.outputs.tag }}"
           $Stage = "dist/win-stage"
+          if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
           New-Item -ItemType Directory -Path $Stage -Force | Out-Null
           Copy-Item "target/release/poke-gui.exe" "$Stage/poke-gui.exe"
           Copy-Item "target/release/poke.exe" "$Stage/poke.exe"
           Copy-Item "README.md" "$Stage/README.md"
           if (Test-Path "LICENSE") { Copy-Item "LICENSE" "$Stage/LICENSE" }
-          Compress-Archive -Path "$Stage/*" -DestinationPath "dist/PokeCompanion-$Tag-windows-x64.zip" -Force
+          $ZipPath = "dist/PokeCompanion-$Tag-windows-x64.zip"
+          Compress-Archive -Path "$Stage/*" -DestinationPath $ZipPath -Force
+
+          # Ensure no timing reports or debug symbols leaked into the release archive
+          $leaked = Get-ChildItem -Path $Stage -Recurse | Where-Object { $_.Extension -in @(".html", ".pdb", ".dSYM") }
+          if ($leaked) {
+            throw "Unexpected timing or debug artifacts in Windows stage: $($leaked.FullName -join ', ')"
+          }
+
+          $endEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $elapsed = $endEpoch - [long]"${{ steps.meta.outputs.start_epoch }}"
+          $pokeBytes = (Get-Item "target/release/poke.exe").Length
+          $guiBytes = (Get-Item "target/release/poke-gui.exe").Length
+          $zipBytes = (Get-Item $ZipPath).Length
+
+          @(
+            "### Windows Release Build ($Tag)"
+            "- Compiler: ``${{ steps.meta.outputs.rustc }}``"
+            "- Step timings: Clippy ${{ steps.clippy.outputs.secs }}s | Test ${{ steps.test.outputs.secs }}s | Release build ${{ steps.build.outputs.secs }}s | Total ${elapsed}s"
+            ""
+            "| Artifact / Binary | Bytes |"
+            "|---|---:|"
+            "| ``target/release/poke.exe`` | $pokeBytes |"
+            "| ``target/release/poke-gui.exe`` | $guiBytes |"
+            "| ``$ZipPath`` | $zipBytes |"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload Windows release package
         uses: actions/upload-artifact@v4
         with:
           name: pkg-windows-x64
+          compression-level: 0
           path: dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-windows-x64.zip
+
+      - name: Upload Windows build timings (private)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: timings-windows-x64
+          retention-days: 14
+          if-no-files-found: ignore
+          path: target/cargo-timings
 
   publish-release:
     name: Tag, Update Changelog & Publish GitHub Release
@@ -162,11 +306,27 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Download all release artifacts
+      - name: Download release package artifacts only
         uses: actions/download-artifact@v4
         with:
+          pattern: pkg-*
           path: artifacts
           merge-multiple: true
+
+      - name: Download prepared Cargo.toml and Cargo.lock
+        uses: actions/download-artifact@v4
+        with:
+          name: release-manifests
+          path: .
+
+      - name: Verify release artifacts contain no timing or debug files
+        run: |
+          if find artifacts -type f \( -name '*.html' -o -name '*.pdb' -o -name '*.dSYM' \) | grep -q .; then
+            echo "Found forbidden timing or debug artifacts in release payload!" >&2
+            find artifacts -type f >&2
+            exit 1
+          fi
+          ls -lh artifacts
 
       - name: Generate SHA256SUMS.txt
         working-directory: artifacts
@@ -174,20 +334,18 @@ jobs:
           sha256sum PokeCompanion-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Apply version bump, generate release notes & update CHANGELOG.md
+      - name: Generate release notes & update CHANGELOG.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
-          python3 scripts/bump_version.py \
-            --set-version "${{ needs.prepare.outputs.version }}"
           python3 scripts/generate_release_notes.py \
             --version "${{ needs.prepare.outputs.version }}" \
             --prev-tag "${{ needs.prepare.outputs.prev_tag }}" \
             --output artifacts/release_notes.md \
             --changelog CHANGELOG.md
 
-      - name: Commit bumped version, CHANGELOG & push release tag
+      - name: Commit bumped version, lockfile, CHANGELOG & push release tag
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -195,7 +353,7 @@ jobs:
           if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
             echo "Tag ${TAG} already exists on origin; skipping release commit and tag push."
           else
-            git add Cargo.toml CHANGELOG.md
+            git add Cargo.toml Cargo.lock CHANGELOG.md
             if ! git diff --cached --quiet; then
               git commit -m "chore(release): ${TAG} [skip ci]"
               if ! git push origin HEAD:master; then

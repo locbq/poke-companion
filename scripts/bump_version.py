@@ -7,9 +7,8 @@ Inspects commit messages since the latest `v*` git tag:
   - `feat:` or `feat(...):`                         -> minor bump
   - anything else                                   -> patch bump
 
-If no `v*` tag exists yet (initial repository release), keeps the current version
-in Cargo.toml as the initial release tag (e.g. v0.2.0) unless an explicit override
-(`patch` / `minor` / `major`) is passed.
+Updates the root package version in both `Cargo.toml` and `Cargo.lock` (when present)
+and can verify that only the intended root package version lines changed.
 """
 
 from __future__ import annotations
@@ -23,13 +22,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CARGO_TOML = ROOT / "Cargo.toml"
-VERSION_RE = re.compile(r'^(version\s*=\s*")(\d+)\.(\d+)\.(\d+)(")\s*$', re.MULTILINE)
+CARGO_LOCK = ROOT / "Cargo.lock"
+PACKAGE_NAME = "poke-cli-wrapper"
+VERSION_RE = re.compile(r'^(version\s*=\s*")(\d+\.\d+\.\d+)(")\s*$', re.MULTILINE)
+LOCK_ROOT_PKG_RE = re.compile(
+    rf'(\[\[package\]\]\r?\nname\s*=\s*"{re.escape(PACKAGE_NAME)}"\r?\nversion\s*=\s*")(\d+\.\d+\.\d+)(")',
+    re.MULTILINE,
+)
 
 
-def run_git(*args: str) -> str:
+def run_git(*args: str, cwd: Path = ROOT) -> str:
     res = subprocess.run(
         ["git", *args],
-        cwd=ROOT,
+        cwd=cwd,
         capture_output=True,
         text=True,
     )
@@ -44,15 +49,74 @@ def read_cargo_version(path: Path = CARGO_TOML) -> tuple[int, int, int]:
     m = VERSION_RE.search(text)
     if not m:
         raise RuntimeError(f"Could not locate package version in {path}")
-    return int(m.group(2)), int(m.group(3)), int(m.group(4))
+    return tuple(int(part) for part in m.group(2).split("."))  # type: ignore[return-value]
 
 
-def write_cargo_version(new_ver: str, path: Path = CARGO_TOML) -> None:
-    text = path.read_text(encoding="utf-8")
-    updated, count = VERSION_RE.subn(rf"\g<1>{new_ver}\g<5>", text, count=1)
+def _verify_single_version_line_diff(
+    before: str,
+    after: str,
+    expected_new_version: str,
+    label: str,
+) -> None:
+    before_lines = before.splitlines()
+    after_lines = after.splitlines()
+    if len(before_lines) != len(after_lines):
+        raise RuntimeError(f"Unexpected line-count change in {label}")
+    diffs = [
+        (idx + 1, b, a)
+        for idx, (b, a) in enumerate(zip(before_lines, after_lines))
+        if b != a
+    ]
+    if len(diffs) > 1:
+        raise RuntimeError(
+            f"Expected at most 1 version line to change in {label}, found {len(diffs)} diffs"
+        )
+    if len(diffs) == 1:
+        line_no, old_line, new_line = diffs[0]
+        if f'"{expected_new_version}"' not in new_line or not new_line.lstrip().startswith(
+            "version"
+        ):
+            raise RuntimeError(
+                f"Unexpected diff in {label}:{line_no}: {old_line!r} -> {new_line!r}"
+            )
+
+
+def write_cargo_version(
+    new_ver: str,
+    path: Path = CARGO_TOML,
+    verify_diff: bool = False,
+) -> bool:
+    before = path.read_text(encoding="utf-8")
+    updated, count = VERSION_RE.subn(rf"\g<1>{new_ver}\g<3>", before, count=1)
     if count != 1:
         raise RuntimeError(f"Failed to update version in {path}")
+    if verify_diff:
+        _verify_single_version_line_diff(before, updated, new_ver, str(path))
+    if updated == before:
+        return False
     path.write_text(updated, encoding="utf-8")
+    return True
+
+
+def write_lock_version(
+    new_ver: str,
+    path: Path = CARGO_LOCK,
+    verify_diff: bool = False,
+) -> bool:
+    if not path.exists():
+        return False
+    before = path.read_text(encoding="utf-8")
+    updated, count = LOCK_ROOT_PKG_RE.subn(rf"\g<1>{new_ver}\g<3>", before, count=1)
+    if count != 1:
+        raise RuntimeError(
+            f"Failed to locate unique root package '{PACKAGE_NAME}' version in {path} (matches={count})"
+        )
+    if verify_diff:
+        _verify_single_version_line_diff(before, updated, new_ver, str(path))
+    if updated == before:
+        return False
+    path.write_text(updated, encoding="utf-8")
+    return True
 
 
 def latest_version_tag() -> str:
@@ -109,12 +173,29 @@ def main() -> int:
     parser.add_argument(
         "--set-version",
         default="",
-        help="Apply an explicit SemVer version (e.g. 0.2.3 or v0.2.3) directly to Cargo.toml.",
+        help="Apply an explicit SemVer version (e.g. 0.2.3 or v0.2.3) directly to Cargo.toml and Cargo.lock.",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Compute version without modifying Cargo.toml.",
+        help="Compute version without modifying Cargo.toml or Cargo.lock.",
+    )
+    parser.add_argument(
+        "--verify-diff",
+        action="store_true",
+        help="Verify that only the single root package version line changed in Cargo.toml and Cargo.lock.",
+    )
+    parser.add_argument(
+        "--manifest-path",
+        type=Path,
+        default=CARGO_TOML,
+        help="Path to Cargo.toml (defaults to repository root Cargo.toml).",
+    )
+    parser.add_argument(
+        "--lock-path",
+        type=Path,
+        default=None,
+        help="Path to Cargo.lock (defaults to sibling Cargo.lock next to manifest).",
     )
     parser.add_argument(
         "--github-output",
@@ -123,18 +204,20 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    manifest_path: Path = args.manifest_path
+    lock_path: Path = args.lock_path if args.lock_path is not None else manifest_path.with_name("Cargo.lock")
+
     if args.set_version:
         target_str = args.set_version.strip().lstrip("v")
         if not re.fullmatch(r"\d+\.\d+\.\d+", target_str):
             raise RuntimeError(f"Invalid SemVer version for --set-version: {args.set_version!r}")
-        cur_tuple = read_cargo_version()
-        cur_str = f"{cur_tuple[0]}.{cur_tuple[1]}.{cur_tuple[2]}"
-        if not args.dry_run and target_str != cur_str:
-            write_cargo_version(target_str)
+        if not args.dry_run:
+            write_cargo_version(target_str, manifest_path, verify_diff=args.verify_diff)
+            write_lock_version(target_str, lock_path, verify_diff=args.verify_diff)
         print(f"version={target_str}")
         return 0
 
-    cur_tuple = read_cargo_version()
+    cur_tuple = read_cargo_version(manifest_path)
     cur_str = f"{cur_tuple[0]}.{cur_tuple[1]}.{cur_tuple[2]}"
     prev_tag = latest_version_tag()
 
@@ -166,8 +249,10 @@ def main() -> int:
     next_tag = f"v{next_str}"
     cargo_changed = next_str != cur_str
 
-    if not args.dry_run and cargo_changed:
-        write_cargo_version(next_str)
+    if not args.dry_run:
+        if cargo_changed:
+            write_cargo_version(next_str, manifest_path, verify_diff=args.verify_diff)
+        write_lock_version(next_str, lock_path, verify_diff=args.verify_diff)
 
     outputs = {
         "prev_tag": prev_tag,
