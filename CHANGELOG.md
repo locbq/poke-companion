@@ -79,3 +79,10 @@ This release brings new improvements and refinements to **Poke Companion v0.2.9*
 
 ### 🔧 Improvements & Bug Fixes
 - Remove idle polling and use single-instance lock with control channel (#13) (#22).
+
+## [v0.2.10] — 2026-12-26
+
+This release brings new improvements and refinements to **Poke Companion v0.2.10**.
+
+### 🔧 Improvements & Bug Fixes
+- Share incremental log tailing, cache connector status, fix git clean tracking and dedup turns (#7) (#23).
