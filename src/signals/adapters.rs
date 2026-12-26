@@ -313,13 +313,80 @@ pub fn classify_log_line(provider: &str, line: &str) -> Option<(TaskSignalKind, 
     }
 }
 
-/// Checks if a binary name exists on the user's PATH.
+/// Checks if a binary name exists on the user's PATH (resolving Windows `PATHEXT` extensions
+/// consistently with `std::process::Command` when no extension is specified).
 pub fn is_cli_available(bin: &str) -> bool {
-    if Path::new(bin).is_file() {
+    let path_var = std::env::var_os("PATH");
+    let pathext_var = std::env::var_os("PATHEXT");
+    is_cli_available_with_env(
+        bin,
+        path_var.as_deref(),
+        pathext_var.as_deref(),
+        cfg!(target_os = "windows"),
+    )
+}
+
+/// Environment-parameterized implementation of `is_cli_available` so Windows `PATHEXT` resolution
+/// is unit-testable on every platform.
+pub fn is_cli_available_with_env(
+    bin: &str,
+    path_var: Option<&std::ffi::OsStr>,
+    pathext_var: Option<&std::ffi::OsStr>,
+    use_pathext: bool,
+) -> bool {
+    let trimmed = bin.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let pathext_list: Vec<String> = if use_pathext {
+        let raw = pathext_var
+            .and_then(|v| v.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(".COM;.EXE;.BAT;.CMD");
+        raw.split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|ext| {
+                if ext.starts_with('.') {
+                    ext.to_string()
+                } else {
+                    format!(".{ext}")
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let candidate_exists = |base: &Path| -> bool {
+        if base.is_file() {
+            return true;
+        }
+        if !use_pathext || base.extension().is_some() {
+            return false;
+        }
+        let Some(base_str) = base.to_str() else {
+            return false;
+        };
+        pathext_list.iter().any(|ext| {
+            Path::new(&format!("{base_str}{ext}")).is_file()
+                || Path::new(&format!("{base_str}{}", ext.to_ascii_lowercase())).is_file()
+                || Path::new(&format!("{base_str}{}", ext.to_ascii_uppercase())).is_file()
+        })
+    };
+
+    let has_path_sep = trimmed.contains('/') || trimmed.contains('\\');
+    let direct = Path::new(trimmed);
+    if has_path_sep || direct.is_absolute() {
+        return candidate_exists(direct);
+    }
+    if candidate_exists(direct) {
         return true;
     }
-    let Some(path_var) = std::env::var_os("PATH") else {
+
+    let Some(path_var) = path_var else {
         return false;
     };
-    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+    std::env::split_paths(path_var).any(|dir| candidate_exists(&dir.join(trimmed)))
 }
