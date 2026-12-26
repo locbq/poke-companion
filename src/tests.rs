@@ -1954,4 +1954,48 @@ fn query_plans_and_status_projection_avoid_materializing_large_box() {
     );
 }
 
+#[test]
+fn cli_sanitizes_macos_launchservices_args_and_handles_poke_gui_alias() {
+    use crate::cli::{Cli, Command};
+
+    // Finder LaunchServices passes -psn_0_* or Apple persistence flags to CFBundleExecutable
+    let finder = Cli::try_parse_sanitized(["poke", "-psn_0_123456"]).unwrap();
+    assert!(!finder.cli);
+    assert!(finder.command.is_none());
+
+    let finder_persist =
+        Cli::try_parse_sanitized(["poke", "-ApplePersistenceIgnoreState", "YES"]).unwrap();
+    assert!(!finder_persist.cli);
+    assert!(finder_persist.command.is_none());
+
+    // Relative symlink `poke-gui -> poke` routes cleanly to GuiInternal with or without -psn_*
+    let gui_alias = Cli::try_parse_sanitized([
+        "/Applications/PokeCompanion.app/Contents/MacOS/poke-gui",
+        "-psn_0_99",
+    ])
+    .unwrap();
+    assert!(matches!(gui_alias.command, Some(Command::GuiInternal)));
+
+    let gui_plain = Cli::try_parse_sanitized(["poke-gui"]).unwrap();
+    assert!(matches!(gui_plain.command, Some(Command::GuiInternal)));
+
+    // Explicit CLI subcommands and wrapped command args are preserved intact
+    let status = Cli::try_parse_sanitized(["poke", "status"]).unwrap();
+    assert!(matches!(status.command, Some(Command::Status)));
+
+    let stop_pet = Cli::try_parse_sanitized(["poke", "pet", "--stop"]).unwrap();
+    assert!(matches!(stop_pet.command, Some(Command::Pet { stop: true })));
+
+    let wrapped =
+        Cli::try_parse_sanitized(["poke", "run", "echo", "-psn_0_kept_for_child"]).unwrap();
+    match wrapped.command {
+        Some(Command::Run { cmd, args }) => {
+            assert_eq!(cmd, "echo");
+            assert_eq!(args, vec!["-psn_0_kept_for_child"]);
+        }
+        other => panic!("expected Command::Run, got {other:?}"),
+    }
+}
+
+
 

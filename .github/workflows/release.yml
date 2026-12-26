@@ -116,6 +116,22 @@ jobs:
             --dmg "dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-arm64.dmg" \
             --tarball "dist/PokeCompanion-${{ needs.prepare.outputs.tag }}-macos-arm64.tar.gz"
 
+      - name: Smoke-test extracted arm64 bundle after relocating
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          tar -xzf "dist/PokeCompanion-${TAG}-macos-arm64.tar.gz" -C "$SMOKE_DIR"
+          APP="$SMOKE_DIR/PokeCompanion.app"
+          test -f "$APP/Contents/MacOS/poke" && test ! -L "$APP/Contents/MacOS/poke"
+          test -L "$APP/Contents/MacOS/poke-gui"
+          test "$(readlink "$APP/Contents/MacOS/poke-gui")" = "poke"
+          codesign --verify --deep --strict "$APP"
+          POKE_CONFIG_DIR="$SMOKE_DIR/cfg" POKE_DATA_DIR="$SMOKE_DIR/data" "$APP/Contents/MacOS/poke" --version
+          POKE_CONFIG_DIR="$SMOKE_DIR/cfg" POKE_DATA_DIR="$SMOKE_DIR/data" "$APP/Contents/MacOS/poke" status
+          POKE_CONFIG_DIR="$SMOKE_DIR/cfg" POKE_DATA_DIR="$SMOKE_DIR/data" "$APP/Contents/MacOS/poke-gui" --version
+          POKE_CONFIG_DIR="$SMOKE_DIR/cfg" POKE_DATA_DIR="$SMOKE_DIR/data" "$APP/Contents/MacOS/poke" pet --stop
+
       - name: Build PokeCompanion.app, DMG & tar.gz (x64)
         run: |
           POKE_TIMINGS=1 ./scripts/build_macos_app.sh \
@@ -137,9 +153,7 @@ jobs:
             echo "|---|---:|"
             for f in \
               "target/aarch64-apple-darwin/release/poke" \
-              "target/aarch64-apple-darwin/release/poke-gui" \
               "target/x86_64-apple-darwin/release/poke" \
-              "target/x86_64-apple-darwin/release/poke-gui" \
               "dist/PokeCompanion-${TAG}-macos-arm64.tar.gz" \
               "dist/PokeCompanion-${TAG}-macos-arm64.dmg" \
               "dist/PokeCompanion-${TAG}-macos-x64.tar.gz" \
