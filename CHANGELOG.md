@@ -107,3 +107,10 @@ This release brings new improvements and refinements to **Poke Companion v0.2.13
 
 ### 🔧 Improvements & Bug Fixes
 - Bound output queues, keep input responsive under bursts & coordinate exit (#8) (#26).
+
+## [v0.2.14] — 2026-12-27
+
+This release brings new improvements and refinements to **Poke Companion v0.2.14**.
+
+### 🔧 Improvements & Bug Fixes
+- Add Pokemon sprite/item icons and refresh release/CI badges.
