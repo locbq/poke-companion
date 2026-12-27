@@ -211,7 +211,9 @@ impl AnimatedGifPool {
         let cur_epoch = inner.epoch;
 
         match inner.states.get(&key) {
-            Some(GifKeyState::Queued { epoch }) | Some(GifKeyState::Loading { epoch })
+            Some(GifKeyState::Queued { epoch })
+            | Some(GifKeyState::Loading { epoch })
+            | Some(GifKeyState::Ready { epoch })
                 if *epoch == cur_epoch =>
             {
                 return false;
@@ -618,7 +620,11 @@ where
                 std::process::id()
             ));
             if fs::write(&tmp, &buf).is_ok() && fs::rename(&tmp, &dest).is_err() {
-                let _ = fs::remove_file(&tmp);
+                // On Windows, `fs::rename` fails if `dest` already exists (e.g. corrupt prior cache).
+                let _ = fs::remove_file(&dest);
+                if fs::rename(&tmp, &dest).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
             }
         }
 
@@ -751,6 +757,10 @@ impl<T> AnimatedTextureCache<T> {
         !self.pending_uploads.is_empty()
     }
 
+    pub fn is_pending_upload(&self, key: SpriteKey) -> bool {
+        self.pending_uploads.iter().any(|p| p.key == key)
+    }
+
     pub fn get_mut_touch(&mut self, key: SpriteKey) -> Option<&AnimatedEntry<T>> {
         if self.entries.contains_key(&key) {
             self.use_clock = self.use_clock.wrapping_add(1);
@@ -766,7 +776,15 @@ impl<T> AnimatedTextureCache<T> {
         if res.epoch != self.epoch || res.gif.frames.is_empty() {
             return;
         }
-        // Replace any older pending upload for the same key.
+        // Preserve an in-progress upload for the same key & epoch instead of resetting progress to 0.
+        if self
+            .pending_uploads
+            .iter()
+            .any(|p| p.key == res.key && p.epoch == res.epoch)
+        {
+            return;
+        }
+        // Replace any older-epoch pending upload for the same key.
         self.pending_uploads.retain(|p| p.key != res.key);
         let frame_count = res.gif.frames.len();
         self.pending_uploads.push_back(PendingUpload {
@@ -1101,7 +1119,7 @@ impl TextureBank {
             return anim.frame_at(elapsed_ms).clone();
         }
 
-        if (1..=649).contains(&species_id) {
+        if (1..=649).contains(&species_id) && !self.anim_cache.is_pending_upload(key) {
             let pool = self.ensure_pool(paths);
             pool.request(key);
         }

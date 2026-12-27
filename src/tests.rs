@@ -3424,6 +3424,7 @@ fn issue_6_animated_gif_pool_retry_corrupt_deletion_oversized_and_shutdown() {
         matches!(pool.key_state((1, false)), Some(GifKeyState::Ready { .. }))
     }));
     assert_eq!(hits.lock().unwrap().get("/1.gif").copied().unwrap_or(0), 1);
+    assert!(!pool.request((1, false)));
     let drained_1 = pool.drain_results(4);
     assert_eq!(drained_1.len(), 1);
     assert_eq!(drained_1[0].key, (1, false));
@@ -3820,6 +3821,87 @@ fn issue_6_event_driven_repaint_schedule_hidden_static_animated_and_deadlines() 
     let mut roam_in = base;
     roam_in.gentle_roam_active = true;
     assert_eq!(compute_next_repaint_delay(&roam_in), Duration::from_millis(33));
+}
+
+#[test]
+fn multi_tick_gif_upload_completes_without_requeue_livelock() {
+    use crate::gui::textures::{
+        AnimatedGifPool, AnimatedTextureCache, GifDecodeLimits, GifPoolConfig,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let anim_dir = tmp.path().join("animated");
+    std::fs::create_dir_all(&anim_dir).unwrap();
+
+    // Build a 48-frame GIF (> DEFAULT_UPLOAD_FRAMES_PER_TICK = 16, requiring 3 upload ticks)
+    let mut gif_bytes = Vec::new();
+    {
+        use image::codecs::gif::GifEncoder;
+        use image::{Delay, Frame, Rgba, RgbaImage};
+        let mut enc = GifEncoder::new(&mut gif_bytes);
+        for i in 0..48u8 {
+            let img = RgbaImage::from_pixel(8, 8, Rgba([i.wrapping_mul(5), 120, 200, 255]));
+            enc.encode_frame(Frame::from_parts(
+                img,
+                0,
+                0,
+                Delay::from_numer_denom_ms(60, 1),
+            ))
+            .unwrap();
+        }
+    }
+    std::fs::write(anim_dir.join("32_0.gif"), &gif_bytes).unwrap();
+
+    let mut pool = AnimatedGifPool::new(
+        GifPoolConfig {
+            animated_dir: anim_dir,
+            base_urls: vec![],
+            worker_count: 1,
+            max_pending_requests: 8,
+            max_result_entries: 4,
+            max_result_bytes: 2 * 1024 * 1024,
+            request_timeout: Duration::from_secs(2),
+            base_retry_cooldown: Duration::from_millis(50),
+            max_retry_cooldown: Duration::from_millis(200),
+            decode_limits: GifDecodeLimits::default(),
+        },
+        None,
+    );
+    let mut cache: AnimatedTextureCache<usize> = AnimatedTextureCache::new(1024 * 1024, 16);
+    let key = (32u16, false);
+
+    assert!(pool.request(key));
+
+    // Simulate frame loop: drain results, pump 16 frames/tick, and re-request while not yet cached.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut uploaded_total = 0usize;
+    let mut ticks_after_decode = 0usize;
+    while !cache.contains(key) && Instant::now() < deadline {
+        for decoded in pool.drain_results(4) {
+            cache.enqueue_decoded(decoded);
+        }
+        if cache.has_pending_uploads() {
+            ticks_after_decode += 1;
+            let _ = cache.pump_uploads(|_, idx, _, _, _| {
+                uploaded_total += 1;
+                idx
+            });
+        }
+        if !cache.contains(key) {
+            // Must NOT re-queue once Ready or while pending upload!
+            let _ = pool.request(key);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    assert!(cache.contains(key), "48-frame GIF must finish uploading");
+    assert_eq!(ticks_after_decode, 3, "48 frames at 16/tick should take 3 ticks");
+    assert_eq!(uploaded_total, 48, "frames must not be re-uploaded or reset");
+    assert_eq!(
+        cache.get_mut_touch(key).unwrap().frames.len(),
+        48
+    );
+    pool.shutdown();
 }
 
 
