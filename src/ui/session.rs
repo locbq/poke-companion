@@ -5,17 +5,20 @@ use crate::data::species::pretty_item_key;
 use crate::db::Store;
 use crate::game::evolution::all_ready_evolutions;
 use crate::game::shop::format_price;
-use crate::game::{AwardResult, GameEngine};
-use crate::pet::speech::{SpeechEvent, random_speech};
+use crate::game::{AwardResult, GameEngine, TaskSignalKind};
+use crate::pet::speech::{
+    SpeechEvent, SpeechTone, TaskSpeechEvent, random_speech, random_task_speech,
+};
 use crate::pet::{self, SessionLease};
 use crate::pty::emulator::{TerminalEmulator, TerminalPaneWidget};
 use crate::pty::{
     EmbeddedPty, PtyEvent, PtyHandle, PtyReceiver, encode_key_event, encode_paste,
     matches_focus_hotkey,
 };
-use crate::signals::adapters::spawn_native_log_watcher;
+use crate::signals::adapters::spawn_native_log_watcher_with_tasks;
 use crate::signals::git_watcher::spawn_git_watcher;
 use crate::signals::pty_detector::PtyTurnDetector;
+use crate::signals::task_context::{SessionTaskTracker, TaskPhase, TaskUpdate};
 use crate::signals::{CompanionMood, SignalEvent};
 use crate::ui::animations::{CatchAnimation, EvolutionAnimation};
 use crate::ui::box_view::{BoxAction, BoxViewState};
@@ -185,11 +188,20 @@ pub enum RewardOutcome {
         toast: Option<String>,
         celebrating: bool,
     },
+    TaskToast {
+        text: String,
+        tone: SpeechTone,
+    },
     Error(String),
 }
 
+enum RewardQueueItem {
+    Signal(SignalEvent),
+    Task(TaskUpdate),
+}
+
 struct RewardQueueState {
-    queue: VecDeque<SignalEvent>,
+    queue: VecDeque<RewardQueueItem>,
     finish: bool,
     cancel: bool,
 }
@@ -209,6 +221,17 @@ impl RewardWorker {
         config: AppConfig,
         provider: String,
         write_floating_mood: bool,
+    ) -> Self {
+        Self::spawn_with_cwd(paths, pokedex, config, provider, write_floating_mood, None)
+    }
+
+    pub fn spawn_with_cwd(
+        paths: AppPaths,
+        pokedex: Pokedex,
+        config: AppConfig,
+        provider: String,
+        write_floating_mood: bool,
+        cwd: Option<PathBuf>,
     ) -> Self {
         let state = Arc::new((
             Mutex::new(RewardQueueState {
@@ -241,9 +264,15 @@ impl RewardWorker {
                     }
                 };
 
+                let mut tracker = SessionTaskTracker::new(config.hud.custom_ticket_pattern.clone());
+                tracker.set_pinned_task(pet::load_pinned_task(&paths));
+                if let Some(ref dir) = cwd {
+                    tracker.seed_cwd(&provider, None, dir, Instant::now());
+                }
+
                 let (lock, cvar) = &*state_bg;
                 loop {
-                    let sig = {
+                    let item = {
                         let Ok(mut st) = lock.lock() else {
                             return;
                         };
@@ -251,8 +280,8 @@ impl RewardWorker {
                             if st.cancel {
                                 return;
                             }
-                            if let Some(sig) = st.queue.pop_front() {
-                                break sig;
+                            if let Some(item) = st.queue.pop_front() {
+                                break item;
                             }
                             if st.finish {
                                 return;
@@ -264,44 +293,139 @@ impl RewardWorker {
                         }
                     };
 
-                    match GameEngine::award_signal_event(&mut worker_store, &pokedex, &config, &sig)
-                    {
-                        Ok(res) if res.exp_gained > 0 => {
-                            let ptype = res
-                                .partner_species_id
-                                .and_then(|id| pokedex.get(id))
-                                .map(|s| s.primary_type());
-                            let (toast, mood) = pet::speech_from_award(
-                                &res,
-                                Some(sig.kind),
-                                ptype,
+                    // Refresh any external `poke task` pin change
+                    tracker.set_pinned_task(pet::load_pinned_task(&paths));
+                    let now = Instant::now();
+
+                    match item {
+                        RewardQueueItem::Task(upd) => {
+                            let (ctx, should_speak) = tracker.observe(&upd, now);
+                            if config.hud.pet_speech
+                                && config.hud.task_aware_speech
+                                && should_speak
+                            {
+                                let ptype = worker_store
+                                    .load_snapshot()
+                                    .ok()
+                                    .and_then(|s| s.active_partner)
+                                    .and_then(|p| pokedex.get(p.species_id))
+                                    .map(|sp| sp.primary_type());
+                                let ev = match upd.phase {
+                                    TaskPhase::Starting => {
+                                        Some(TaskSpeechEvent::Starting { ctx: &ctx })
+                                    }
+                                    TaskPhase::Doing => Some(TaskSpeechEvent::Doing { ctx: &ctx }),
+                                    TaskPhase::HitSnag => {
+                                        Some(TaskSpeechEvent::HitSnag { ctx: &ctx })
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(speech_ev) = ev {
+                                    let (line, tone) = random_task_speech(speech_ev, ptype);
+                                    let display = tracker.active_display(now);
+                                    if write_floating_mood {
+                                        let _ = pet::write_cli_mood_with_task(
+                                            &paths,
+                                            &provider,
+                                            CompanionMood::Thinking,
+                                            Some(line.clone()),
+                                            tone,
+                                            display.as_ref().map(|d| d.label.clone()),
+                                            display.and_then(|d| d.ticket),
+                                        );
+                                    }
+                                    let _ = outcome_tx.send(RewardOutcome::TaskToast {
+                                        text: line,
+                                        tone,
+                                    });
+                                }
+                            }
+                        }
+                        RewardQueueItem::Signal(sig) => {
+                            let (task_ctx, doing_should_speak) = match sig.task_update.as_ref() {
+                                Some(upd) => {
+                                    let (c, speak) = tracker.observe(upd, now);
+                                    (Some(c), speak)
+                                }
+                                None => (
+                                    Some(tracker.context_for_provider(
+                                        &sig.provider,
+                                        sig.session_key.as_deref(),
+                                        match sig.kind {
+                                            TaskSignalKind::ToolBurst => TaskPhase::Doing,
+                                            TaskSignalKind::GitCommit => TaskPhase::Committed,
+                                            _ => TaskPhase::Finished,
+                                        },
+                                        now,
+                                    )),
+                                    false,
+                                ),
+                            };
+
+                            match GameEngine::award_signal_event(
+                                &mut worker_store,
                                 &pokedex,
                                 &config,
-                            );
-                            let celebrating = mood == CompanionMood::Celebrating;
-                            if write_floating_mood {
-                                let _ =
-                                    pet::write_cli_mood(&paths, &provider, mood, toast.clone());
+                                &sig,
+                            ) {
+                                Ok(res) if res.exp_gained > 0 => {
+                                    let ptype = res
+                                        .partner_species_id
+                                        .and_then(|id| pokedex.get(id))
+                                        .map(|s| s.primary_type());
+                                    let (mut toast, mood, tone) = pet::speech_from_award_with_task(
+                                        &res,
+                                        Some(sig.kind),
+                                        task_ctx.as_ref(),
+                                        ptype,
+                                        &pokedex,
+                                        &config,
+                                    );
+                                    let is_milestone = res.leveled_up
+                                        || res.pending_evolution.is_some()
+                                        || res.spawned_encounter.is_some()
+                                        || !res.dropped_items.is_empty();
+                                    if sig.kind == TaskSignalKind::ToolBurst
+                                        && !is_milestone
+                                        && config.hud.task_aware_speech
+                                        && !doing_should_speak
+                                    {
+                                        toast = None;
+                                    }
+                                    let celebrating = mood == CompanionMood::Celebrating;
+                                    let display = tracker.active_display(now);
+                                    if write_floating_mood {
+                                        let _ = pet::write_cli_mood_with_task(
+                                            &paths,
+                                            &provider,
+                                            mood,
+                                            toast.clone(),
+                                            tone,
+                                            display.as_ref().map(|d| d.label.clone()),
+                                            display.and_then(|d| d.ticket),
+                                        );
+                                    }
+                                    let _ = outcome_tx.send(RewardOutcome::Awarded {
+                                        res: Box::new(res),
+                                        summary: sig.summary,
+                                        toast,
+                                        celebrating,
+                                    });
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    let msg = format!("Save error: {err}");
+                                    if write_floating_mood {
+                                        let _ = pet::write_cli_mood(
+                                            &paths,
+                                            &provider,
+                                            CompanionMood::Idle,
+                                            Some(msg.clone()),
+                                        );
+                                    }
+                                    let _ = outcome_tx.send(RewardOutcome::Error(msg));
+                                }
                             }
-                            let _ = outcome_tx.send(RewardOutcome::Awarded {
-                                res: Box::new(res),
-                                summary: sig.summary,
-                                toast,
-                                celebrating,
-                            });
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            let msg = format!("Save error: {err}");
-                            if write_floating_mood {
-                                let _ = pet::write_cli_mood(
-                                    &paths,
-                                    &provider,
-                                    CompanionMood::Idle,
-                                    Some(msg.clone()),
-                                );
-                            }
-                            let _ = outcome_tx.send(RewardOutcome::Error(msg));
                         }
                     }
                 }
@@ -317,6 +441,15 @@ impl RewardWorker {
 
     /// Non-blocking enqueue onto the bounded reward worker queue. Never stalls PTY I/O.
     pub fn enqueue(&self, sig: SignalEvent) -> bool {
+        self.enqueue_item(RewardQueueItem::Signal(sig))
+    }
+
+    /// Non-blocking enqueue of a non-EXP task transition (`Starting`, `HitSnag`, step update).
+    pub fn enqueue_task(&self, upd: TaskUpdate) -> bool {
+        self.enqueue_item(RewardQueueItem::Task(upd))
+    }
+
+    fn enqueue_item(&self, item: RewardQueueItem) -> bool {
         let (lock, cvar) = &*self.state;
         let Ok(mut st) = lock.lock() else {
             return false;
@@ -328,7 +461,7 @@ impl RewardWorker {
             // Bounded drop of oldest redundant queue item only when reward DB is severely backed up.
             st.queue.pop_front();
         }
-        st.queue.push_back(sig);
+        st.queue.push_back(item);
         cvar.notify_one();
         true
     }
@@ -602,15 +735,17 @@ pub fn run_floating_pet_session(
         .ok();
 
     // Dedicated off-hot-path reward persistence worker with its own SQLite connection.
-    let mut reward_worker = RewardWorker::spawn(
+    let mut reward_worker = RewardWorker::spawn_with_cwd(
         paths.clone(),
         pokedex.clone(),
         config.clone(),
         provider.to_string(),
         true,
+        Some(cwd.clone()),
     );
 
     let (sig_tx, sig_rx) = mpsc::channel::<SignalEvent>();
+    let (task_tx, task_rx) = mpsc::channel::<TaskUpdate>();
     let stop_flag = Arc::new(AtomicBool::new(false));
     spawn_git_watcher(
         cwd,
@@ -618,7 +753,13 @@ pub fn run_floating_pet_session(
         sig_tx.clone(),
         stop_flag.clone(),
     );
-    spawn_native_log_watcher(provider.to_string(), sig_tx, stop_flag.clone());
+    spawn_native_log_watcher_with_tasks(
+        provider.to_string(),
+        sig_tx,
+        Some(task_tx),
+        config.hud.custom_ticket_pattern.clone(),
+        stop_flag.clone(),
+    );
 
     let rw_state = reward_worker.state.clone();
     let stop_sig = stop_flag.clone();
@@ -626,6 +767,19 @@ pub fn run_floating_pet_session(
         .name("poke-signal-bridge".to_string())
         .spawn(move || {
             while !stop_sig.load(Ordering::Relaxed) {
+                while let Ok(upd) = task_rx.try_recv() {
+                    let (lock, cvar) = &*rw_state;
+                    if let Ok(mut st) = lock.lock() {
+                        if st.cancel || st.finish {
+                            return;
+                        }
+                        if st.queue.len() >= REWARD_QUEUE_CAPACITY {
+                            st.queue.pop_front();
+                        }
+                        st.queue.push_back(RewardQueueItem::Task(upd));
+                        cvar.notify_one();
+                    }
+                }
                 match sig_rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(sig) => {
                         let (lock, cvar) = &*rw_state;
@@ -636,7 +790,7 @@ pub fn run_floating_pet_session(
                             if st.queue.len() >= REWARD_QUEUE_CAPACITY {
                                 st.queue.pop_front();
                             }
-                            st.queue.push_back(sig);
+                            st.queue.push_back(RewardQueueItem::Signal(sig));
                             cvar.notify_one();
                         }
                     }
@@ -782,15 +936,17 @@ pub fn run_wrapped_session(
     let mut emu = TerminalEmulator::new(init_cli_rect.height, init_cli_rect.width);
     let mut detector = PtyTurnDetector::new(provider, config.gameplay.turn_cooldown_secs);
 
-    let mut reward_worker = RewardWorker::spawn(
+    let mut reward_worker = RewardWorker::spawn_with_cwd(
         paths.clone(),
         pokedex.clone(),
         config.clone(),
         provider.to_string(),
         false,
+        Some(cwd.clone()),
     );
 
     let (sig_tx, sig_rx) = mpsc::channel::<SignalEvent>();
+    let (task_tx, task_rx) = mpsc::channel::<TaskUpdate>();
     let stop_flag = Arc::new(AtomicBool::new(false));
     spawn_git_watcher(
         cwd.clone(),
@@ -798,7 +954,13 @@ pub fn run_wrapped_session(
         sig_tx.clone(),
         stop_flag.clone(),
     );
-    spawn_native_log_watcher(provider.to_string(), sig_tx, stop_flag.clone());
+    spawn_native_log_watcher_with_tasks(
+        provider.to_string(),
+        sig_tx,
+        Some(task_tx),
+        config.hud.custom_ticket_pattern.clone(),
+        stop_flag.clone(),
+    );
 
     let mut snapshot = store.load_snapshot()?;
     let mut known_revision = snapshot.profile.revision;
@@ -829,6 +991,9 @@ pub fn run_wrapped_session(
 
         // 2. Forward background watcher signals & PTY settle ticks to off-hot-path RewardWorker,
         //    and drain any completed reward outcomes onto the HUD.
+        while let Ok(upd) = task_rx.try_recv() {
+            reward_worker.enqueue_task(upd);
+        }
         while let Ok(sig) = sig_rx.try_recv() {
             reward_worker.enqueue(sig);
         }
@@ -1410,12 +1575,23 @@ fn apply_reward_outcome(
     detector: &mut PtyTurnDetector,
     toast: &mut Option<(String, Instant)>,
 ) {
-    let (res, summary) = match outcome {
+    let (res, summary, speech_toast, celebrating) = match outcome {
         RewardOutcome::Error(msg) => {
             set_toast(toast, msg, 4);
             return;
         }
-        RewardOutcome::Awarded { res, summary, .. } => (res, summary),
+        RewardOutcome::TaskToast { text, .. } => {
+            if config.hud.pet_speech {
+                set_toast(toast, text, 6);
+            }
+            return;
+        }
+        RewardOutcome::Awarded {
+            res,
+            summary,
+            toast,
+            celebrating,
+        } => (res, summary, toast, celebrating),
     };
 
     if res.exp_gained == 0 {
@@ -1460,6 +1636,14 @@ fn apply_reward_outcome(
             .map(|(k, q)| format!("{q}x {}", pretty_item_key(k)))
             .collect();
         set_toast(toast, format!("Milestone drop: {}!", drops.join(", ")), 5);
+    } else if config.hud.pet_speech
+        && config.hud.task_aware_speech
+        && let Some(line) = speech_toast
+    {
+        if celebrating {
+            detector.trigger_celebration(4);
+        }
+        set_toast(toast, line, 6);
     } else if res.exp_gained >= 20 {
         detector.trigger_celebration(4);
         set_toast(

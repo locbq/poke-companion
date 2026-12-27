@@ -1,0 +1,2053 @@
+use crate::signals::connectors::app_display_name;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Distinct lifecycle phases for task-aware partner speech.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPhase {
+    Starting,
+    Doing,
+    HitSnag,
+    Finished,
+    Committed,
+}
+
+impl TaskPhase {
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Starting => "Starting",
+            Self::Doing => "Working",
+            Self::HitSnag => "Hit a snag",
+            Self::Finished => "Done",
+            Self::Committed => "Committed",
+        }
+    }
+}
+
+/// High-level category for mid-task AI tool steps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCategory {
+    Reading,
+    Searching,
+    Editing,
+    Testing,
+    Building,
+    Git,
+    Web,
+    Running,
+    Other,
+}
+
+/// Sanitized, basename-only description of an active tool step.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ToolAction {
+    pub category: ToolCategory,
+    pub target: Option<String>,
+}
+
+impl ToolAction {
+    pub fn short_phrase(&self) -> String {
+        match (self.category, self.target.as_deref()) {
+            (ToolCategory::Reading, Some(t)) => format!("reading {t}"),
+            (ToolCategory::Reading, None) => "reading code".to_string(),
+            (ToolCategory::Searching, Some(t)) => format!("searching {t}"),
+            (ToolCategory::Searching, None) => "searching the repo".to_string(),
+            (ToolCategory::Editing, Some(t)) => format!("editing {t}"),
+            (ToolCategory::Editing, None) => "editing code".to_string(),
+            (ToolCategory::Testing, Some(t)) => format!("running {t}"),
+            (ToolCategory::Testing, None) => "running tests".to_string(),
+            (ToolCategory::Building, Some(t)) => format!("building {t}"),
+            (ToolCategory::Building, None) => "running the build".to_string(),
+            (ToolCategory::Git, Some(t)) => format!("running {t}"),
+            (ToolCategory::Git, None) => "checking git".to_string(),
+            (ToolCategory::Web, Some(t)) => format!("checking {t}"),
+            (ToolCategory::Web, None) => "looking up docs".to_string(),
+            (ToolCategory::Running, Some(t)) => format!("running {t}"),
+            (ToolCategory::Running, None) => "running a command".to_string(),
+            (ToolCategory::Other, Some(t)) => format!("using {t}"),
+            (ToolCategory::Other, None) => "working on a step".to_string(),
+        }
+    }
+}
+
+/// Ephemeral task/ticket context emitted by log, hook, or git parsers.
+/// Raw prompts are distilled before leaving the parser and are never persisted to `save.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskUpdate {
+    pub provider: String,
+    pub session_key: Option<String>,
+    pub phase: TaskPhase,
+    pub ticket: Option<String>,
+    pub topic: Option<String>,
+    pub action: Option<ToolAction>,
+    pub snag: Option<String>,
+    pub commit_subject: Option<String>,
+    #[serde(skip)]
+    pub cwd_hint: Option<PathBuf>,
+}
+
+/// Fully resolved ephemeral task snapshot passed into the speech generator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskContext {
+    pub provider: String,
+    pub session_key: Option<String>,
+    pub phase: TaskPhase,
+    pub ticket: Option<String>,
+    pub topic: Option<String>,
+    pub action: Option<ToolAction>,
+    pub snag: Option<String>,
+    pub commit_subject: Option<String>,
+    pub repo_name: Option<String>,
+    pub app_name: String,
+    pub multi_session: bool,
+}
+
+impl TaskContext {
+    /// Returns a compact provider tag like `[Claude]` when 2+ sessions are active concurrently.
+    pub fn provider_prefix(&self) -> String {
+        if !self.multi_session {
+            return String::new();
+        }
+        let short = match self.provider.as_str() {
+            "claude_code" | "claude" => "Claude",
+            "claude_desktop" => "Claude",
+            "codex" => "Codex",
+            "chatgpt_desktop" => "ChatGPT",
+            "antigravity" | "agy" => "Agy",
+            "gemini" => "Gemini",
+            other => other,
+        };
+        format!("[{short}] ")
+    }
+
+    /// Concise subject phrase ordered by concreteness:
+    /// `Ticket: topic` -> `Ticket` -> `topic` -> `repo_name` -> `app_name`.
+    pub fn subject_label(&self, include_topic_with_ticket: bool) -> String {
+        match (self.ticket.as_deref(), self.topic.as_deref()) {
+            (Some(tk), Some(tp)) if include_topic_with_ticket => {
+                format!("{tk}: {}", truncate_words(tp, 28))
+            }
+            (Some(tk), _) => tk.to_string(),
+            (None, Some(tp)) => truncate_words(tp, 34),
+            (None, None) => self
+                .repo_name
+                .clone()
+                .unwrap_or_else(|| self.app_name.clone()),
+        }
+    }
+
+    pub fn has_specific_context(&self) -> bool {
+        self.ticket.is_some()
+            || self.topic.is_some()
+            || self.action.is_some()
+            || self.commit_subject.is_some()
+            || self.snag.is_some()
+    }
+}
+
+/// Optional user-pinned task (`poke task PROJ-123 ...` or Trainer Hub UI), stored only in
+/// the ephemeral runtime directory (`runtime/pinned_task.json`, owner-only permissions).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinnedTask {
+    pub raw: String,
+    pub ticket: Option<String>,
+    pub topic: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+impl PinnedTask {
+    pub fn from_input(input: &str, custom_ticket_pattern: Option<&str>, now_ms: i64) -> Option<Self> {
+        let cleaned = redact_secrets(input).trim().to_string();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let ticket = extract_ticket(&cleaned, custom_ticket_pattern);
+        let topic = extract_topic_allow_short(&cleaned, ticket.as_deref());
+        Some(Self {
+            raw: truncate_words(&cleaned, 72),
+            ticket,
+            topic,
+            updated_at_ms: now_ms,
+        })
+    }
+
+    pub fn display_label(&self) -> String {
+        match (self.ticket.as_deref(), self.topic.as_deref()) {
+            (Some(tk), Some(tp)) => format!("{tk}: {tp}"),
+            (Some(tk), None) => tk.to_string(),
+            (None, Some(tp)) => tp.to_string(),
+            (None, None) => self.raw.clone(),
+        }
+    }
+}
+
+/// Compact summary shown on the floating Hover Stats Card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveTaskDisplay {
+    pub ticket: Option<String>,
+    pub label: String,
+    pub phase: TaskPhase,
+    pub provider: String,
+    pub is_pinned: bool,
+}
+
+/// Cached Git branch/repo metadata resolved without spawning subprocesses.
+#[derive(Debug, Clone)]
+struct CachedGitInfo {
+    repo_name: Option<String>,
+    branch_ticket: Option<String>,
+    checked_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct SessionTaskState {
+    provider: String,
+    prompt_ticket: Option<String>,
+    branch_ticket: Option<String>,
+    topic: Option<String>,
+    repo_name: Option<String>,
+    last_action: Option<ToolAction>,
+    last_spoken_doing_key: Option<(ToolCategory, Option<String>)>,
+    last_doing_spoken_at: Option<Instant>,
+    last_starting_spoken_at: Option<Instant>,
+    phase: TaskPhase,
+    last_updated_at: Instant,
+}
+
+/// Minimum cooldown between mid-task `Doing` speech bubbles for the same session.
+pub const DOING_STEP_COOLDOWN: Duration = Duration::from_secs(10);
+/// Minimum grace window after a `Starting` bubble before a `Doing` bubble can replace it.
+pub const STARTING_TO_DOING_GRACE: Duration = Duration::from_secs(4);
+/// Window in which 2+ distinct sessions count as concurrent (`multi_session = true`).
+pub const MULTI_SESSION_WINDOW: Duration = Duration::from_secs(180);
+/// Maximum concurrent tracked sessions before LRU eviction.
+const MAX_TRACKED_SESSIONS: usize = 24;
+/// Cache TTL for `.git/HEAD` reads per directory.
+const GIT_CACHE_TTL: Duration = Duration::from_secs(10);
+
+/// Tracks independent task & ticket context per AI `session_key`, combines with optional
+/// manual pinned task and cached `.git/HEAD` branch tickets, and gates mid-task bubble spam.
+pub struct SessionTaskTracker {
+    sessions: HashMap<String, SessionTaskState>,
+    git_cache: HashMap<PathBuf, CachedGitInfo>,
+    pinned_task: Option<PinnedTask>,
+    custom_ticket_pattern: Option<String>,
+    last_active_key: Option<String>,
+}
+
+impl Default for SessionTaskTracker {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl SessionTaskTracker {
+    pub fn new(custom_ticket_pattern: Option<String>) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            git_cache: HashMap::new(),
+            pinned_task: None,
+            custom_ticket_pattern: custom_ticket_pattern
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            last_active_key: None,
+        }
+    }
+
+    pub fn set_custom_ticket_pattern(&mut self, pattern: Option<String>) {
+        self.custom_ticket_pattern = pattern
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.git_cache.clear();
+    }
+
+    pub fn custom_ticket_pattern(&self) -> Option<&str> {
+        self.custom_ticket_pattern.as_deref()
+    }
+
+    pub fn set_pinned_task(&mut self, pinned: Option<PinnedTask>) {
+        self.pinned_task = pinned;
+    }
+
+    pub fn pinned_task(&self) -> Option<&PinnedTask> {
+        self.pinned_task.as_ref()
+    }
+
+    /// Seeds git repo & branch ticket for a known working directory (used by CLI wrappers).
+    pub fn seed_cwd(&mut self, provider: &str, session_key: Option<&str>, cwd: &Path, now: Instant) {
+        let key = session_map_key(provider, session_key);
+        let (repo_name, branch_ticket) = self.resolve_git_cached(cwd, now);
+        let entry = self
+            .sessions
+            .entry(key)
+            .or_insert_with(|| SessionTaskState {
+                provider: provider.to_string(),
+                prompt_ticket: None,
+                branch_ticket: None,
+                topic: None,
+                repo_name: None,
+                last_action: None,
+                last_spoken_doing_key: None,
+                last_doing_spoken_at: None,
+                last_starting_spoken_at: None,
+                phase: TaskPhase::Doing,
+                last_updated_at: now,
+            });
+        if repo_name.is_some() {
+            entry.repo_name = repo_name;
+        }
+        if branch_ticket.is_some() {
+            entry.branch_ticket = branch_ticket;
+        }
+    }
+
+    /// Applies an incoming `TaskUpdate` into per-session state and returns the resolved
+    /// `TaskContext` alongside whether this update should emit a speech bubble right now.
+    pub fn observe(&mut self, upd: &TaskUpdate, now: Instant) -> (TaskContext, bool) {
+        let key = session_map_key(&upd.provider, upd.session_key.as_deref());
+
+        let (resolved_repo, resolved_branch_ticket) = if let Some(ref cwd) = upd.cwd_hint {
+            self.resolve_git_cached(cwd, now)
+        } else {
+            (None, None)
+        };
+
+        let is_new_starting = upd.phase == TaskPhase::Starting;
+        let state = self
+            .sessions
+            .entry(key.clone())
+            .or_insert_with(|| SessionTaskState {
+                provider: upd.provider.clone(),
+                prompt_ticket: None,
+                branch_ticket: None,
+                topic: None,
+                repo_name: None,
+                last_action: None,
+                last_spoken_doing_key: None,
+                last_doing_spoken_at: None,
+                last_starting_spoken_at: None,
+                phase: upd.phase,
+                last_updated_at: now,
+            });
+
+        state.provider = upd.provider.clone();
+        state.phase = upd.phase;
+        state.last_updated_at = now;
+
+        if resolved_repo.is_some() {
+            state.repo_name = resolved_repo;
+        }
+        if resolved_branch_ticket.is_some() {
+            state.branch_ticket = resolved_branch_ticket;
+        }
+
+        // Update ticket/topic when explicitly present in the new event.
+        // For Starting prompts with a brand-new substantive topic/ticket, replace previous prompt
+        // context; trivial replies ("yes", "continue") produce ticket=None & topic=None and retain prior context!
+        if let Some(ref tk) = upd.ticket {
+            state.prompt_ticket = Some(tk.clone());
+        } else if is_new_starting && upd.topic.is_some() && state.branch_ticket.is_some() {
+            // If user starts a brand-new topic with no ticket in the prompt, keep branch ticket
+            // as fallback rather than clinging to an unrelated earlier prompt's ticket.
+            state.prompt_ticket = None;
+        }
+
+        if let Some(ref tp) = upd.topic {
+            state.topic = Some(tp.clone());
+        }
+
+        if let Some(ref act) = upd.action {
+            state.last_action = Some(act.clone());
+        } else if is_new_starting {
+            state.last_action = None;
+            state.last_spoken_doing_key = None;
+            state.last_doing_spoken_at = None;
+        }
+
+        let should_speak = match upd.phase {
+            TaskPhase::Starting => {
+                // Only speak Starting when we actually extracted a meaningful prompt/ticket or it's a fresh task.
+                let speak = upd.ticket.is_some() || upd.topic.is_some();
+                if speak {
+                    state.last_starting_spoken_at = Some(now);
+                }
+                speak
+            }
+            TaskPhase::HitSnag | TaskPhase::Finished | TaskPhase::Committed => true,
+            TaskPhase::Doing => {
+                let step_key = upd
+                    .action
+                    .as_ref()
+                    .map(|a| (a.category, a.target.clone()));
+                let step_changed = step_key.is_some() && step_key != state.last_spoken_doing_key;
+                let grace_ok = state
+                    .last_starting_spoken_at
+                    .is_none_or(|t| now.duration_since(t) >= STARTING_TO_DOING_GRACE);
+                let cooldown_ok = state
+                    .last_doing_spoken_at
+                    .is_none_or(|t| now.duration_since(t) >= DOING_STEP_COOLDOWN);
+                let should = step_changed && grace_ok && cooldown_ok;
+                if should {
+                    state.last_spoken_doing_key = step_key;
+                    state.last_doing_spoken_at = Some(now);
+                }
+                should
+            }
+        };
+
+        // Snapshot session fields before releasing mutable borrow
+        let snap_prompt_ticket = state.prompt_ticket.clone();
+        let snap_branch_ticket = state.branch_ticket.clone();
+        let snap_topic = state.topic.clone();
+        let snap_repo = state.repo_name.clone();
+        let snap_action = upd.action.clone().or_else(|| state.last_action.clone());
+
+        self.last_active_key = Some(key);
+        self.evict_excess_sessions();
+
+        let multi_session = self.active_session_count(now) >= 2;
+
+        // Ticket priority: Manual pin > Latest AI prompt > Git branch name
+        let ticket = self
+            .pinned_task
+            .as_ref()
+            .and_then(|p| p.ticket.clone())
+            .or(snap_prompt_ticket)
+            .or(snap_branch_ticket);
+
+        // Topic priority: Manual pin topic (when pinned) > Session prompt topic
+        let topic = self
+            .pinned_task
+            .as_ref()
+            .and_then(|p| p.topic.clone())
+            .or(snap_topic);
+
+        let ctx = TaskContext {
+            provider: upd.provider.clone(),
+            session_key: upd.session_key.clone(),
+            phase: upd.phase,
+            ticket,
+            topic,
+            action: snap_action,
+            snag: upd.snag.clone(),
+            commit_subject: upd.commit_subject.clone(),
+            repo_name: snap_repo,
+            app_name: app_display_name(&upd.provider).to_string(),
+            multi_session,
+        };
+
+        (ctx, should_speak)
+    }
+
+    /// Builds a `TaskContext` for a provider/session without mutating `Doing` cooldowns
+    /// (used for mood transitions or honest active-app fallback).
+    pub fn context_for_provider(
+        &self,
+        provider: &str,
+        session_key: Option<&str>,
+        phase: TaskPhase,
+        now: Instant,
+    ) -> TaskContext {
+        let key = session_map_key(provider, session_key);
+        let st = self
+            .sessions
+            .get(&key)
+            .or_else(|| {
+                self.sessions
+                    .values()
+                    .filter(|s| s.provider == provider)
+                    .max_by_key(|s| s.last_updated_at)
+            });
+
+        let ticket = self
+            .pinned_task
+            .as_ref()
+            .and_then(|p| p.ticket.clone())
+            .or_else(|| st.and_then(|s| s.prompt_ticket.clone()))
+            .or_else(|| st.and_then(|s| s.branch_ticket.clone()));
+
+        let topic = self
+            .pinned_task
+            .as_ref()
+            .and_then(|p| p.topic.clone())
+            .or_else(|| st.and_then(|s| s.topic.clone()));
+
+        TaskContext {
+            provider: provider.to_string(),
+            session_key: session_key.map(str::to_string),
+            phase,
+            ticket,
+            topic,
+            action: st.and_then(|s| s.last_action.clone()),
+            snag: None,
+            commit_subject: None,
+            repo_name: st.and_then(|s| s.repo_name.clone()),
+            app_name: app_display_name(provider).to_string(),
+            multi_session: self.active_session_count(now) >= 2,
+        }
+    }
+
+    /// Returns the number of distinct sessions active within `MULTI_SESSION_WINDOW`.
+    pub fn active_session_count(&self, now: Instant) -> usize {
+        self.sessions
+            .values()
+            .filter(|s| now.duration_since(s.last_updated_at) <= MULTI_SESSION_WINDOW)
+            .count()
+    }
+
+    /// Produces a compact active task line for the Hover Stats Card.
+    pub fn active_display(&self, now: Instant) -> Option<ActiveTaskDisplay> {
+        let recent_session = self
+            .last_active_key
+            .as_ref()
+            .and_then(|k| self.sessions.get(k))
+            .filter(|s| now.duration_since(s.last_updated_at) <= Duration::from_secs(900))
+            .or_else(|| {
+                self.sessions
+                    .values()
+                    .filter(|s| now.duration_since(s.last_updated_at) <= Duration::from_secs(900))
+                    .max_by_key(|s| s.last_updated_at)
+            });
+
+        if let Some(ref pin) = self.pinned_task {
+            let phase = recent_session.map(|s| s.phase).unwrap_or(TaskPhase::Doing);
+            let provider = recent_session
+                .map(|s| s.provider.clone())
+                .unwrap_or_else(|| "pinned".to_string());
+            return Some(ActiveTaskDisplay {
+                ticket: pin.ticket.clone(),
+                label: truncate_words(&pin.display_label(), 36),
+                phase,
+                provider,
+                is_pinned: true,
+            });
+        }
+
+        let st = recent_session?;
+        let ticket = st.prompt_ticket.clone().or_else(|| st.branch_ticket.clone());
+        let label = match (ticket.as_deref(), st.topic.as_deref(), st.last_action.as_ref()) {
+            (Some(tk), Some(tp), _) => format!("{tk}: {}", truncate_words(tp, 24)),
+            (Some(tk), None, Some(act)) => format!("{tk} - {}", act.short_phrase()),
+            (Some(tk), None, None) => tk.to_string(),
+            (None, Some(tp), _) => truncate_words(tp, 34),
+            (None, None, Some(act)) => capitalize_first(&act.short_phrase()),
+            (None, None, None) => st.repo_name.clone()?,
+        };
+
+        Some(ActiveTaskDisplay {
+            ticket,
+            label,
+            phase: st.phase,
+            provider: st.provider.clone(),
+            is_pinned: false,
+        })
+    }
+
+    fn resolve_git_cached(&mut self, hint: &Path, now: Instant) -> (Option<String>, Option<String>) {
+        let dir = if hint.is_dir() {
+            hint.to_path_buf()
+        } else {
+            hint.parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| hint.to_path_buf())
+        };
+        if let Some(cached) = self.git_cache.get(&dir)
+            && now.duration_since(cached.checked_at) < GIT_CACHE_TTL
+        {
+            return (cached.repo_name.clone(), cached.branch_ticket.clone());
+        }
+        let (repo_name, branch_name) = read_git_repo_and_branch(&dir);
+        let branch_ticket = branch_name
+            .as_deref()
+            .and_then(|b| extract_ticket_from_branch(b, self.custom_ticket_pattern.as_deref()));
+
+        if self.git_cache.len() > 64 {
+            self.git_cache.clear();
+        }
+        self.git_cache.insert(
+            dir,
+            CachedGitInfo {
+                repo_name: repo_name.clone(),
+                branch_ticket: branch_ticket.clone(),
+                checked_at: now,
+            },
+        );
+        (repo_name, branch_ticket)
+    }
+
+    fn evict_excess_sessions(&mut self) {
+        if self.sessions.len() <= MAX_TRACKED_SESSIONS {
+            return;
+        }
+        let mut items: Vec<(Instant, String)> = self
+            .sessions
+            .iter()
+            .map(|(k, v)| (v.last_updated_at, k.clone()))
+            .collect();
+        items.sort_by_key(|(ts, _)| *ts);
+        let to_drop = self.sessions.len().saturating_sub(MAX_TRACKED_SESSIONS);
+        for (_, k) in items.into_iter().take(to_drop) {
+            self.sessions.remove(&k);
+        }
+    }
+}
+
+fn session_map_key(provider: &str, session_key: Option<&str>) -> String {
+    session_key
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("provider:{provider}"))
+}
+
+// ============================================================================
+// Pure filesystem Git repo & branch resolver (zero subprocess spawns)
+// ============================================================================
+
+/// Walks up from `start_dir` to locate `.git/HEAD` (supporting both standard repos and worktrees)
+/// and returns `(repo_basename, branch_name)`.
+pub fn read_git_repo_and_branch(start_dir: &Path) -> (Option<String>, Option<String>) {
+    let mut cur = Some(start_dir);
+    let mut hops = 0usize;
+    while let Some(dir) = cur {
+        if hops > 12 {
+            break;
+        }
+        hops += 1;
+        let dot_git = dir.join(".git");
+        if dot_git.is_dir() {
+            let repo_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string);
+            let branch = read_head_branch(&dot_git.join("HEAD"));
+            return (repo_name, branch);
+        } else if dot_git.is_file() {
+            // Worktree or submodule: `.git` file contains `gitdir: <path>`
+            let repo_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string);
+            if let Ok(raw) = fs::read_to_string(&dot_git)
+                && let Some(rest) = raw.trim().strip_prefix("gitdir:")
+            {
+                let gitdir_raw = Path::new(rest.trim());
+                let gitdir = if gitdir_raw.is_absolute() {
+                    gitdir_raw.to_path_buf()
+                } else {
+                    dir.join(gitdir_raw)
+                };
+                let branch = read_head_branch(&gitdir.join("HEAD"));
+                return (repo_name, branch);
+            }
+            return (repo_name, None);
+        }
+        cur = dir.parent();
+    }
+    (None, None)
+}
+
+fn read_head_branch(head_path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(head_path).ok()?;
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("ref:") {
+        let r = rest.trim();
+        let branch = r.strip_prefix("refs/heads/").unwrap_or(r);
+        if !branch.is_empty() {
+            return Some(branch.to_string());
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Secret Redaction (never let tokens/keys/passwords leak into bubbles or IPC)
+// ============================================================================
+
+const SECRET_PREFIXES: &[&str] = &[
+    "sk-",
+    "sk_live_",
+    "sk_test_",
+    "rk_live_",
+    "rk_test_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "AIza",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxs-",
+    "AKIA",
+    "ASIA",
+    "glpat-",
+    "npm_",
+    "pypi-",
+    "hf_",
+];
+
+const SENSITIVE_KV_KEYS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "api_key",
+    "apikey",
+    "access_token",
+    "auth_token",
+    "refresh_token",
+    "private_key",
+    "client_secret",
+    "token",
+];
+
+/// Removes or masks API keys, JWTs, bearer tokens, and `key=secret` assignments so sensitive
+/// values never leak into speech bubbles or runtime IPC files.
+pub fn redact_secrets(input: &str) -> String {
+    let mut out = Vec::new();
+    let mut redact_next = false;
+
+    for raw_tok in input.split_whitespace() {
+        let lower = raw_tok.to_ascii_lowercase();
+        if redact_next {
+            redact_next = false;
+            out.push("[redacted]".to_string());
+            continue;
+        }
+
+        if lower == "bearer" || lower == "basic" || lower == "authorization:" {
+            out.push(raw_tok.to_string());
+            redact_next = true;
+            continue;
+        }
+
+        // Check `key=val` or `key:val`
+        if let Some(sep_idx) = raw_tok.find(['=', ':']) {
+            let lhs = raw_tok[..sep_idx]
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .to_ascii_lowercase();
+            let rhs = &raw_tok[sep_idx + 1..];
+            if !rhs.is_empty()
+                && SENSITIVE_KV_KEYS
+                    .iter()
+                    .any(|k| lhs == *k || lhs.ends_with(&format!("_{k}")))
+            {
+                let sep = &raw_tok[sep_idx..=sep_idx];
+                out.push(format!("{}{sep}[redacted]", &raw_tok[..sep_idx]));
+                continue;
+            }
+        }
+
+        let stripped = raw_tok.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
+        });
+
+        if is_secret_token(stripped) {
+            out.push("[redacted]".to_string());
+        } else {
+            out.push(raw_tok.to_string());
+        }
+    }
+
+    out.join(" ")
+}
+
+fn is_secret_token(tok: &str) -> bool {
+    if tok.len() < 12 {
+        return false;
+    }
+    if SECRET_PREFIXES.iter().any(|p| tok.starts_with(p)) {
+        return true;
+    }
+    // JWT (`eyJ... . ... . ...`)
+    if tok.starts_with("eyJ") && tok.matches('.').count() >= 2 && tok.len() >= 24 {
+        return true;
+    }
+    // Long high-entropy opaque token (avoid stripping file paths or URLs)
+    if tok.len() >= 32
+        && !tok.contains('/')
+        && !tok.contains('\\')
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'='))
+    {
+        let has_upper = tok.bytes().any(|b| b.is_ascii_uppercase());
+        let has_lower = tok.bytes().any(|b| b.is_ascii_lowercase());
+        let has_digit = tok.bytes().any(|b| b.is_ascii_digit());
+        if (has_upper as u8 + has_lower as u8 + has_digit as u8) >= 2 && !tok.contains("--") {
+            return true;
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Ticket Number Extractor (Jira/Linear, GitHub/GitLab, Azure, Shortcut, Custom)
+// ============================================================================
+
+const FALSE_POSITIVE_TICKET_PREFIXES: &[&str] = &[
+    "UTF", "ISO", "HTTP", "HTTPS", "TLS", "SSL", "SHA", "MD", "AES", "RSA", "ED", "HMAC", "JWT",
+    "X", "ARM", "AMD", "GPT", "O", "CLAUDE", "GEMINI", "LLAMA", "NODE", "RUST", "PY", "PYTHON",
+    "GO", "ES", "CSS", "HTML", "XML", "JSON", "IP", "IPV", "BASE", "GEN", "V", "VER", "E", "L",
+    "H", "P", "B", "RC", "BETA", "ALPHA", "EC", "PKCS", "X509", "ASCII", "ANSI", "WIN", "MAC",
+    "OS", "API", "SDK", "CLI", "UI", "UX", "DB", "SQL", "RFC",
+];
+
+const BRANCH_NON_TICKET_PREFIXES: &[&str] = &[
+    "FEAT", "FEATURE", "FIX", "BUGFIX", "HOTFIX", "CHORE", "DOCS", "DOC", "REFACTOR", "TEST",
+    "TESTS", "CI", "BUILD", "PERF", "STYLE", "RELEASE", "WIP", "DEV", "MAIN", "MASTER", "HEAD",
+    "ORIGIN", "MERGE", "REVERT", "PATCH", "MINOR", "MAJOR",
+];
+
+/// Extracts the first recognizable ticket ID from free text (prompts, commit subjects, pinned tasks).
+pub fn extract_ticket(text: &str, custom_pattern: Option<&str>) -> Option<String> {
+    if let Some(pat) = custom_pattern
+        && !pat.trim().is_empty()
+        && let Some(matched) = match_custom_ticket(text, pat)
+    {
+        return Some(matched);
+    }
+
+    // 1. Jira/Linear/YouTrack uppercase `PROJ-123`
+    if let Some(tk) = find_dash_ticket(text, false) {
+        return Some(tk);
+    }
+
+    // 2. Azure DevOps `AB#1234`
+    if let Some(tk) = find_azure_ticket(text) {
+        return Some(tk);
+    }
+
+    // 3. Shortcut `sc-1234`
+    if let Some(tk) = find_shortcut_ticket(text) {
+        return Some(tk);
+    }
+
+    // 4. GitHub / GitLab `PR #45`, `GH-123`, `issue #123`, standalone `#123`
+    find_hash_or_pr_ticket(text)
+}
+
+/// Extracts a ticket ID from a Git branch name (e.g. `feat/proj-123-fix-oauth`, `fix/issue-42`).
+pub fn extract_ticket_from_branch(branch: &str, custom_pattern: Option<&str>) -> Option<String> {
+    if let Some(pat) = custom_pattern
+        && !pat.trim().is_empty()
+        && let Some(matched) = match_custom_ticket(branch, pat)
+    {
+        return Some(matched);
+    }
+
+    // Case-insensitive KEY-123 in branch names -> normalized to uppercase `PROJ-123`
+    if let Some(tk) = find_dash_ticket(branch, true) {
+        return Some(tk);
+    }
+    if let Some(tk) = find_azure_ticket(branch) {
+        return Some(tk);
+    }
+    if let Some(tk) = find_shortcut_ticket(branch) {
+        return Some(tk);
+    }
+
+    // Branch patterns like `fix/issue-42-auth`, `feat/gh-99-foo`, `pr-12-refactor`
+    let lower = branch.to_ascii_lowercase();
+    for seg in lower.split(['/', '_', ' ']) {
+        for (pfx, out_fmt) in [
+            ("gh-", "GH-"),
+            ("pr-", "PR #"),
+            ("issue-", "#"),
+            ("ticket-", "#"),
+        ] {
+            if let Some(rest) = seg.strip_prefix(pfx) {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() && digits.len() <= 7 {
+                    let after = &rest[digits.len()..];
+                    if after.is_empty() || after.starts_with('-') {
+                        return Some(format!("{out_fmt}{digits}"));
+                    }
+                }
+            }
+        }
+    }
+
+    find_hash_or_pr_ticket(branch)
+}
+
+fn find_dash_ticket(text: &str, case_insensitive: bool) -> Option<String> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        let starts_ok = i == 0 || !is_word_byte(bytes[i - 1]);
+        let is_start_alpha = if case_insensitive {
+            bytes[i].is_ascii_alphabetic()
+        } else {
+            bytes[i].is_ascii_uppercase()
+        };
+
+        if starts_ok && is_start_alpha {
+            let mut j = i + 1;
+            while j < len
+                && j - i < 10
+                && (if case_insensitive {
+                    bytes[j].is_ascii_alphanumeric()
+                } else {
+                    bytes[j].is_ascii_uppercase() || bytes[j].is_ascii_digit()
+                })
+            {
+                j += 1;
+            }
+            let prefix_len = j - i;
+            if prefix_len >= 2 && j < len && bytes[j] == b'-' {
+                let d_start = j + 1;
+                let mut d_end = d_start;
+                while d_end < len && bytes[d_end].is_ascii_digit() {
+                    d_end += 1;
+                }
+                let d_len = d_end - d_start;
+                let ends_ok = d_end == len || !is_word_byte(bytes[d_end]);
+                if (1..=7).contains(&d_len) && ends_ok {
+                    let prefix_upper = text[i..j].to_ascii_uppercase();
+                    let is_gh = prefix_upper == "GH";
+                    let is_sc = prefix_upper == "SC";
+                    let blocked = FALSE_POSITIVE_TICKET_PREFIXES.contains(&prefix_upper.as_str())
+                        || (case_insensitive
+                            && BRANCH_NON_TICKET_PREFIXES.contains(&prefix_upper.as_str()))
+                        || (case_insensitive
+                            && matches!(prefix_upper.as_str(), "ISSUE" | "TICKET" | "PR"));
+                    if !blocked || is_gh {
+                        let digits = &text[d_start..d_end];
+                        if is_sc {
+                            return Some(format!("sc-{digits}"));
+                        }
+                        return Some(format!("{prefix_upper}-{digits}"));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_azure_ticket(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    for i in 0..len.saturating_sub(3) {
+        if i > 0 && is_word_byte(bytes[i - 1]) {
+            continue;
+        }
+        if bytes[i].eq_ignore_ascii_case(&b'a')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'b')
+            && bytes[i + 2] == b'#'
+        {
+            let mut j = i + 3;
+            while j < len && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let d_len = j - (i + 3);
+            if (1..=7).contains(&d_len) && (j == len || !is_word_byte(bytes[j])) {
+                return Some(format!("AB#{}", &text[i + 3..j]));
+            }
+        }
+    }
+    None
+}
+
+fn find_shortcut_ticket(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    for i in 0..len.saturating_sub(3) {
+        if i > 0 && is_word_byte(bytes[i - 1]) {
+            continue;
+        }
+        if bytes[i].eq_ignore_ascii_case(&b's')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'c')
+            && bytes[i + 2] == b'-'
+        {
+            let mut j = i + 3;
+            while j < len && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            let d_len = j - (i + 3);
+            if (1..=7).contains(&d_len) && (j == len || !is_word_byte(bytes[j])) {
+                return Some(format!("sc-{}", &text[i + 3..j]));
+            }
+        }
+    }
+    None
+}
+
+fn find_hash_or_pr_ticket(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+
+    // First look for explicit `PR #123` / `PR#123`
+    for i in 0..len.saturating_sub(3) {
+        if i > 0 && is_word_byte(bytes[i - 1]) {
+            continue;
+        }
+        if bytes[i].eq_ignore_ascii_case(&b'p') && bytes[i + 1].eq_ignore_ascii_case(&b'r') {
+            let mut k = i + 2;
+            if k < len && bytes[k] == b' ' {
+                k += 1;
+            }
+            if k < len && bytes[k] == b'#' {
+                let d_start = k + 1;
+                let mut d_end = d_start;
+                while d_end < len && bytes[d_end].is_ascii_digit() {
+                    d_end += 1;
+                }
+                let d_len = d_end - d_start;
+                if (1..=7).contains(&d_len) && (d_end == len || !is_word_byte(bytes[d_end])) {
+                    return Some(format!("PR #{}", &text[d_start..d_end]));
+                }
+            }
+        }
+    }
+
+    // Standalone `#123` (exclude hex colors like `#123abc`, line refs `#L10`, and `foo#123`)
+    for i in 0..len.saturating_sub(1) {
+        if bytes[i] != b'#' {
+            continue;
+        }
+        if i > 0 && (is_word_byte(bytes[i - 1]) || bytes[i - 1] == b'#') {
+            continue;
+        }
+        let d_start = i + 1;
+        let mut d_end = d_start;
+        while d_end < len && bytes[d_end].is_ascii_digit() {
+            d_end += 1;
+        }
+        let d_len = d_end - d_start;
+        if !(1..=7).contains(&d_len) {
+            continue;
+        }
+        if d_end < len && is_word_byte(bytes[d_end]) {
+            continue;
+        }
+        // Avoid single-digit `#1` / `#0` unless explicitly prefixed with issue/ticket/fix/close
+        if d_len == 1 {
+            let prev_slice = text[..i].trim_end().to_ascii_lowercase();
+            let explicit = ["issue", "ticket", "pr", "bug", "fix", "fixes", "close", "closes"]
+                .iter()
+                .any(|w| prev_slice.ends_with(w));
+            if !explicit {
+                continue;
+            }
+        }
+        return Some(format!("#{}", &text[d_start..d_end]));
+    }
+    None
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+// ============================================================================
+// Lightweight, bounded zero-dependency custom ticket regex matcher
+// Supports: (?i), literals, ., \d/\D/\w/\W/\s/\S/\b, [...]/[^...], *, +, ?, {m,n}, (...), |
+// ============================================================================
+
+#[derive(Debug, Clone)]
+enum RxAtom {
+    Any,
+    Literal(char),
+    Digit(bool),
+    Word(bool),
+    Space(bool),
+    WordBoundary,
+    Class { negated: bool, ranges: Vec<(char, char)> },
+    Group(Vec<Vec<RxNode>>),
+}
+
+#[derive(Debug, Clone)]
+struct RxNode {
+    atom: RxAtom,
+    min: usize,
+    max: Option<usize>,
+}
+
+/// Validates whether a user-supplied custom ticket pattern can be compiled cleanly.
+pub fn is_valid_custom_ticket_pattern(pattern: &str) -> bool {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return false;
+    }
+    let body = trimmed.strip_prefix("(?i)").unwrap_or(trimmed);
+    let chars: Vec<char> = body.chars().collect();
+    let mut pos = 0usize;
+    parse_rx_branches(&chars, &mut pos, false).is_ok() && pos == chars.len()
+}
+
+/// Matches a user-supplied custom ticket regex anywhere inside `text` with a strict step budget.
+pub fn match_custom_ticket(text: &str, pattern: &str) -> Option<String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return None;
+    }
+    let (case_insensitive, body) = match trimmed.strip_prefix("(?i)") {
+        Some(rest) => (true, rest),
+        None => (false, trimmed),
+    };
+    let rx_chars: Vec<char> = body.chars().collect();
+    let mut pos = 0usize;
+    let branches = parse_rx_branches(&rx_chars, &mut pos, false).ok()?;
+    if pos != rx_chars.len() {
+        return None;
+    }
+
+    let hay: Vec<char> = text.chars().collect();
+    let mut steps = 0usize;
+    const MAX_STEPS: usize = 8_000;
+
+    for start in 0..hay.len() {
+        if steps >= MAX_STEPS {
+            break;
+        }
+        if let Some(end) = match_rx_branches(&branches, &hay, start, case_insensitive, &mut steps, MAX_STEPS)
+            && end > start
+            && end - start <= 32
+        {
+            let matched: String = hay[start..end].iter().collect();
+            let clean = matched.trim().to_string();
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn parse_rx_branches(chars: &[char], pos: &mut usize, in_group: bool) -> Result<Vec<Vec<RxNode>>, ()> {
+    let mut branches = Vec::new();
+    loop {
+        let mut seq = Vec::new();
+        while *pos < chars.len() {
+            let c = chars[*pos];
+            if c == '|' {
+                *pos += 1;
+                break;
+            }
+            if c == ')' {
+                if in_group {
+                    break;
+                } else {
+                    return Err(());
+                }
+            }
+            let atom = match c {
+                '.' => {
+                    *pos += 1;
+                    RxAtom::Any
+                }
+                '\\' => {
+                    *pos += 1;
+                    let esc = *chars.get(*pos).ok_or(())?;
+                    *pos += 1;
+                    match esc {
+                        'd' => RxAtom::Digit(false),
+                        'D' => RxAtom::Digit(true),
+                        'w' => RxAtom::Word(false),
+                        'W' => RxAtom::Word(true),
+                        's' => RxAtom::Space(false),
+                        'S' => RxAtom::Space(true),
+                        'b' => RxAtom::WordBoundary,
+                        other => RxAtom::Literal(other),
+                    }
+                }
+                '[' => {
+                    *pos += 1;
+                    let negated = if chars.get(*pos) == Some(&'^') {
+                        *pos += 1;
+                        true
+                    } else {
+                        false
+                    };
+                    let mut ranges = Vec::new();
+                    let mut closed = false;
+                    while *pos < chars.len() {
+                        if chars[*pos] == ']' {
+                            *pos += 1;
+                            closed = true;
+                            break;
+                        }
+                        let ch = if chars[*pos] == '\\' {
+                            *pos += 1;
+                            *chars.get(*pos).ok_or(())?
+                        } else {
+                            chars[*pos]
+                        };
+                        *pos += 1;
+                        if chars.get(*pos) == Some(&'-') && chars.get(*pos + 1).is_some_and(|&n| n != ']') {
+                            *pos += 1;
+                            let end_ch = if chars[*pos] == '\\' {
+                                *pos += 1;
+                                *chars.get(*pos).ok_or(())?
+                            } else {
+                                chars[*pos]
+                            };
+                            *pos += 1;
+                            ranges.push((ch, end_ch));
+                        } else {
+                            ranges.push((ch, ch));
+                        }
+                    }
+                    if !closed {
+                        return Err(());
+                    }
+                    RxAtom::Class { negated, ranges }
+                }
+                '(' => {
+                    *pos += 1;
+                    if chars.get(*pos) == Some(&'?') && chars.get(*pos + 1) == Some(&':') {
+                        *pos += 2;
+                    }
+                    let inner = parse_rx_branches(chars, pos, true)?;
+                    if chars.get(*pos) != Some(&')') {
+                        return Err(());
+                    }
+                    *pos += 1;
+                    RxAtom::Group(inner)
+                }
+                '*' | '+' | '?' | '{' => return Err(()),
+                other => {
+                    *pos += 1;
+                    RxAtom::Literal(other)
+                }
+            };
+
+            let (min, max) = match chars.get(*pos) {
+                Some('*') => {
+                    *pos += 1;
+                    (0, Some(32))
+                }
+                Some('+') => {
+                    *pos += 1;
+                    (1, Some(32))
+                }
+                Some('?') => {
+                    *pos += 1;
+                    (0, Some(1))
+                }
+                Some('{') => parse_rx_brace_quantifier(chars, pos)?,
+                _ => (1, Some(1)),
+            };
+
+            seq.push(RxNode { atom, min, max });
+        }
+        branches.push(seq);
+        if *pos >= chars.len() || (in_group && chars[*pos] == ')') {
+            break;
+        }
+    }
+    Ok(branches)
+}
+
+fn parse_rx_brace_quantifier(chars: &[char], pos: &mut usize) -> Result<(usize, Option<usize>), ()> {
+    *pos += 1; // skip '{'
+    let mut n1 = String::new();
+    while *pos < chars.len() && chars[*pos].is_ascii_digit() {
+        n1.push(chars[*pos]);
+        *pos += 1;
+    }
+    let min: usize = n1.parse().map_err(|_| ())?;
+    if chars.get(*pos) == Some(&'}') {
+        *pos += 1;
+        return Ok((min.min(32), Some(min.min(32))));
+    }
+    if chars.get(*pos) != Some(&',') {
+        return Err(());
+    }
+    *pos += 1;
+    if chars.get(*pos) == Some(&'}') {
+        *pos += 1;
+        return Ok((min.min(32), Some(32)));
+    }
+    let mut n2 = String::new();
+    while *pos < chars.len() && chars[*pos].is_ascii_digit() {
+        n2.push(chars[*pos]);
+        *pos += 1;
+    }
+    if chars.get(*pos) != Some(&'}') {
+        return Err(());
+    }
+    *pos += 1;
+    let max: usize = n2.parse().map_err(|_| ())?;
+    if max < min {
+        return Err(());
+    }
+    Ok((min.min(32), Some(max.min(32))))
+}
+
+fn match_rx_branches(
+    branches: &[Vec<RxNode>],
+    hay: &[char],
+    start: usize,
+    ci: bool,
+    steps: &mut usize,
+    max_steps: usize,
+) -> Option<usize> {
+    for seq in branches {
+        if let Some(end) = match_rx_seq(seq, 0, hay, start, ci, steps, max_steps) {
+            return Some(end);
+        }
+        if *steps >= max_steps {
+            return None;
+        }
+    }
+    None
+}
+
+fn match_rx_seq(
+    seq: &[RxNode],
+    idx: usize,
+    hay: &[char],
+    pos: usize,
+    ci: bool,
+    steps: &mut usize,
+    max_steps: usize,
+) -> Option<usize> {
+    if *steps >= max_steps {
+        return None;
+    }
+    *steps += 1;
+    if idx >= seq.len() {
+        return Some(pos);
+    }
+    let node = &seq[idx];
+    let limit = node.max.unwrap_or(32);
+
+    if matches!(node.atom, RxAtom::WordBoundary) {
+        let before = pos > 0 && is_rx_word(hay[pos - 1]);
+        let after = pos < hay.len() && is_rx_word(hay[pos]);
+        if before != after {
+            return match_rx_seq(seq, idx + 1, hay, pos, ci, steps, max_steps);
+        }
+        return None;
+    }
+
+    // Collect valid repetition end offsets greedily, then backtrack from longest to shortest
+    let mut positions = vec![pos];
+    let mut cur = pos;
+    for _ in 0..limit {
+        let next = match_rx_atom(&node.atom, hay, cur, ci, steps, max_steps);
+        match next {
+            Some(n) if n > cur => {
+                positions.push(n);
+                cur = n;
+            }
+            _ => break,
+        }
+    }
+
+    for count in (node.min..positions.len()).rev() {
+        if let Some(end) = match_rx_seq(seq, idx + 1, hay, positions[count], ci, steps, max_steps) {
+            return Some(end);
+        }
+    }
+    None
+}
+
+fn match_rx_atom(
+    atom: &RxAtom,
+    hay: &[char],
+    pos: usize,
+    ci: bool,
+    steps: &mut usize,
+    max_steps: usize,
+) -> Option<usize> {
+    match atom {
+        RxAtom::Group(branches) => match_rx_branches(branches, hay, pos, ci, steps, max_steps),
+        RxAtom::WordBoundary => Some(pos),
+        _ => {
+            let ch = *hay.get(pos)?;
+            let matched = match atom {
+                RxAtom::Any => ch != '\n',
+                RxAtom::Literal(lit) => {
+                    if ci {
+                        ch.eq_ignore_ascii_case(lit)
+                    } else {
+                        ch == *lit
+                    }
+                }
+                RxAtom::Digit(neg) => ch.is_ascii_digit() ^ *neg,
+                RxAtom::Word(neg) => is_rx_word(ch) ^ *neg,
+                RxAtom::Space(neg) => ch.is_whitespace() ^ *neg,
+                RxAtom::Class { negated, ranges } => {
+                    let hit = ranges.iter().any(|&(lo, hi)| {
+                        if ci {
+                            let c = ch.to_ascii_lowercase();
+                            c >= lo.to_ascii_lowercase() && c <= hi.to_ascii_lowercase()
+                        } else {
+                            ch >= lo && ch <= hi
+                        }
+                    });
+                    hit ^ *negated
+                }
+                RxAtom::Group(_) | RxAtom::WordBoundary => unreachable!(),
+            };
+            if matched { Some(pos + 1) } else { None }
+        }
+    }
+}
+
+fn is_rx_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+// ============================================================================
+// Topic Sanitization & Extraction
+// ============================================================================
+
+const TRIVIAL_PROMPTS: &[&str] = &[
+    "yes",
+    "yeah",
+    "yep",
+    "yup",
+    "ok",
+    "okay",
+    "sure",
+    "thanks",
+    "thank you",
+    "thx",
+    "continue",
+    "go ahead",
+    "proceed",
+    "do it",
+    "implement",
+    "implement please",
+    "please implement",
+    "sounds good",
+    "looks good",
+    "lgtm",
+    "approved",
+    "approve",
+    "no",
+    "nope",
+    "stop",
+    "cancel",
+    "retry",
+    "try again",
+    "done",
+];
+
+const FILLER_PREFIXES: &[&str] = &[
+    "please ",
+    "can you please ",
+    "could you please ",
+    "would you please ",
+    "can you ",
+    "could you ",
+    "would you ",
+    "help me ",
+    "i want to ",
+    "i need to ",
+    "we need to ",
+    "let's ",
+    "lets ",
+    "go ahead and ",
+    "hey, ",
+    "hey ",
+    "hi, ",
+    "hi ",
+    "hello, ",
+    "hello ",
+    "just ",
+];
+
+/// Strips Antigravity / system prompt wrappers (`<USER_REQUEST>`, `<ADDITIONAL_METADATA>`, slash commands).
+pub fn unwrap_user_prompt(raw: &str) -> String {
+    let mut s = raw.to_string();
+    if let Some(start) = s.find("<USER_REQUEST>") {
+        let after = &s[start + "<USER_REQUEST>".len()..];
+        if let Some(end) = after.find("</USER_REQUEST>") {
+            s = after[..end].to_string();
+        } else {
+            s = after.to_string();
+        }
+    } else {
+        for tag in ["<ADDITIONAL_METADATA>", "<USER_SETTINGS_CHANGE>", "<system-reminder>"] {
+            if let Some(idx) = s.find(tag) {
+                s.truncate(idx);
+            }
+        }
+    }
+    let mut trimmed = s.trim();
+    // Strip leading slash command token (e.g. `/grill-me`, `/plan`, `/boost`)
+    while let Some(rest) = trimmed.strip_prefix('/') {
+        let cmd_end = rest
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(rest.len());
+        let cmd = &rest[..cmd_end];
+        if !cmd.is_empty()
+            && cmd
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            trimmed = rest[cmd_end..].trim_start();
+        } else {
+            break;
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Extracts a concise, redacted goal/topic phrase from a raw user prompt, returning `None` for
+/// trivial confirmations ("yes", "implement please", "ok") so the prior task context is retained.
+pub fn extract_topic(raw_prompt: &str, extracted_ticket: Option<&str>) -> Option<String> {
+    let unwrapped = unwrap_user_prompt(raw_prompt);
+    let lower_full = unwrapped
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | ':' | ';'))
+        .to_ascii_lowercase();
+    if lower_full.is_empty() || TRIVIAL_PROMPTS.contains(&lower_full.as_str()) {
+        return None;
+    }
+    extract_topic_inner(&unwrapped, extracted_ticket, false)
+}
+
+/// Variant used for explicit manual `poke task` pins where even short labels are accepted.
+pub fn extract_topic_allow_short(raw: &str, extracted_ticket: Option<&str>) -> Option<String> {
+    extract_topic_inner(raw, extracted_ticket, true)
+}
+
+fn extract_topic_inner(
+    unwrapped: &str,
+    extracted_ticket: Option<&str>,
+    allow_short: bool,
+) -> Option<String> {
+    let redacted = redact_secrets(unwrapped);
+
+    // Take first non-empty line, then first clause before sentence terminator
+    let first_line = redacted
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?
+        .to_string();
+
+    let mut s = first_line;
+    for end_pat in [". ", "? ", "! "] {
+        if let Some(idx) = s.find(end_pat)
+            && idx >= 8
+        {
+            s.truncate(idx);
+            break;
+        }
+    }
+
+    // Remove the already-extracted ticket token so we don't repeat `"PROJ-123: PROJ-123 ..."`
+    if let Some(tk) = extracted_ticket {
+        s = strip_ticket_occurrence(&s, tk);
+    }
+
+    // Strip polite filler prefixes
+    let mut cleaned = s.trim().to_string();
+    loop {
+        let lower = cleaned.to_ascii_lowercase();
+        let mut stripped = false;
+        for pfx in FILLER_PREFIXES {
+            if lower.starts_with(pfx) {
+                cleaned = cleaned[pfx.len()..].trim_start().to_string();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    // Collapse whitespace, strip decorative quotes/markdown/trailing punctuation
+    let collapsed: String = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ':' | '-' | ';' | ',' | '.' | '!' | '?'))
+        .trim()
+        .to_string();
+
+    let lower_clean = collapsed.to_ascii_lowercase();
+    if collapsed.is_empty()
+        || (!allow_short && (collapsed.len() < 4 || TRIVIAL_PROMPTS.contains(&lower_clean.as_str())))
+    {
+        return None;
+    }
+
+    // Keep strictly printable ASCII + clean length so it never spills bubbles or breaks egui glyphs
+    let safe: String = collapsed
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .collect();
+    let trimmed = safe.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_words(trimmed, 40))
+}
+
+fn strip_ticket_occurrence(text: &str, ticket: &str) -> String {
+    let lower_text = text.to_ascii_lowercase();
+    let lower_tk = ticket.to_ascii_lowercase();
+    let Some(idx) = lower_text.find(&lower_tk) else {
+        return text.to_string();
+    };
+    let before = text[..idx].trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '[' | '(' | ':' | '-' | '/')
+    });
+    let after = text[idx + ticket.len()..].trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ']' | ')' | ':' | '-' | ',' | '.')
+    });
+
+    // Also strip dangling prepositions right before the ticket like "work on PROJ-123"
+    let before_clean = before
+        .strip_suffix(" on")
+        .or_else(|| before.strip_suffix(" for"))
+        .or_else(|| before.strip_suffix(" ticket"))
+        .or_else(|| before.strip_suffix(" issue"))
+        .unwrap_or(before)
+        .trim();
+
+    if before_clean.is_empty() {
+        after.to_string()
+    } else if after.is_empty() {
+        before_clean.to_string()
+    } else {
+        format!("{before_clean} {after}")
+    }
+}
+
+/// Sanitizes a Git commit subject (redacting secrets, stripping duplicate ticket, keeping concise).
+pub fn sanitize_commit_subject(raw: &str, ticket: Option<&str>) -> Option<String> {
+    let redacted = redact_secrets(raw);
+    let line = redacted.lines().next().unwrap_or("").trim();
+    if line.is_empty() {
+        return None;
+    }
+    let body = match ticket {
+        Some(tk) => {
+            let stripped = strip_ticket_occurrence(line, tk);
+            if stripped.trim().is_empty() {
+                line.to_string()
+            } else {
+                stripped
+            }
+        }
+        None => line.to_string(),
+    };
+    let safe: String = body
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .collect();
+    let clean = safe.trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(truncate_words(clean, 44))
+    }
+}
+
+// ============================================================================
+// Tool Call & Snag Classification
+// ============================================================================
+
+/// Categorizes an AI tool call and extracts a privacy-safe short target (filename basename or
+/// short command label) plus an optional `cwd_hint` for `.git/HEAD` resolution.
+pub fn classify_tool_call(
+    tool_name: &str,
+    args: Option<&Value>,
+    summary_hint: Option<&str>,
+) -> (ToolAction, Option<PathBuf>) {
+    let name_lower = tool_name.to_ascii_lowercase();
+    let cwd_hint = args.and_then(extract_path_hint_from_value);
+    let file_target = args.and_then(extract_file_basename_from_value);
+
+    // 1. Editing / writing tools
+    if matches!(
+        name_lower.as_str(),
+        "edit"
+            | "edit_file"
+            | "write"
+            | "write_file"
+            | "write_to_file"
+            | "multiedit"
+            | "multi_replace_file_content"
+            | "replace_file_content"
+            | "notebookedit"
+            | "apply_patch"
+            | "str_replace_editor"
+            | "create_file"
+    ) || name_lower.contains("edit")
+        || name_lower.contains("write")
+        || name_lower.contains("patch")
+    {
+        return (
+            ToolAction {
+                category: ToolCategory::Editing,
+                target: file_target,
+            },
+            cwd_hint,
+        );
+    }
+
+    // 2. Reading tools
+    if matches!(
+        name_lower.as_str(),
+        "read"
+            | "read_file"
+            | "view_file"
+            | "view_file_outline"
+            | "view_code_item"
+            | "read_resource"
+    ) || name_lower.starts_with("read_")
+        || name_lower.starts_with("view_")
+    {
+        return (
+            ToolAction {
+                category: ToolCategory::Reading,
+                target: file_target,
+            },
+            cwd_hint,
+        );
+    }
+
+    // 3. Search / discovery tools
+    if matches!(
+        name_lower.as_str(),
+        "grep"
+            | "glob"
+            | "ls"
+            | "grep_search"
+            | "find_by_name"
+            | "list_dir"
+            | "ripgrep"
+            | "search_files"
+            | "find_files"
+    ) || name_lower.contains("grep")
+        || name_lower.contains("glob")
+        || name_lower.contains("find_by")
+        || name_lower.contains("list_dir")
+    {
+        return (
+            ToolAction {
+                category: ToolCategory::Searching,
+                target: file_target,
+            },
+            cwd_hint,
+        );
+    }
+
+    // 4. Web / browser tools
+    if name_lower.contains("web")
+        || name_lower.contains("browser")
+        || name_lower.contains("fetch")
+        || name_lower.contains("search_web")
+        || name_lower.contains("read_url")
+    {
+        return (
+            ToolAction {
+                category: ToolCategory::Web,
+                target: None,
+            },
+            cwd_hint,
+        );
+    }
+
+    // 5. Shell / command execution tools
+    if matches!(
+        name_lower.as_str(),
+        "bash"
+            | "shell"
+            | "shell_command"
+            | "run_command"
+            | "exec_command"
+            | "terminal"
+            | "run_shell_command"
+            | "execute"
+    ) || name_lower.contains("command")
+        || name_lower.contains("shell")
+        || name_lower.contains("bash")
+    {
+        let cmd_str = args.and_then(extract_command_from_value);
+        let action = classify_shell_command(cmd_str.as_deref(), summary_hint);
+        return (action, cwd_hint);
+    }
+
+    (
+        ToolAction {
+            category: ToolCategory::Other,
+            target: file_target,
+        },
+        cwd_hint,
+    )
+}
+
+fn classify_shell_command(cmd_opt: Option<&str>, summary_hint: Option<&str>) -> ToolAction {
+    let cmd_raw = cmd_opt.unwrap_or("").trim().trim_matches('"');
+    let lower = cmd_raw.to_ascii_lowercase();
+
+    // Testing & typechecking / linting
+    if lower.contains("cargo test")
+        || lower.contains("pytest")
+        || lower.contains("npm test")
+        || lower.contains("pnpm test")
+        || lower.contains("yarn test")
+        || lower.contains("bun test")
+        || lower.contains("vitest")
+        || lower.contains("jest")
+        || lower.contains("go test")
+        || lower.contains("rspec")
+        || lower.contains("unittest")
+        || lower.contains("mocha")
+        || lower.contains("mvn test")
+        || lower.contains("gradle test")
+        || lower.contains("cargo clippy")
+        || lower.contains("cargo check")
+        || lower.contains("eslint")
+        || lower.contains("mypy")
+        || lower.contains("ruff")
+    {
+        let target = if lower.contains("cargo test") {
+            Some("cargo test".to_string())
+        } else if lower.contains("cargo clippy") {
+            Some("clippy".to_string())
+        } else if lower.contains("cargo check") {
+            Some("cargo check".to_string())
+        } else if lower.contains("pytest") {
+            Some("pytest".to_string())
+        } else if lower.contains("vitest") {
+            Some("vitest".to_string())
+        } else if lower.contains("jest") {
+            Some("jest".to_string())
+        } else if lower.contains("go test") {
+            Some("go test".to_string())
+        } else {
+            None
+        };
+        return ToolAction {
+            category: ToolCategory::Testing,
+            target,
+        };
+    }
+
+    // Building / compiling
+    if lower.contains("cargo build")
+        || lower.contains("npm run build")
+        || lower.contains("pnpm build")
+        || lower.contains("yarn build")
+        || lower.contains("vite build")
+        || lower.contains("next build")
+        || lower.contains("docker build")
+        || lower.starts_with("tsc")
+        || lower.contains(" tsc")
+        || lower.starts_with("make ")
+        || lower == "make"
+        || lower.contains("cmake")
+        || lower.contains("gradle build")
+        || lower.contains("mvn package")
+    {
+        return ToolAction {
+            category: ToolCategory::Building,
+            target: None,
+        };
+    }
+
+    // Git commands
+    if lower.starts_with("git ") || lower.contains("&& git ") || lower.contains("; git ") {
+        let sub = lower
+            .split("git ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .filter(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .map(|s| format!("git {s}"));
+        return ToolAction {
+            category: ToolCategory::Git,
+            target: sub,
+        };
+    }
+
+    // Code search commands
+    if lower.starts_with("rg ")
+        || lower.starts_with("grep ")
+        || lower.starts_with("find ")
+        || lower.starts_with("fd ")
+    {
+        return ToolAction {
+            category: ToolCategory::Searching,
+            target: None,
+        };
+    }
+
+    let hint_target = summary_hint
+        .map(redact_secrets)
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty() && s.len() <= 28)
+        .map(|s| s.to_ascii_lowercase());
+
+    ToolAction {
+        category: ToolCategory::Running,
+        target: hint_target,
+    }
+}
+
+/// Classifies a tool/command error message into a concise snag label.
+pub fn classify_snag(output: &str) -> String {
+    let lower = output.to_ascii_lowercase();
+    if lower.contains("test result: failed")
+        || lower.contains("assertionerror")
+        || lower.contains("assertion failed")
+        || lower.contains("tests failed")
+        || lower.contains("failed test")
+        || lower.contains("pytest")
+        || lower.contains("panicked at")
+    {
+        "tests failed".to_string()
+    } else if lower.contains("error[e")
+        || lower.contains("could not compile")
+        || lower.contains("build failed")
+        || lower.contains("syntaxerror")
+        || lower.contains("typeerror")
+        || lower.contains("cannot find")
+        || lower.contains("compilation failed")
+    {
+        "build error".to_string()
+    } else if lower.contains("clippy") || lower.contains("eslint") || lower.contains("ruff") {
+        "lint error".to_string()
+    } else if lower.contains("merge conflict")
+        || lower.contains("conflict (")
+        || lower.contains("fatal:")
+    {
+        "git error".to_string()
+    } else {
+        "command failed".to_string()
+    }
+}
+
+fn extract_command_from_value(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        // Codex sometimes serializes tool arguments as a JSON string
+        if let Ok(parsed) = serde_json::from_str::<Value>(s) {
+            return extract_command_from_value(&parsed);
+        }
+        return Some(s.to_string());
+    }
+    let obj = val.as_object()?;
+    for key in ["CommandLine", "command", "cmd", "script"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            return Some(s.trim().trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+fn extract_path_hint_from_value(val: &Value) -> Option<PathBuf> {
+    if let Some(s) = val.as_str()
+        && let Ok(parsed) = serde_json::from_str::<Value>(s)
+    {
+        return extract_path_hint_from_value(&parsed);
+    }
+    let obj = val.as_object()?;
+    for key in [
+        "cwd",
+        "Cwd",
+        "workdir",
+        "Path",
+        "path",
+        "file_path",
+        "filepath",
+        "TargetFile",
+        "SearchPath",
+        "DirectoryPath",
+        "directory",
+    ] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let cleaned = raw.trim().trim_matches('"');
+            if cleaned.starts_with('/') || (cleaned.len() > 2 && cleaned.as_bytes()[1] == b':') {
+                return Some(PathBuf::from(cleaned));
+            }
+        }
+    }
+    None
+}
+
+fn extract_file_basename_from_value(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str()
+        && let Ok(parsed) = serde_json::from_str::<Value>(s)
+    {
+        return extract_file_basename_from_value(&parsed);
+    }
+    let obj = val.as_object()?;
+    for key in [
+        "Path",
+        "path",
+        "file_path",
+        "filepath",
+        "TargetFile",
+        "filename",
+        "file",
+    ] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let cleaned = raw.trim().trim_matches('"');
+            if let Some(name) = Path::new(cleaned).file_name().and_then(|n| n.to_str()) {
+                let safe: String = name
+                    .chars()
+                    .filter(|c| c.is_ascii_graphic())
+                    .collect();
+                if !safe.is_empty() && safe != "." && safe != ".." {
+                    return Some(truncate_chars(&safe, 26));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn truncate_words(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    for word in s.split_whitespace() {
+        let needed = if out.is_empty() {
+            word.chars().count()
+        } else {
+            out.chars().count() + 1 + word.chars().count()
+        };
+        if needed > max_chars.saturating_sub(3) {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.is_empty() {
+        return truncate_chars(s, max_chars);
+    }
+    format!("{out}...")
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let take = max_chars.saturating_sub(3);
+    let prefix: String = s.chars().take(take).collect();
+    format!("{prefix}...")
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+    }
+}

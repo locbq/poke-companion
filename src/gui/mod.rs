@@ -23,19 +23,25 @@ use crate::gui::ceremony::{CeremonyOutcome, EvolutionCeremony};
 use crate::gui::hub::{HubState, HubTab, PackDownloadProgress, render_trainer_hub_viewport};
 use crate::gui::macos_overlay::{OverlaySync, screen_bounds_for_point};
 use crate::gui::pet_viewport::{
-    ContextMenuState, ContextSubmenu, GuiCatchAnim, PetRenderCtx, pet_visual_anchor_rect,
-    pet_window_size, render_context_menu_viewport, render_floating_pet, render_hover_card,
-    render_speech_bubble,
+    ContextMenuState, ContextSubmenu, GuiCatchAnim, PetRenderCtx, SPEECH_BUBBLE_LIFETIME_SECS,
+    pet_visual_anchor_rect, pet_window_size, render_context_menu_viewport, render_floating_pet,
+    render_hover_card, render_speech_bubble,
 };
 use crate::gui::textures::{TextureBank, WakeupCallback, build_pokeball_rgba};
 use crate::gui::tray::{AppTray, TrayAction};
-use crate::pet::speech::{SpeechEvent, random_speech};
+use crate::pet::speech::{
+    SpeechEvent, SpeechTone, TaskSpeechEvent, random_speech, random_task_speech,
+};
 use crate::pet::{self, GuiAcquireOutcome, GuiControlCommand, GuiInstanceGuard, PetPos};
 use crate::signals::CompanionMood;
 use crate::signals::connectors::{
-    ConnectorStatus, ConnectorUpdate, spawn_connector_daemon_with_wakeup,
+    ConnectorStatus, ConnectorUpdate, spawn_connector_daemon_with_options,
 };
 use crate::signals::hooks::{install_hooks, uninstall_hooks};
+use crate::signals::task_context::{
+    ActiveTaskDisplay, PinnedTask, SessionTaskTracker, TaskPhase, TaskUpdate,
+    is_valid_custom_ticket_pattern,
+};
 use crate::sprites::{SpriteAsset, SpriteBank};
 use anyhow::Result;
 use eframe::egui::{self, Pos2, Rect};
@@ -78,6 +84,10 @@ pub enum GuiAction {
     TestChime,
     ToggleGentleRoam,
     TogglePetSpeech,
+    ToggleTaskAwareSpeech,
+    SetPinnedTask(String),
+    ClearPinnedTask,
+    SetCustomTicketPattern(Option<String>),
     SetTrainerName(String),
     ToggleConnector {
         id: String,
@@ -229,11 +239,17 @@ struct PokeGuiApp {
 
     // Background desktop app connector daemon
     conn_cfg: Arc<RwLock<ConnectionsConfig>>,
+    ticket_pattern_shared: Arc<RwLock<Option<String>>>,
     conn_stop: Arc<AtomicBool>,
     conn_refresh: Arc<AtomicBool>,
     conn_rx: Receiver<ConnectorUpdate>,
     active_app: Option<&'static str>,
     connector_statuses: Vec<ConnectorStatus>,
+
+    // Per-session ephemeral task & ticket context (never persisted to save.db)
+    task_tracker: SessionTaskTracker,
+    last_pinned_sync_ms: Option<i64>,
+    cli_active_task: Option<(String, Option<String>, Instant)>,
 
     // Live mood & CLI sync
     booted_at: Instant,
@@ -257,7 +273,7 @@ struct PokeGuiApp {
 
     hover_active_until: Option<Instant>,
     context_menu: ContextMenuState,
-    toast: Option<(String, Instant)>,
+    toast: Option<(String, Instant, SpeechTone)>,
     hearts: Vec<HeartParticle>,
     catch_anim: Option<GuiCatchAnim>,
     ceremony: Option<EvolutionCeremony>,
@@ -292,10 +308,13 @@ impl PokeGuiApp {
         let needs_starter = snapshot.active_partner.is_none();
         let known_revision = snapshot.profile.revision;
         let conn_cfg = Arc::new(RwLock::new(config.connections.clone()));
+        let ticket_pattern_shared =
+            Arc::new(RwLock::new(config.hud.custom_ticket_pattern.clone()));
         let conn_stop = Arc::new(AtomicBool::new(false));
         let conn_refresh = Arc::new(AtomicBool::new(false));
-        let conn_rx = spawn_connector_daemon_with_wakeup(
+        let conn_rx = spawn_connector_daemon_with_options(
             conn_cfg.clone(),
+            Some(ticket_pattern_shared.clone()),
             conn_stop.clone(),
             conn_refresh.clone(),
             Some(wakeup.clone()),
@@ -308,7 +327,16 @@ impl PokeGuiApp {
         let last_cli_toast_id = pet::read_cli_mood(&paths)
             .map(|m| m.toast_id)
             .unwrap_or(0);
-        let hub = HubState::new(&config.trainer_name, needs_starter);
+        let init_pinned = pet::load_pinned_task(&paths);
+        let last_pinned_sync_ms = init_pinned.as_ref().map(|p| p.updated_at_ms);
+        let mut task_tracker = SessionTaskTracker::new(config.hud.custom_ticket_pattern.clone());
+        task_tracker.set_pinned_task(init_pinned.clone());
+        let hub = HubState::new(
+            &config.trainer_name,
+            needs_starter,
+            init_pinned.as_ref().map(|p| p.raw.as_str()),
+            config.hud.custom_ticket_pattern.as_deref(),
+        );
 
         let mut overlay_sync = OverlaySync::new();
         overlay_sync.sync(false);
@@ -324,11 +352,15 @@ impl PokeGuiApp {
             textures: TextureBank::with_wakeup(wakeup),
             tray,
             conn_cfg,
+            ticket_pattern_shared,
             conn_stop,
             conn_refresh,
             conn_rx,
             active_app: None,
             connector_statuses: Vec::new(),
+            task_tracker,
+            last_pinned_sync_ms,
+            cli_active_task: None,
             booted_at: Instant::now(),
             last_db_poll: Instant::now(),
             last_cli_toast_id,
@@ -498,7 +530,11 @@ impl PokeGuiApp {
 
     /// Shows direct user-action feedback (e.g. purchases, errors, evolutions) regardless of speech toggle.
     fn set_toast(&mut self, msg: impl Into<String>) {
-        self.toast = Some((msg.into(), Instant::now()));
+        self.set_toast_with_tone(msg, SpeechTone::Normal);
+    }
+
+    fn set_toast_with_tone(&mut self, msg: impl Into<String>, tone: SpeechTone) {
+        self.toast = Some((msg.into(), Instant::now(), tone));
     }
 
     /// Emits an event-driven partner speech bubble when `Pet Speech` is enabled.
@@ -507,10 +543,32 @@ impl PokeGuiApp {
             return;
         }
         let line = random_speech(event, self.partner_primary_type());
-        self.set_toast(line);
+        let tone = if matches!(
+            event,
+            SpeechEvent::LevelUp { .. }
+                | SpeechEvent::EvolveReady { .. }
+                | SpeechEvent::Evolved { .. }
+                | SpeechEvent::WildSpawn { .. }
+                | SpeechEvent::WildCaught { .. }
+                | SpeechEvent::ItemDrop { .. }
+        ) {
+            SpeechTone::Milestone
+        } else {
+            SpeechTone::Normal
+        };
+        self.set_toast_with_tone(line, tone);
     }
 
-    /// Emits a throttled "working on task" speech line (at most once every 45s).
+    /// Emits a task-aware speech bubble when both `Pet Speech` and `Task-Aware Speech` are enabled.
+    fn emit_task_speech(&mut self, event: TaskSpeechEvent<'_>) {
+        if !self.config.hud.pet_speech || !self.config.hud.task_aware_speech {
+            return;
+        }
+        let (line, tone) = random_task_speech(event, self.partner_primary_type());
+        self.set_toast_with_tone(line, tone);
+    }
+
+    /// Emits a throttled classic "working on task" speech line (used when `task_aware_speech` is off).
     fn emit_working_speech(&mut self) {
         if !self.config.hud.pet_speech || self.snapshot.active_partner.is_none() {
             return;
@@ -521,6 +579,49 @@ impl PokeGuiApp {
         if ready {
             self.last_working_speech_at = Some(Instant::now());
             self.emit_speech(SpeechEvent::Working);
+        }
+    }
+
+    /// Handles a standalone ephemeral `TaskUpdate` (`Starting`, `Doing`, `HitSnag`) from logs.
+    fn handle_task_activity(&mut self, upd: TaskUpdate) {
+        let now = Instant::now();
+        self.last_activity_at = now;
+        if matches!(upd.phase, TaskPhase::Starting | TaskPhase::Doing) {
+            self.cli_thinking_until = Some(now + Duration::from_secs(6));
+        }
+        let (ctx, should_speak) = self.task_tracker.observe(&upd, now);
+        if !self.config.hud.pet_speech
+            || !self.config.hud.task_aware_speech
+            || self.snapshot.active_partner.is_none()
+            || !should_speak
+        {
+            return;
+        }
+        match upd.phase {
+            TaskPhase::Starting => {
+                self.emit_task_speech(TaskSpeechEvent::Starting { ctx: &ctx });
+            }
+            TaskPhase::Doing => {
+                self.emit_task_speech(TaskSpeechEvent::Doing { ctx: &ctx });
+            }
+            TaskPhase::HitSnag => {
+                self.emit_task_speech(TaskSpeechEvent::HitSnag { ctx: &ctx });
+            }
+            TaskPhase::Finished | TaskPhase::Committed => {}
+        }
+    }
+
+    /// Syncs `pinned_task.json` from disk so CLI `poke task` updates reflect live in the GUI.
+    fn sync_pinned_task_from_disk(&mut self) {
+        let loaded = pet::load_pinned_task(&self.paths);
+        let disk_ts = loaded.as_ref().map(|p| p.updated_at_ms);
+        if disk_ts != self.last_pinned_sync_ms {
+            self.last_pinned_sync_ms = disk_ts;
+            self.hub.pinned_task_buf = loaded
+                .as_ref()
+                .map(|p| p.raw.clone())
+                .unwrap_or_default();
+            self.task_tracker.set_pinned_task(loaded);
         }
     }
 
@@ -619,8 +720,31 @@ impl PokeGuiApp {
                 ConnectorUpdate::Statuses(statuses) => {
                     self.connector_statuses = statuses;
                 }
+                ConnectorUpdate::TaskActivity(upd) => {
+                    self.handle_task_activity(upd);
+                }
                 ConnectorUpdate::Signal(sig) => {
-                    self.last_activity_at = Instant::now();
+                    let now = Instant::now();
+                    self.last_activity_at = now;
+                    let (task_ctx, doing_should_speak) = match sig.task_update.as_ref() {
+                        Some(upd) => {
+                            let (c, speak) = self.task_tracker.observe(upd, now);
+                            (Some(c), speak)
+                        }
+                        None => (
+                            Some(self.task_tracker.context_for_provider(
+                                &sig.provider,
+                                sig.session_key.as_deref(),
+                                match sig.kind {
+                                    TaskSignalKind::ToolBurst => TaskPhase::Doing,
+                                    TaskSignalKind::GitCommit => TaskPhase::Committed,
+                                    _ => TaskPhase::Finished,
+                                },
+                                now,
+                            )),
+                            false,
+                        ),
+                    };
                     match GameEngine::award_signal_event(
                         &mut self.store,
                         &self.pokedex,
@@ -634,9 +758,10 @@ impl PokeGuiApp {
                                 .and_then(|id| self.pokedex.get(id))
                                 .map(|s| s.primary_type())
                                 .or_else(|| self.partner_primary_type());
-                            let (toast, mood) = pet::speech_from_award(
+                            let (toast, mood, tone) = pet::speech_from_award_with_task(
                                 &res,
                                 Some(sig.kind),
+                                task_ctx.as_ref(),
                                 ptype,
                                 &self.pokedex,
                                 &self.config,
@@ -645,20 +770,36 @@ impl PokeGuiApp {
                                 self.celebrating_until =
                                     Some(Instant::now() + Duration::from_secs(5));
                             }
-                            if sig.kind == TaskSignalKind::ToolBurst
-                                && !res.leveled_up
-                                && res.pending_evolution.is_none()
-                                && res.spawned_encounter.is_none()
-                                && res.dropped_items.is_empty()
-                            {
-                                self.emit_working_speech();
+                            let is_milestone = res.leveled_up
+                                || res.pending_evolution.is_some()
+                                || res.spawned_encounter.is_some()
+                                || !res.dropped_items.is_empty();
+                            if sig.kind == TaskSignalKind::ToolBurst && !is_milestone {
+                                if self.config.hud.task_aware_speech {
+                                    if self.config.hud.pet_speech
+                                        && doing_should_speak
+                                        && let Some(txt) = toast
+                                    {
+                                        self.set_toast_with_tone(txt, tone);
+                                    }
+                                } else {
+                                    self.emit_working_speech();
+                                }
                             } else if self.config.hud.pet_speech
                                 && let Some(txt) = toast
                             {
-                                self.set_toast(txt);
+                                self.set_toast_with_tone(txt, tone);
                             }
                         }
-                        Ok(_) => {}
+                        Ok(_) => {
+                            // Even if EXP was deduplicated, still surface meaningful task transitions!
+                            if sig.kind == TaskSignalKind::ToolBurst
+                                && doing_should_speak
+                                && let Some(ref ctx) = task_ctx
+                            {
+                                self.emit_task_speech(TaskSpeechEvent::Doing { ctx });
+                            }
+                        }
                         Err(err) => {
                             self.set_toast(format!("Save error: {err}"));
                         }
@@ -771,6 +912,7 @@ impl PokeGuiApp {
                     self.hub.active_tab = HubTab::Starter;
                 }
             }
+            self.sync_pinned_task_from_disk();
             if let Some(sig) = pet::read_cli_mood(&self.paths) {
                 let age_ms = pet::now_ms().saturating_sub(sig.updated_at_ms);
                 if age_ms < 8_000 {
@@ -781,12 +923,20 @@ impl PokeGuiApp {
                         self.celebrating_until = Some(Instant::now() + Duration::from_secs(4));
                         self.last_activity_at = Instant::now();
                     }
+                    if let Some(label) = sig.active_task_label {
+                        self.cli_active_task = Some((label, sig.active_ticket, Instant::now()));
+                    }
                     if sig.toast_id > self.last_cli_toast_id {
                         self.last_cli_toast_id = sig.toast_id;
                         if self.config.hud.pet_speech
                             && let Some(t) = sig.toast_text
                         {
-                            self.set_toast(t);
+                            let tone = sig
+                                .speech_tone
+                                .as_deref()
+                                .map(SpeechTone::from_str_lossy)
+                                .unwrap_or(SpeechTone::Normal);
+                            self.set_toast_with_tone(t, tone);
                         }
                     }
                 }
@@ -1020,6 +1170,66 @@ impl PokeGuiApp {
                 let _ = self.config.save(&self.paths);
                 if !self.config.hud.pet_speech {
                     self.toast = None;
+                }
+            }
+            GuiAction::ToggleTaskAwareSpeech => {
+                self.config.hud.task_aware_speech = !self.config.hud.task_aware_speech;
+                let _ = self.config.save(&self.paths);
+                self.hub.status_banner = Some(if self.config.hud.task_aware_speech {
+                    "Task-aware partner speech enabled (tracks active ticket, topic & steps)."
+                        .to_string()
+                } else {
+                    "Task-aware speech paused (using classic partner lines).".to_string()
+                });
+            }
+            GuiAction::SetPinnedTask(raw) => {
+                if let Some(pin) = PinnedTask::from_input(
+                    &raw,
+                    self.config.hud.custom_ticket_pattern.as_deref(),
+                    pet::now_ms(),
+                ) {
+                    let _ = pet::save_pinned_task(&self.paths, &pin);
+                    self.last_pinned_sync_ms = Some(pin.updated_at_ms);
+                    self.hub.pinned_task_buf = pin.raw.clone();
+                    let label = pin.display_label();
+                    self.task_tracker.set_pinned_task(Some(pin.clone()));
+                    self.hub.status_banner = Some(format!("Pinned task: {label}"));
+                    let now = Instant::now();
+                    let ctx = self.task_tracker.context_for_provider(
+                        self.active_app.unwrap_or("pinned"),
+                        None,
+                        TaskPhase::Starting,
+                        now,
+                    );
+                    self.emit_task_speech(TaskSpeechEvent::Starting { ctx: &ctx });
+                }
+            }
+            GuiAction::ClearPinnedTask => {
+                let _ = pet::clear_pinned_task(&self.paths);
+                self.last_pinned_sync_ms = None;
+                self.hub.pinned_task_buf.clear();
+                self.task_tracker.set_pinned_task(None);
+                self.hub.status_banner = Some("Cleared pinned task.".to_string());
+            }
+            GuiAction::SetCustomTicketPattern(pattern) => {
+                if let Some(ref pat) = pattern
+                    && !is_valid_custom_ticket_pattern(pat)
+                {
+                    self.hub.status_banner = Some(format!(
+                        "Invalid custom ticket regex '{pat}'. Example: OPS-[0-9]{{3,6}}"
+                    ));
+                } else {
+                    self.config.hud.custom_ticket_pattern = pattern.clone();
+                    let _ = self.config.save(&self.paths);
+                    self.task_tracker.set_custom_ticket_pattern(pattern.clone());
+                    if let Ok(mut g) = self.ticket_pattern_shared.write() {
+                        *g = pattern.clone();
+                    }
+                    self.hub.status_banner = Some(match pattern {
+                        Some(p) => format!("Saved custom ticket pattern: {p}"),
+                        None => "Cleared custom ticket pattern (using built-in formats)."
+                            .to_string(),
+                    });
                 }
             }
             GuiAction::SetTrainerName(name) => {
@@ -1354,10 +1564,12 @@ impl eframe::App for PokeGuiApp {
         }
 
         // Prune expired speech bubble, hearts, catch anim
+        let bubble_lifetime =
+            Duration::from_millis((SPEECH_BUBBLE_LIFETIME_SECS * 1000.0) as u64);
         if self
             .toast
             .as_ref()
-            .is_some_and(|(_, born)| born.elapsed() >= Duration::from_millis(4600))
+            .is_some_and(|(_, born, _)| born.elapsed() >= bubble_lifetime)
         {
             self.toast = None;
         }
@@ -1374,10 +1586,39 @@ impl eframe::App for PokeGuiApp {
         }
 
         // Event-driven mood transition speech (entering Thinking or Napping)
+        let now_frame = Instant::now();
         let mood = self.current_mood();
         if mood != self.prev_mood {
             match mood {
-                CompanionMood::Thinking => self.emit_working_speech(),
+                CompanionMood::Thinking => {
+                    if self.config.hud.task_aware_speech {
+                        let recently_spoke = self
+                            .toast
+                            .as_ref()
+                            .is_some_and(|(_, born, _)| born.elapsed() < Duration::from_secs(3));
+                        if !recently_spoke
+                            && self.config.hud.pet_speech
+                            && self.snapshot.active_partner.is_some()
+                            && self
+                                .last_working_speech_at
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                        {
+                            self.last_working_speech_at = Some(now_frame);
+                            let prov = self.active_app.unwrap_or("ai");
+                            let ctx = self.task_tracker.context_for_provider(
+                                prov,
+                                None,
+                                TaskPhase::Doing,
+                                now_frame,
+                            );
+                            if ctx.has_specific_context() || self.active_app.is_some() {
+                                self.emit_task_speech(TaskSpeechEvent::Doing { ctx: &ctx });
+                            }
+                        }
+                    } else {
+                        self.emit_working_speech();
+                    }
+                }
                 CompanionMood::Napping => self.emit_speech(SpeechEvent::Napping),
                 _ => {}
             }
@@ -1388,7 +1629,20 @@ impl eframe::App for PokeGuiApp {
         let toast_view = self
             .toast
             .as_ref()
-            .map(|(txt, born)| (txt.as_str(), born.elapsed().as_secs_f32()));
+            .map(|(txt, born, tone)| (txt.as_str(), born.elapsed().as_secs_f32(), *tone));
+
+        let active_task_display = self.task_tracker.active_display(now_frame).or_else(|| {
+            self.cli_active_task
+                .as_ref()
+                .filter(|(_, _, ts)| ts.elapsed() <= Duration::from_secs(900))
+                .map(|(label, ticket, _)| ActiveTaskDisplay {
+                    ticket: ticket.clone(),
+                    label: label.clone(),
+                    phase: TaskPhase::Doing,
+                    provider: "cli".to_string(),
+                    is_pinned: false,
+                })
+        });
 
         let rctx = PetRenderCtx {
             snapshot: &self.snapshot,
@@ -1398,6 +1652,7 @@ impl eframe::App for PokeGuiApp {
             paths: &self.paths,
             mood,
             active_app: self.active_app,
+            active_task: active_task_display.as_ref(),
             toast: toast_view,
             hearts: &self.hearts,
             catch_anim: self.catch_anim.as_ref(),
@@ -1530,6 +1785,8 @@ impl eframe::App for PokeGuiApp {
                 &self.paths,
                 &mut self.textures,
                 self.active_app,
+                active_task_display.as_ref(),
+                self.task_tracker.pinned_task(),
                 &self.connector_statuses,
                 self.pack_progress.as_ref(),
                 elapsed_ms,
@@ -1596,7 +1853,9 @@ impl eframe::App for PokeGuiApp {
             toast_expires_at: self
                 .toast
                 .as_ref()
-                .map(|(_, born)| *born + Duration::from_millis(4600)),
+                .map(|(_, born, _)| {
+                    *born + Duration::from_millis((SPEECH_BUBBLE_LIFETIME_SECS * 1000.0) as u64)
+                }),
             celebrating_until: self.celebrating_until,
             cli_thinking_until: self.cli_thinking_until,
             napping_at,

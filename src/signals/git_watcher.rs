@@ -1,4 +1,7 @@
 use crate::game::TaskSignalKind;
+use crate::signals::task_context::{
+    TaskPhase, TaskUpdate, extract_ticket, sanitize_commit_subject,
+};
 use crate::signals::{SignalEvent, SignalSource};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,6 +19,7 @@ pub const GIT_DIFF_COOLDOWN: Duration = Duration::from_secs(90);
 /// detects the second change reliably.
 pub struct GitWatcherState {
     provider: String,
+    cwd: Option<PathBuf>,
     last_head: Option<String>,
     last_status: Option<String>,
     last_diff_award: Instant,
@@ -32,6 +36,11 @@ impl GitWatcherState {
         Self::with_cooldown(provider, initial_head, initial_status, now, GIT_DIFF_COOLDOWN)
     }
 
+    pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
+        self.cwd = Some(cwd);
+        self
+    }
+
     pub fn with_cooldown(
         provider: String,
         initial_head: Option<String>,
@@ -41,6 +50,7 @@ impl GitWatcherState {
     ) -> Self {
         Self {
             provider,
+            cwd: None,
             last_head: initial_head,
             last_status: initial_status,
             last_diff_award: now - diff_cooldown.saturating_add(Duration::from_secs(1)),
@@ -71,6 +81,8 @@ impl GitWatcherState {
             }
             let msg = subject_fn().unwrap_or_else(|| "New git commit".to_string());
             let short = truncate(&msg, 42);
+            let ticket = extract_ticket(&msg, None);
+            let commit_subject = sanitize_commit_subject(&msg, ticket.as_deref());
             return Some(SignalEvent {
                 provider: self.provider.clone(),
                 kind: TaskSignalKind::GitCommit,
@@ -78,6 +90,17 @@ impl GitWatcherState {
                 source: SignalSource::Git,
                 event_key: Some(format!("git:commit:{head}")),
                 session_key: None,
+                task_update: Some(TaskUpdate {
+                    provider: self.provider.clone(),
+                    session_key: None,
+                    phase: TaskPhase::Committed,
+                    ticket,
+                    topic: None,
+                    action: None,
+                    snag: None,
+                    commit_subject,
+                    cwd_hint: self.cwd.clone(),
+                }),
             });
         }
 
@@ -101,6 +124,17 @@ impl GitWatcherState {
                 source: SignalSource::Git,
                 event_key: None,
                 session_key: None,
+                task_update: self.cwd.as_ref().map(|cwd| TaskUpdate {
+                    provider: self.provider.clone(),
+                    session_key: None,
+                    phase: TaskPhase::Doing,
+                    ticket: None,
+                    topic: None,
+                    action: None,
+                    snag: None,
+                    commit_subject: None,
+                    cwd_hint: Some(cwd.clone()),
+                }),
             });
         }
         None
@@ -127,7 +161,8 @@ pub fn spawn_git_watcher(
             git_head(&cwd),
             git_status_fingerprint(&cwd),
             Instant::now(),
-        );
+        )
+        .with_cwd(cwd.clone());
 
         while !stop.load(Ordering::Relaxed) {
             for _ in 0..8 {

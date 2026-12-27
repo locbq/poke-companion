@@ -252,6 +252,7 @@ impl GameEngine {
             source: crate::signals::SignalSource::Direct,
             event_key: None,
             session_key: None,
+            task_update: None,
         };
         Self::award_signal_event(store, pokedex, config, &ev)
     }

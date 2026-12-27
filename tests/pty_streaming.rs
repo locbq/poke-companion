@@ -584,6 +584,7 @@ fn issue_8_streaming_input_resize_cancel_early_sink_close_split_mode_and_off_hot
             source: SignalSource::Pty,
             event_key: Some("issue8-reward-test-1".to_string()),
             session_key: Some("sess-1".to_string()),
+            task_update: None,
         }));
         worker.shutdown(true);
 

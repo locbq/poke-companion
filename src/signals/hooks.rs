@@ -97,7 +97,26 @@ pub fn resolve_hook_emit_event(
     detail: Option<&str>,
     payload: Option<&str>,
 ) -> Option<crate::signals::SignalEvent> {
+    resolve_hook_emit_with_context(provider, event, detail, payload, None, None, None)
+}
+
+/// Resolves a `poke hook-emit` invocation into a `SignalEvent` with strictly privacy-safe
+/// `summary` (never storing prompts into `save.db`) plus an ephemeral `task_update` extracted
+/// from Codex notify JSON, Claude/Gemini stdin hook JSON, or current working directory.
+pub fn resolve_hook_emit_with_context(
+    provider: &str,
+    event: &str,
+    detail: Option<&str>,
+    payload: Option<&str>,
+    stdin_payload: Option<&str>,
+    cwd: Option<&Path>,
+    custom_ticket_pattern: Option<&str>,
+) -> Option<crate::signals::SignalEvent> {
     use crate::signals::log_tail::{hash_hex, normalize_provider_key};
+    use crate::signals::task_context::{
+        TaskPhase, TaskUpdate, classify_snag, classify_tool_call, extract_ticket, extract_topic,
+        sanitize_commit_subject, unwrap_user_prompt,
+    };
     use crate::signals::{SignalEvent, SignalSource};
 
     let summary = detail
@@ -106,11 +125,18 @@ pub fn resolve_hook_emit_event(
 
     let mut extracted_event_id: Option<String> = None;
     let mut extracted_session_id: Option<String> = None;
+    let mut extracted_ticket: Option<String> = None;
+    let mut extracted_topic: Option<String> = None;
+    let mut extracted_action = None;
+    let mut extracted_snag: Option<String> = None;
+    let mut extracted_cwd: Option<PathBuf> = cwd.map(Path::to_path_buf);
 
-    if let Some(raw_payload) = payload
+    let json_source = payload.or(stdin_payload);
+
+    if let Some(raw_payload) = json_source
         && let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw_payload)
     {
-        if provider.eq_ignore_ascii_case("codex") {
+        if provider.eq_ignore_ascii_case("codex") && payload.is_some() {
             let event_type = map.get("type")?.as_str()?;
             if event_type != "agent-turn-complete" {
                 return None;
@@ -122,6 +148,62 @@ pub fn resolve_hook_emit_event(
         extracted_session_id = ["thread-id", "thread_id", "session_id", "sessionId", "conversation_id"]
             .iter()
             .find_map(|k| map.get(*k).and_then(Value::as_str).map(str::to_string));
+
+        if let Some(c) = map.get("cwd").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            extracted_cwd = Some(PathBuf::from(c));
+        }
+
+        // Ephemeral prompt ticket/topic extraction (never written to save.db or stdout/stderr)
+        let raw_prompt = map
+            .get("prompt")
+            .or_else(|| map.get("user_prompt"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                map.get("input-messages")
+                    .or_else(|| map.get("input_messages"))
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.iter().rev().find_map(Value::as_str))
+                    .map(str::to_string)
+            });
+        if let Some(p) = raw_prompt {
+            let unwrapped = unwrap_user_prompt(&p);
+            extracted_ticket = extract_ticket(&unwrapped, custom_ticket_pattern);
+            extracted_topic = extract_topic(&unwrapped, extracted_ticket.as_deref());
+        }
+
+        // Tool info (Claude Code PostToolUse / Gemini AfterTool stdin JSON)
+        if let Some(tool_name) = map
+            .get("tool_name")
+            .or_else(|| map.get("toolName"))
+            .and_then(Value::as_str)
+        {
+            let tool_input = map.get("tool_input").or_else(|| map.get("toolInput"));
+            let (act, path_hint) = classify_tool_call(tool_name, tool_input, None);
+            extracted_action = Some(act);
+            if extracted_cwd.is_none() {
+                extracted_cwd = path_hint;
+            }
+        }
+
+        // Tool error / snag detection in hook payload
+        let resp_error = map
+            .get("tool_response")
+            .and_then(Value::as_object)
+            .is_some_and(|r| {
+                r.get("is_error").and_then(Value::as_bool) == Some(true)
+                    || r.get("exit_code").and_then(Value::as_i64).is_some_and(|c| c != 0)
+            })
+            || map.get("is_error").and_then(Value::as_bool) == Some(true);
+        if resp_error {
+            let err_txt = map
+                .get("tool_response")
+                .and_then(|r| r.get("stderr").or_else(|| r.get("content")).or_else(|| r.get("error")))
+                .and_then(Value::as_str)
+                .or_else(|| map.get("error").and_then(Value::as_str))
+                .unwrap_or("");
+            extracted_snag = Some(classify_snag(err_txt));
+        }
     } else if provider.eq_ignore_ascii_case("codex") && payload.is_some() {
         // Malformed Codex notify JSON payload must be ignored.
         return None;
@@ -143,6 +225,41 @@ pub fn resolve_hook_emit_event(
     let session_key = extracted_session_id
         .map(|sid| format!("{norm_prov}:{}", hash_hex(&sid)));
 
+    let phase = if extracted_snag.is_some() || event == "snag" {
+        TaskPhase::HitSnag
+    } else if event == "prompt" {
+        TaskPhase::Starting
+    } else {
+        match kind {
+            TaskSignalKind::ToolBurst => TaskPhase::Doing,
+            TaskSignalKind::GitCommit => TaskPhase::Committed,
+            _ => TaskPhase::Finished,
+        }
+    };
+
+    let commit_subject = if phase == TaskPhase::Committed {
+        detail.and_then(|d| {
+            if extracted_ticket.is_none() {
+                extracted_ticket = extract_ticket(d, custom_ticket_pattern);
+            }
+            sanitize_commit_subject(d, extracted_ticket.as_deref())
+        })
+    } else {
+        None
+    };
+
+    let task_update = Some(TaskUpdate {
+        provider: provider.to_string(),
+        session_key: session_key.clone(),
+        phase,
+        ticket: extracted_ticket,
+        topic: extracted_topic,
+        action: extracted_action,
+        snag: extracted_snag,
+        commit_subject,
+        cwd_hint: extracted_cwd,
+    });
+
     Some(SignalEvent {
         provider: provider.to_string(),
         kind,
@@ -150,6 +267,7 @@ pub fn resolve_hook_emit_event(
         source: SignalSource::Hook,
         event_key,
         session_key,
+        task_update,
     })
 }
 

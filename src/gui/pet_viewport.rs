@@ -13,8 +13,10 @@ use crate::gui::hub::HubTab;
 use crate::gui::macos_overlay::{ensure_overlay_transparency, screen_bounds_for_point};
 use crate::gui::textures::{TextureBank, fit_sprite_size};
 use crate::gui::{GuiAction, HeartParticle};
+use crate::pet::speech::SpeechTone;
 use crate::signals::CompanionMood;
 use crate::signals::connectors::app_display_name;
+use crate::signals::task_context::{ActiveTaskDisplay, TaskPhase};
 use crate::sprites::SpriteBank;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2,
@@ -147,6 +149,9 @@ pub fn position_speech_bubble(pet_rect: Rect, bubble_size: Vec2, screen: Rect) -
     }
 }
 
+/// Speech bubble lifetime in seconds.
+pub const SPEECH_BUBBLE_LIFETIME_SECS: f32 = 6.0;
+
 /// Renders a dedicated transparent, click-through comic-style speech bubble viewport above the pet.
 /// Never clips on Small/Medium pet sizes and automatically flips below near the top screen edge.
 pub fn render_speech_bubble(
@@ -154,18 +159,18 @@ pub fn render_speech_bubble(
     rctx: &PetRenderCtx<'_>,
     pet_outer_rect: Rect,
 ) {
-    let Some((toast_txt, age)) = rctx.toast else {
+    let Some((toast_txt, age, tone)) = rctx.toast else {
         return;
     };
     if !rctx.pet_visible {
         return;
     }
 
-    let lifetime = 4.6_f32;
+    let lifetime = SPEECH_BUBBLE_LIFETIME_SECS;
     let alpha = if age < 0.15 {
         (age / 0.15).clamp(0.0, 1.0)
-    } else if age > lifetime - 0.7 {
-        ((lifetime - age) / 0.7).clamp(0.0, 1.0)
+    } else if age > lifetime - 0.8 {
+        ((lifetime - age) / 0.8).clamp(0.0, 1.0)
     } else {
         1.0
     };
@@ -174,7 +179,7 @@ pub fn render_speech_bubble(
     }
 
     let font_id = FontId::proportional(12.0);
-    let max_text_w = 212.0_f32;
+    let max_text_w = 260.0_f32;
     let text_sz = root_ctx.fonts(|fonts| {
         let galley = fonts.layout(
             toast_txt.to_string(),
@@ -189,8 +194,8 @@ pub fn render_speech_bubble(
     let pad_x = 13.0_f32;
     let pad_y = 8.0_f32;
     let outer_pad = 3.0_f32;
-    let box_w = (text_sz.x + pad_x * 2.0).clamp(92.0, max_text_w + pad_x * 2.0);
-    let box_h = (text_sz.y + pad_y * 2.0).clamp(28.0, 74.0);
+    let box_w = (text_sz.x + pad_x * 2.0).clamp(96.0, max_text_w + pad_x * 2.0);
+    let box_h = (text_sz.y + pad_y * 2.0).clamp(28.0, 92.0);
     let vp_sz = Vec2::new(
         (box_w + outer_pad * 2.0).ceil(),
         (box_h + tail_h + outer_pad * 2.0).ceil(),
@@ -202,9 +207,12 @@ pub fn render_speech_bubble(
     let screen = screen_bounds_for_point(pet_outer_rect.center(), fallback_mon);
     let (bubble_pos, tail_at_bottom) = position_speech_bubble(pet_outer_rect, vp_sz, screen);
 
-    let is_gold = toast_txt.contains('★');
+    let is_gold = tone == SpeechTone::Milestone || toast_txt.contains('★');
+    let is_snag = tone == SpeechTone::Snag;
     let accent = if is_gold {
         (255u8, 214u8, 74u8)
+    } else if is_snag {
+        (255u8, 134u8, 92u8)
     } else {
         rctx.snapshot
             .active_partner
@@ -269,6 +277,8 @@ pub fn render_speech_bubble(
                     );
                     let text_col = if is_gold {
                         Color32::from_rgba_unmultiplied(255, 234, 138, (255.0 * alpha) as u8)
+                    } else if is_snag {
+                        Color32::from_rgba_unmultiplied(255, 220, 200, (255.0 * alpha) as u8)
                     } else {
                         Color32::from_rgba_unmultiplied(238, 244, 255, (255.0 * alpha) as u8)
                     };
@@ -351,7 +361,8 @@ pub struct PetRenderCtx<'a> {
     pub paths: &'a AppPaths,
     pub mood: CompanionMood,
     pub active_app: Option<&'a str>,
-    pub toast: Option<(&'a str, f32)>,
+    pub active_task: Option<&'a ActiveTaskDisplay>,
+    pub toast: Option<(&'a str, f32, SpeechTone)>,
     pub hearts: &'a [HeartParticle],
     pub catch_anim: Option<&'a GuiCatchAnim>,
     pub elapsed_ms: u64,
@@ -755,7 +766,7 @@ pub fn render_context_menu_viewport(
     }
 
     let menu_w = 240.0;
-    let menu_h = (428.0 + extra_rows as f32 * 27.0).min(604.0);
+    let menu_h = (454.0 + extra_rows as f32 * 27.0).min(630.0);
 
     let fallback_mon = root_ctx
         .input(|i| i.viewport().monitor_size)
@@ -1006,6 +1017,10 @@ pub fn render_context_menu_viewport(
                                 if ui.checkbox(&mut speech, "Pet Speech").changed() {
                                     actions.push(GuiAction::TogglePetSpeech);
                                 }
+                                let mut task_speech = rctx.config.hud.task_aware_speech;
+                                if ui.checkbox(&mut task_speech, "Task-Aware Speech").changed() {
+                                    actions.push(GuiAction::ToggleTaskAwareSpeech);
+                                }
                                 let mut roam = rctx.config.hud.gentle_roam;
                                 if ui.checkbox(&mut roam, "Gentle Roam").changed() {
                                     actions.push(GuiAction::ToggleGentleRoam);
@@ -1092,9 +1107,11 @@ pub fn render_hover_card(
 
     let ready_evos = all_ready_evolutions(partner, rctx.pokedex, &rctx.snapshot.inventory);
     let has_wild = rctx.snapshot.wild_encounter.is_some();
+    let has_task = rctx.active_task.is_some();
 
     let card_w = 298.0;
     let card_h = 166.0
+        + if has_task { 22.0 } else { 0.0 }
         + if !ready_evos.is_empty() {
             14.0 + (ready_evos.len().min(3) as f32) * 30.0
         } else {
@@ -1205,6 +1222,39 @@ pub fn render_hover_card(
                                 );
                             }
                         });
+
+                        // Active ticket/task pill when task context is available
+                        if let Some(task) = rctx.active_task {
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                let tag_col = match task.phase {
+                                    TaskPhase::HitSnag => Color32::from_rgb(255, 140, 98),
+                                    TaskPhase::Finished | TaskPhase::Committed => {
+                                        Color32::from_rgb(104, 224, 146)
+                                    }
+                                    _ => Color32::from_rgb(86, 224, 242),
+                                };
+                                let prefix = if task.is_pinned {
+                                    "[Pinned]"
+                                } else {
+                                    task.phase.short_label()
+                                };
+                                ui.label(
+                                    RichText::new(format!("• {prefix}:"))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(tag_col),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&task.label)
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(220, 232, 250)),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        }
 
                         // Friendship hearts (bright pink filled ♥ + muted slate empty ♥ — zero missing glyphs)
                         ui.add_space(4.0);

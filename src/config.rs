@@ -88,6 +88,12 @@ pub struct HudConfig {
     /// Show event-driven comic speech bubbles above the floating pet (on by default).
     #[serde(default = "default_true")]
     pub pet_speech: bool,
+    /// Tailor partner speech bubbles to your active AI task, ticket number, and step (on by default).
+    #[serde(default = "default_true")]
+    pub task_aware_speech: bool,
+    /// Optional custom regex for team-specific ticket IDs (e.g. `OPS-[0-9]{3,6}`).
+    #[serde(default)]
+    pub custom_ticket_pattern: Option<String>,
     pub mode: HudLayoutMode,
     /// Minimum terminal columns required for the right sidebar in Adaptive mode.
     pub sidebar_min_cols: u16,
@@ -106,6 +112,8 @@ impl Default for HudConfig {
             pet_size: default_pet_size(),
             gentle_roam: false,
             pet_speech: true,
+            task_aware_speech: true,
+            custom_ticket_pattern: None,
             mode: HudLayoutMode::Adaptive,
             sidebar_min_cols: 110,
             sidebar_width: 34,

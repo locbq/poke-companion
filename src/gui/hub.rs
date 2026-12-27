@@ -10,6 +10,7 @@ use crate::gui::GuiAction;
 use crate::gui::pet_viewport::{draw_evolve_button, draw_status_dot, draw_type_pill};
 use crate::gui::textures::{TextureBank, fit_sprite_size};
 use crate::signals::connectors::{ConnectorStatus, app_display_name};
+use crate::signals::task_context::{ActiveTaskDisplay, PinnedTask};
 use crate::sprites::SpriteBank;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
 
@@ -43,13 +44,20 @@ pub struct HubState {
     pub dex_gen_filter: Option<u8>,
     pub dex_selected_id: u16,
     pub trainer_name_buf: String,
+    pub pinned_task_buf: String,
+    pub custom_ticket_buf: String,
     pub reset_modal_open: bool,
     pub reset_full_factory: bool,
     pub status_banner: Option<String>,
 }
 
 impl HubState {
-    pub fn new(trainer_name: &str, needs_starter: bool) -> Self {
+    pub fn new(
+        trainer_name: &str,
+        needs_starter: bool,
+        pinned_task_raw: Option<&str>,
+        custom_ticket_pattern: Option<&str>,
+    ) -> Self {
         Self {
             active_tab: if needs_starter {
                 HubTab::Starter
@@ -66,6 +74,8 @@ impl HubState {
             dex_gen_filter: None,
             dex_selected_id: 1,
             trainer_name_buf: trainer_name.to_string(),
+            pinned_task_buf: pinned_task_raw.unwrap_or("").to_string(),
+            custom_ticket_buf: custom_ticket_pattern.unwrap_or("").to_string(),
             reset_modal_open: false,
             reset_full_factory: false,
             status_banner: None,
@@ -85,6 +95,8 @@ pub fn render_trainer_hub_viewport(
     paths: &AppPaths,
     textures: &mut TextureBank,
     active_app: Option<&str>,
+    active_task: Option<&ActiveTaskDisplay>,
+    pinned_task: Option<&PinnedTask>,
     connector_statuses: &[ConnectorStatus],
     pack_download: Option<&PackDownloadProgress>,
     elapsed_ms: u64,
@@ -249,8 +261,11 @@ pub fn render_trainer_hub_viewport(
                     }
                     HubTab::Connections => render_connections_tab(
                         ui,
+                        hub,
                         config,
                         active_app,
+                        active_task,
+                        pinned_task,
                         connector_statuses,
                         &mut actions,
                     ),
@@ -1250,10 +1265,14 @@ fn render_mart_tab(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_connections_tab(
     ui: &mut egui::Ui,
+    hub: &mut HubState,
     config: &AppConfig,
     active_app: Option<&str>,
+    active_task: Option<&ActiveTaskDisplay>,
+    pinned_task: Option<&PinnedTask>,
     statuses: &[ConnectorStatus],
     actions: &mut Vec<GuiAction>,
 ) {
@@ -1459,6 +1478,61 @@ fn render_connections_tab(
                         );
                     });
                 });
+
+            ui.add_space(12.0);
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(24, 30, 46))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(50, 62, 88)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(full_card_w);
+                        ui.label(
+                            RichText::new("Current Task & Ticket Pin (Optional)")
+                                .size(13.5)
+                                .strong()
+                                .color(Color32::from_rgb(255, 214, 74)),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new("Auto-detected from AI transcripts & Git branches. Pin a ticket/task here (or via `poke task PROJ-123 ...`) to override or tag apps without readable logs.")
+                                .size(11.0)
+                                .color(Color32::from_rgb(148, 162, 190)),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut hub.pinned_task_buf)
+                                    .hint_text("e.g. PROJ-123 fix OAuth refresh")
+                                    .desired_width(280.0),
+                            );
+                            if ui.button("Pin Task").clicked() {
+                                let clean = hub.pinned_task_buf.trim().to_string();
+                                if !clean.is_empty() {
+                                    actions.push(GuiAction::SetPinnedTask(clean));
+                                }
+                            }
+                            if pinned_task.is_some() && ui.button("Clear Pin").clicked() {
+                                hub.pinned_task_buf.clear();
+                                actions.push(GuiAction::ClearPinnedTask);
+                            }
+                        });
+                        if let Some(task) = active_task {
+                            ui.add_space(4.0);
+                            let src = if task.is_pinned {
+                                "Pinned"
+                            } else {
+                                task.phase.short_label()
+                            };
+                            ui.label(
+                                RichText::new(format!("Active task ({src}): {}", task.label))
+                                    .size(11.5)
+                                    .color(Color32::from_rgb(86, 224, 242)),
+                            );
+                        }
+                    });
+                });
         });
 }
 
@@ -1554,12 +1628,41 @@ fn render_settings_tab(
                                 actions.push(GuiAction::TogglePetSpeech);
                             }
                             ui.add_space(16.0);
+                            let mut task_speech = config.hud.task_aware_speech;
+                            if ui
+                                .checkbox(&mut task_speech, "Task-Aware Speech (Tickets & Steps)")
+                                .changed()
+                            {
+                                actions.push(GuiAction::ToggleTaskAwareSpeech);
+                            }
+                            ui.add_space(16.0);
                             let mut roam = config.hud.gentle_roam;
                             if ui
                                 .checkbox(&mut roam, "Gentle Desktop Roaming (when idle)")
                                 .changed()
                             {
                                 actions.push(GuiAction::ToggleGentleRoam);
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Custom Ticket Regex (optional):");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut hub.custom_ticket_buf)
+                                    .hint_text("e.g. OPS-[0-9]{3,6}")
+                                    .desired_width(180.0),
+                            );
+                            if ui.button("Save Pattern").clicked() {
+                                let clean = hub.custom_ticket_buf.trim().to_string();
+                                let val = (!clean.is_empty()).then_some(clean);
+                                actions.push(GuiAction::SetCustomTicketPattern(val));
+                            }
+                            if config.hud.custom_ticket_pattern.is_some()
+                                && ui.small_button("Clear").clicked()
+                            {
+                                hub.custom_ticket_buf.clear();
+                                actions.push(GuiAction::SetCustomTicketPattern(None));
                             }
                         });
                     });

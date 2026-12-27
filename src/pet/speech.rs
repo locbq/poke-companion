@@ -1,8 +1,39 @@
 use crate::data::species::PokemonType;
 use crate::game::shop::format_price;
+use crate::signals::task_context::{TaskContext, truncate_words};
 use rand::Rng;
 
-/// Event triggers for partner speech bubbles (hybrid Codex-pet dev-buddy + Pokemon type flair).
+/// Visual accent tone for comic speech bubbles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpeechTone {
+    #[default]
+    Normal,
+    Milestone,
+    Snag,
+    Done,
+}
+
+impl SpeechTone {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Milestone => "milestone",
+            Self::Snag => "snag",
+            Self::Done => "done",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "milestone" => Self::Milestone,
+            "snag" => Self::Snag,
+            "done" => Self::Done,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// Event triggers for partner speech bubbles (game events + classic fallback).
 #[derive(Debug, Clone, Copy)]
 pub enum SpeechEvent<'a> {
     Working,
@@ -18,6 +49,16 @@ pub enum SpeechEvent<'a> {
     Evolved { new_name: &'a str },
     Napping,
     ItemDrop { label: &'a str },
+}
+
+/// 5-state task-aware speech triggers carrying concrete ticket, topic, tool, or app context.
+#[derive(Debug, Clone, Copy)]
+pub enum TaskSpeechEvent<'a> {
+    Starting { ctx: &'a TaskContext },
+    Doing { ctx: &'a TaskContext },
+    HitSnag { ctx: &'a TaskContext },
+    Finished { ctx: &'a TaskContext, exp: u64, coins: i64 },
+    Committed { ctx: &'a TaskContext, exp: u64, coins: i64 },
 }
 
 const WORKING_GENERIC: &[&str] = &[
@@ -184,4 +225,257 @@ pub fn pick_speech(event: SpeechEvent<'_>, primary_type: Option<PokemonType>, se
 pub fn random_speech(event: SpeechEvent<'_>, primary_type: Option<PokemonType>) -> String {
     let seed: u64 = rand::thread_rng().r#gen();
     pick_speech(event, primary_type, seed)
+}
+
+// ============================================================================
+// 5-State Task-Aware Speech Engine (Pokémon Type Flair + Concrete Context)
+// Uses strictly ASCII + egui-supported symbols (`★`, `♥`, `•`, `—`).
+// ============================================================================
+
+fn starting_lead(ty: PokemonType, alt: bool) -> &'static str {
+    match (ty, alt) {
+        (PokemonType::Fire, false) => "Fired up on",
+        (PokemonType::Fire, true) => "Sparking up",
+        (PokemonType::Water, false) => "Diving into",
+        (PokemonType::Water, true) => "Flowing into",
+        (PokemonType::Electric, false) => "Zapping into",
+        (PokemonType::Electric, true) => "Supercharged for",
+        (PokemonType::Grass, false) => "Rooting into",
+        (PokemonType::Grass, true) => "Sprouting work on",
+        (PokemonType::Ice, false) => "Cool focus on",
+        (PokemonType::Ice, true) => "Crisp start on",
+        (PokemonType::Fighting, false) => "Stepping up for",
+        (PokemonType::Fighting, true) => "Ready to tackle",
+        (PokemonType::Poison, false) => "Dialing into",
+        (PokemonType::Poison, true) => "Brewing a fix for",
+        (PokemonType::Ground, false) => "Digging into",
+        (PokemonType::Ground, true) => "Laying groundwork for",
+        (PokemonType::Flying, false) => "Taking off on",
+        (PokemonType::Flying, true) => "Gliding into",
+        (PokemonType::Psychic, false) => "Locking onto",
+        (PokemonType::Psychic, true) => "Reading into",
+        (PokemonType::Bug, false) => "Zeroing in on",
+        (PokemonType::Bug, true) => "Buzzing into",
+        (PokemonType::Rock, false) => "Solid focus on",
+        (PokemonType::Rock, true) => "Locked in on",
+        (PokemonType::Ghost, false) => "Phasing into",
+        (PokemonType::Ghost, true) => "Tracking down",
+        (PokemonType::Dragon, false) => "Charging into",
+        (PokemonType::Dragon, true) => "Unleashing focus on",
+        (PokemonType::Dark, false) => "Slipping into",
+        (PokemonType::Dark, true) => "Sharpening focus on",
+        (PokemonType::Steel, false) => "Forging ahead on",
+        (PokemonType::Steel, true) => "Locking gears on",
+        (PokemonType::Fairy, false) => "Brewing up",
+        (PokemonType::Fairy, true) => "Weaving work on",
+        (PokemonType::Normal, false) => "Starting",
+        (PokemonType::Normal, true) => "Jumping onto",
+    }
+}
+
+fn doing_prefix(ty: PokemonType, alt: bool) -> &'static str {
+    match (ty, alt) {
+        (PokemonType::Fire, false) => "Fired up",
+        (PokemonType::Fire, true) => "Blazing along",
+        (PokemonType::Water, false) => "Smooth flow",
+        (PokemonType::Water, true) => "Riding the wave",
+        (PokemonType::Electric, false) => "High voltage",
+        (PokemonType::Electric, true) => "Spark mode",
+        (PokemonType::Grass, false) => "Growing steady",
+        (PokemonType::Grass, true) => "In full bloom",
+        (PokemonType::Ice, false) => "Staying cool",
+        (PokemonType::Ice, true) => "Frost-sharp",
+        (PokemonType::Fighting, false) => "Powering through",
+        (PokemonType::Fighting, true) => "All in",
+        (PokemonType::Poison, false) => "Distilling it",
+        (PokemonType::Poison, true) => "Brewing",
+        (PokemonType::Ground, false) => "Digging deep",
+        (PokemonType::Ground, true) => "Solid footing",
+        (PokemonType::Flying, false) => "Soaring along",
+        (PokemonType::Flying, true) => "Cruising",
+        (PokemonType::Psychic, false) => "Mind locked",
+        (PokemonType::Psychic, true) => "Scanning deep",
+        (PokemonType::Bug, false) => "Buzzing along",
+        (PokemonType::Bug, true) => "Full swarm",
+        (PokemonType::Rock, false) => "Rock-solid",
+        (PokemonType::Rock, true) => "Steady pace",
+        (PokemonType::Ghost, false) => "Phasing through",
+        (PokemonType::Ghost, true) => "In the shadows",
+        (PokemonType::Dragon, false) => "Full focus",
+        (PokemonType::Dragon, true) => "Dragon drive",
+        (PokemonType::Dark, false) => "Slick moves",
+        (PokemonType::Dark, true) => "Quiet focus",
+        (PokemonType::Steel, false) => "Forging ahead",
+        (PokemonType::Steel, true) => "Ironclad focus",
+        (PokemonType::Fairy, false) => "Working magic",
+        (PokemonType::Fairy, true) => "Sparkling along",
+        (PokemonType::Normal, false) => "On it",
+        (PokemonType::Normal, true) => "Steady pace",
+    }
+}
+
+fn snag_prefix(ty: PokemonType) -> &'static str {
+    match ty {
+        PokemonType::Fire => "Sparks flew",
+        PokemonType::Water => "Choppy waters",
+        PokemonType::Electric => "Short circuit",
+        PokemonType::Grass => "Tangled vines",
+        PokemonType::Ice => "Staying cool",
+        PokemonType::Fighting => "Took a hit",
+        PokemonType::Poison => "Bitter snag",
+        PokemonType::Ground => "Hit bedrock",
+        PokemonType::Flying => "Turbulence",
+        PokemonType::Psychic => "Static interference",
+        PokemonType::Bug => "Hit a knot",
+        PokemonType::Rock => "Rough patch",
+        PokemonType::Ghost => "Spooky snag",
+        PokemonType::Dragon => "Tough clash",
+        PokemonType::Dark => "Tricky trap",
+        PokemonType::Steel => "Clang",
+        PokemonType::Fairy => "Spell fizzled",
+        PokemonType::Normal => "Hit a snag",
+    }
+}
+
+fn finished_lead(ty: PokemonType, alt: bool) -> &'static str {
+    match (ty, alt) {
+        (PokemonType::Fire, false) => "Blazed through",
+        (PokemonType::Fire, true) => "Torched",
+        (PokemonType::Water, false) => "Smooth finish on",
+        (PokemonType::Water, true) => "Breezed past",
+        (PokemonType::Electric, false) => "Spark-fast finish on",
+        (PokemonType::Electric, true) => "Zapped through",
+        (PokemonType::Grass, false) => "Freshly wrapped",
+        (PokemonType::Grass, true) => "Bloomed through",
+        (PokemonType::Ice, false) => "Cool finish on",
+        (PokemonType::Ice, true) => "Cleanly iced",
+        (PokemonType::Fighting, false) => "Knockout finish on",
+        (PokemonType::Fighting, true) => "Crushed",
+        (PokemonType::Poison, false) => "Cleanly resolved",
+        (PokemonType::Poison, true) => "Neutralized",
+        (PokemonType::Ground, false) => "Solid landing on",
+        (PokemonType::Ground, true) => "Grounded",
+        (PokemonType::Flying, false) => "Breezed through",
+        (PokemonType::Flying, true) => "Soared past",
+        (PokemonType::Psychic, false) => "Nailed",
+        (PokemonType::Psychic, true) => "Solved",
+        (PokemonType::Bug, false) => "Zipped through",
+        (PokemonType::Bug, true) => "Wrapped up",
+        (PokemonType::Rock, false) => "Rock-solid finish on",
+        (PokemonType::Rock, true) => "Locked down",
+        (PokemonType::Ghost, false) => "Solved",
+        (PokemonType::Ghost, true) => "Cleared",
+        (PokemonType::Dragon, false) => "Legendary finish on",
+        (PokemonType::Dragon, true) => "Dominated",
+        (PokemonType::Dark, false) => "Slick finish on",
+        (PokemonType::Dark, true) => "Outsmarted",
+        (PokemonType::Steel, false) => "Polished",
+        (PokemonType::Steel, true) => "Forged",
+        (PokemonType::Fairy, false) => "Charmed through",
+        (PokemonType::Fairy, true) => "Sparkled through",
+        (PokemonType::Normal, false) => "Finished",
+        (PokemonType::Normal, true) => "Wrapped up",
+    }
+}
+
+/// Deterministically builds a concrete, task-aware speech line across all 5 task phases
+/// (`Starting`, `Doing`, `HitSnag`, `Finished`, `Committed`) using Pokémon-type flair
+/// and honest context fallback (`Ticket -> Topic/File/Step -> Repo/App`).
+pub fn pick_task_speech(
+    event: TaskSpeechEvent<'_>,
+    primary_type: Option<PokemonType>,
+    seed: u64,
+) -> (String, SpeechTone) {
+    let ty = primary_type.unwrap_or(PokemonType::Normal);
+    let alt = (seed % 2) == 1;
+
+    match event {
+        TaskSpeechEvent::Starting { ctx } => {
+            let pfx = ctx.provider_prefix();
+            let lead = starting_lead(ty, alt);
+            let subj = ctx.subject_label(true);
+            (format!("{pfx}{lead} {subj}!"), SpeechTone::Normal)
+        }
+        TaskSpeechEvent::Doing { ctx } => {
+            let pfx = ctx.provider_prefix();
+            let lead = doing_prefix(ty, alt);
+            let body = if let Some(ref action) = ctx.action {
+                let act_phrase = action.short_phrase();
+                match (ctx.ticket.as_deref(), ctx.topic.as_deref(), ctx.repo_name.as_deref()) {
+                    (Some(tk), _, _) => format!("{lead} — {act_phrase} for {tk}..."),
+                    (None, Some(tp), _) => {
+                        let short_tp = truncate_words(tp, 24);
+                        format!("{lead} — {act_phrase} ({short_tp})...")
+                    }
+                    (None, None, Some(repo)) => format!("{lead} — {act_phrase} in {repo}..."),
+                    (None, None, None) => format!("{lead} — {act_phrase}..."),
+                }
+            } else if ctx.ticket.is_some() || ctx.topic.is_some() {
+                let subj = ctx.subject_label(true);
+                format!("{lead} on {subj}...")
+            } else {
+                // Honest active-app fallback (never fake "Let's squash this bug!")
+                format!("{lead} with you in {}...", ctx.app_name)
+            };
+            (format!("{pfx}{body}"), SpeechTone::Normal)
+        }
+        TaskSpeechEvent::HitSnag { ctx } => {
+            let pfx = ctx.provider_prefix();
+            let lead = snag_prefix(ty);
+            let snag = ctx.snag.as_deref().unwrap_or("command failed");
+            let subj = ctx.subject_label(false);
+            (format!("{pfx}{lead} — {snag} on {subj}!"), SpeechTone::Snag)
+        }
+        TaskSpeechEvent::Finished { ctx, exp, coins } => {
+            let pfx = ctx.provider_prefix();
+            let lead = finished_lead(ty, alt);
+            let subj = match (ctx.ticket.as_deref(), ctx.topic.as_deref()) {
+                (Some(tk), Some(tp)) if tp.chars().count() <= 22 => format!("{tk} ({tp})"),
+                (Some(tk), _) => tk.to_string(),
+                (None, Some(tp)) => truncate_words(tp, 30),
+                (None, None) => ctx
+                    .repo_name
+                    .clone()
+                    .unwrap_or_else(|| ctx.app_name.clone()),
+            };
+            (
+                format!("{pfx}{lead} {subj}!  +{exp} XP (+{})", format_price(coins)),
+                SpeechTone::Done,
+            )
+        }
+        TaskSpeechEvent::Committed { ctx, exp, coins } => {
+            let pfx = ctx.provider_prefix();
+            let detail = match (ctx.ticket.as_deref(), ctx.commit_subject.as_deref()) {
+                (Some(tk), Some(subj)) => {
+                    if subj.to_ascii_lowercase().contains(&tk.to_ascii_lowercase()) {
+                        truncate_words(subj, 42)
+                    } else {
+                        format!("{tk}: {}", truncate_words(subj, 32))
+                    }
+                }
+                (Some(tk), None) => tk.to_string(),
+                (None, Some(subj)) => truncate_words(subj, 42),
+                (None, None) => ctx
+                    .repo_name
+                    .clone()
+                    .unwrap_or_else(|| ctx.app_name.clone()),
+            };
+            (
+                format!(
+                    "{pfx}Committed {detail}!  +{exp} XP (+{})",
+                    format_price(coins)
+                ),
+                SpeechTone::Done,
+            )
+        }
+    }
+}
+
+/// Picks a randomized 5-state task-aware speech line using thread-local RNG.
+pub fn random_task_speech(
+    event: TaskSpeechEvent<'_>,
+    primary_type: Option<PokemonType>,
+) -> (String, SpeechTone) {
+    let seed: u64 = rand::thread_rng().r#gen();
+    pick_task_speech(event, primary_type, seed)
 }

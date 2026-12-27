@@ -4,6 +4,7 @@ use crate::signals::hooks::is_hook_installed;
 use crate::signals::log_tail::{
     DesktopActivityTracker, LogTailMetrics, ProviderLogTracker, SessionCooldownFilter,
 };
+use crate::signals::task_context::{TaskPhase, TaskUpdate};
 use crate::signals::{SignalEvent, SignalSource};
 use std::collections::HashMap;
 use std::fs;
@@ -29,6 +30,7 @@ pub struct ConnectorStatus {
 #[derive(Debug, Clone)]
 pub enum ConnectorUpdate {
     Signal(SignalEvent),
+    TaskActivity(TaskUpdate),
     ActiveApp(Option<&'static str>),
     Statuses(Vec<ConnectorStatus>),
 }
@@ -405,6 +407,7 @@ pub struct ConnectorDaemonState {
     last_active_app: Option<&'static str>,
     last_status_refresh: Option<Instant>,
     last_cfg: Option<ConnectionsConfig>,
+    custom_ticket_pattern: Option<String>,
     pub hook_reads: usize,
     pub child_processes: usize,
 }
@@ -445,9 +448,16 @@ impl ConnectorDaemonState {
             last_active_app: None,
             last_status_refresh: None,
             last_cfg: None,
+            custom_ticket_pattern: None,
             hook_reads: 0,
             child_processes: 0,
         }
+    }
+
+    pub fn set_custom_ticket_pattern(&mut self, pattern: Option<String>) {
+        self.custom_ticket_pattern = pattern
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
     }
 
     pub fn new_default(now: Instant) -> Self {
@@ -521,9 +531,17 @@ impl ConnectorDaemonState {
             if !enabled {
                 continue;
             }
-            for ev in tr.poll(now) {
+            let (events, task_updates) =
+                tr.poll_with_tasks(now, self.custom_ticket_pattern.as_deref());
+            for upd in task_updates {
+                updates.push(ConnectorUpdate::TaskActivity(upd));
+            }
+            for ev in events {
                 if self.cooldown.allow(&ev, now) {
                     updates.push(ConnectorUpdate::Signal(ev));
+                } else if let Some(upd) = ev.task_update {
+                    // Forward mid-task tool step updates even when EXP cooldown suppresses a duplicate burst.
+                    updates.push(ConnectorUpdate::TaskActivity(upd));
                 }
             }
         }
@@ -599,6 +617,17 @@ impl ConnectorDaemonState {
                     source: SignalSource::Desktop,
                     event_key: None,
                     session_key: None,
+                    task_update: Some(TaskUpdate {
+                        provider: id.to_string(),
+                        session_key: None,
+                        phase: TaskPhase::Finished,
+                        ticket: None,
+                        topic: None,
+                        action: None,
+                        snag: None,
+                        commit_subject: None,
+                        cwd_hint: None,
+                    }),
                 }));
             }
         }
@@ -625,10 +654,26 @@ pub fn spawn_connector_daemon_with_wakeup(
     refresh_statuses: Arc<AtomicBool>,
     wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Receiver<ConnectorUpdate> {
+    spawn_connector_daemon_with_options(config, None, stop, refresh_statuses, wakeup)
+}
+
+/// Full daemon spawner that also shares live `custom_ticket_pattern` updates from Settings.
+pub fn spawn_connector_daemon_with_options(
+    config: Arc<RwLock<ConnectionsConfig>>,
+    ticket_pattern: Option<Arc<RwLock<Option<String>>>>,
+    stop: Arc<AtomicBool>,
+    refresh_statuses: Arc<AtomicBool>,
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Receiver<ConnectorUpdate> {
     let (tx, rx) = mpsc::channel();
 
     thread::spawn(move || {
         let mut daemon = ConnectorDaemonState::new_default(Instant::now());
+        if let Some(ref tp) = ticket_pattern
+            && let Ok(g) = tp.read()
+        {
+            daemon.set_custom_ticket_pattern(g.clone());
+        }
         // Initial seed + off-UI-thread status inspection ONLY for currently enabled providers
         let init_cfg = config.read().map(|g| g.clone()).unwrap_or_default();
         let init_updates = daemon.poll_tick(Instant::now(), &init_cfg, true, 0);
@@ -663,6 +708,11 @@ pub fn spawn_connector_daemon_with_wakeup(
             let elapsed_secs = now.duration_since(last_tick).as_secs().max(1);
             last_tick = now;
             let cfg_snap = config.read().map(|g| g.clone()).unwrap_or_default();
+            if let Some(ref tp) = ticket_pattern
+                && let Ok(g) = tp.read()
+            {
+                daemon.set_custom_ticket_pattern(g.clone());
+            }
 
             let updates = daemon.poll_tick(now, &cfg_snap, explicit_refresh, elapsed_secs);
             let any = !updates.is_empty();

@@ -5,8 +5,11 @@ use crate::config::{AppConfig, AppPaths};
 use crate::data::Pokedex;
 use crate::data::species::{PokemonType, pretty_item_key};
 use crate::game::{AwardResult, TaskSignalKind};
-use crate::pet::speech::{SpeechEvent, random_speech};
+use crate::pet::speech::{
+    SpeechEvent, SpeechTone, TaskSpeechEvent, random_speech, random_task_speech,
+};
 use crate::signals::CompanionMood;
+use crate::signals::task_context::{PinnedTask, TaskContext};
 use anyhow::{Context, Result, anyhow, bail};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -34,6 +37,12 @@ pub struct CliMoodSignal {
     pub toast_id: i64,
     pub toast_text: Option<String>,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub speech_tone: Option<String>,
+    #[serde(default)]
+    pub active_task_label: Option<String>,
+    #[serde(default)]
+    pub active_ticket: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -259,6 +268,10 @@ pub fn cli_mood_path(paths: &AppPaths) -> PathBuf {
 
 pub fn pet_pos_path(paths: &AppPaths) -> PathBuf {
     paths.runtime_dir.join("pet_pos.json")
+}
+
+pub fn pinned_task_path(paths: &AppPaths) -> PathBuf {
+    paths.runtime_dir.join("pinned_task.json")
 }
 
 fn sessions_dir(paths: &AppPaths) -> PathBuf {
@@ -866,12 +879,47 @@ pub fn save_pet_pos(paths: &AppPaths, pos: PetPos) -> Result<()> {
     write_json_atomic(&pet_pos_path(paths), &pos)
 }
 
+/// Loads the optional user-pinned ephemeral task (`poke task ...` / Trainer Hub UI).
+pub fn load_pinned_task(paths: &AppPaths) -> Option<PinnedTask> {
+    let raw = fs::read_to_string(pinned_task_path(paths)).ok()?;
+    serde_json::from_str::<PinnedTask>(&raw).ok()
+}
+
+/// Atomically writes the optional user-pinned ephemeral task with owner-only permissions.
+pub fn save_pinned_task(paths: &AppPaths, task: &PinnedTask) -> Result<()> {
+    paths.ensure_dirs()?;
+    set_owner_only_dir(&paths.runtime_dir);
+    write_json_atomic_private(&pinned_task_path(paths), task)
+}
+
+/// Clears the optional user-pinned ephemeral task if present.
+pub fn clear_pinned_task(paths: &AppPaths) -> Result<()> {
+    let path = pinned_task_path(paths);
+    if path.exists() {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
 /// Writes live CLI mood & optional toast message for the running native GUI to display.
 pub fn write_cli_mood(
     paths: &AppPaths,
     provider: &str,
     mood: CompanionMood,
     toast: Option<String>,
+) -> Result<()> {
+    write_cli_mood_with_task(paths, provider, mood, toast, SpeechTone::Normal, None, None)
+}
+
+/// Extended CLI mood writer that also carries ephemeral speech tone & active task label/ticket.
+pub fn write_cli_mood_with_task(
+    paths: &AppPaths,
+    provider: &str,
+    mood: CompanionMood,
+    toast: Option<String>,
+    tone: SpeechTone,
+    active_task_label: Option<String>,
+    active_ticket: Option<String>,
 ) -> Result<()> {
     paths.ensure_dirs()?;
     let path = cli_mood_path(paths);
@@ -894,8 +942,11 @@ pub fn write_cli_mood(
         toast_id,
         toast_text: toast,
         updated_at_ms: ts,
+        speech_tone: Some(tone.as_str().to_string()),
+        active_task_label,
+        active_ticket,
     };
-    write_json_atomic(&path, &sig)
+    write_json_atomic_private(&path, &sig)
 }
 
 pub fn read_cli_mood(paths: &AppPaths) -> Option<CliMoodSignal> {
@@ -985,6 +1036,117 @@ pub fn speech_from_award(
     }
 
     (toast, mood)
+}
+
+/// Formats an `AwardResult` into a task-aware speech bubble string, companion mood, and tone,
+/// prioritizing rare game milestones (`EvolveReady`, `LevelUp`, `WildSpawn`, `ItemDrop`) on the
+/// same tick and using `TaskContext` when `config.hud.task_aware_speech` is enabled.
+pub fn speech_from_award_with_task(
+    res: &AwardResult,
+    kind: Option<TaskSignalKind>,
+    task_ctx: Option<&TaskContext>,
+    partner_type: Option<PokemonType>,
+    pokedex: &Pokedex,
+    config: &AppConfig,
+) -> (Option<String>, CompanionMood, SpeechTone) {
+    // Rare game milestones retain top priority on the same tick
+    if res.pending_evolution.is_some() {
+        play_sfx(&config.audio, SfxKind::LevelUp);
+        return (
+            Some(random_speech(
+                SpeechEvent::EvolveReady {
+                    level: res.new_level,
+                },
+                partner_type,
+            )),
+            CompanionMood::Celebrating,
+            SpeechTone::Milestone,
+        );
+    }
+    if res.leveled_up {
+        play_sfx(&config.audio, SfxKind::LevelUp);
+        return (
+            Some(random_speech(
+                SpeechEvent::LevelUp {
+                    level: res.new_level,
+                },
+                partner_type,
+            )),
+            CompanionMood::Celebrating,
+            SpeechTone::Milestone,
+        );
+    }
+    if let Some(ref wild) = res.spawned_encounter {
+        play_sfx(&config.audio, SfxKind::Encounter);
+        let wname = pokedex
+            .get(wild.species_id)
+            .map(|s| s.name.as_str())
+            .unwrap_or("Pokemon");
+        return (
+            Some(random_speech(
+                SpeechEvent::WildSpawn {
+                    name: wname,
+                    is_shiny: wild.is_shiny,
+                },
+                partner_type,
+            )),
+            CompanionMood::Idle,
+            SpeechTone::Milestone,
+        );
+    }
+    if !res.dropped_items.is_empty() {
+        let drops: Vec<String> = res
+            .dropped_items
+            .iter()
+            .map(|(k, q)| format!("{q}x {}", pretty_item_key(k)))
+            .collect();
+        let label = drops.join(", ");
+        return (
+            Some(random_speech(SpeechEvent::ItemDrop { label: &label }, partner_type)),
+            CompanionMood::Celebrating,
+            SpeechTone::Milestone,
+        );
+    }
+
+    if config.hud.task_aware_speech
+        && let Some(ctx) = task_ctx
+    {
+        if matches!(kind, Some(TaskSignalKind::GitCommit)) {
+            let (line, tone) = random_task_speech(
+                TaskSpeechEvent::Committed {
+                    ctx,
+                    exp: res.exp_gained,
+                    coins: res.coins_gained,
+                },
+                partner_type,
+            );
+            return (Some(line), CompanionMood::Celebrating, tone);
+        }
+        if matches!(kind, Some(TaskSignalKind::ToolBurst)) {
+            let (line, tone) =
+                random_task_speech(TaskSpeechEvent::Doing { ctx }, partner_type);
+            return (Some(line), CompanionMood::Thinking, tone);
+        }
+        if res.exp_gained >= 15 {
+            let (line, tone) = random_task_speech(
+                TaskSpeechEvent::Finished {
+                    ctx,
+                    exp: res.exp_gained,
+                    coins: res.coins_gained,
+                },
+                partner_type,
+            );
+            return (Some(line), CompanionMood::Celebrating, tone);
+        }
+    }
+
+    let (toast, mood) = speech_from_award(res, kind, partner_type, pokedex, config);
+    let tone = if matches!(mood, CompanionMood::Celebrating) {
+        SpeechTone::Done
+    } else {
+        SpeechTone::Normal
+    };
+    (toast, mood, tone)
 }
 
 /// Backward-compatible helper wrapping `speech_from_award` for CLI/hooks/tests.

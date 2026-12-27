@@ -1,5 +1,9 @@
 use crate::game::TaskSignalKind;
-use crate::signals::adapters::classify_log_line;
+use crate::signals::adapters::parse_log_line_details;
+use crate::signals::task_context::{
+    TaskPhase, TaskUpdate, ToolAction, classify_snag, classify_tool_call, extract_ticket,
+    extract_topic, unwrap_user_prompt,
+};
 use crate::signals::{SignalEvent, SignalSource};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -89,8 +93,24 @@ struct TrackedFile {
     skip_until_newline: bool,
     whole_json_mtime: Option<SystemTime>,
     whole_json_len: u64,
-    whole_json_counts: Option<(usize, usize)>,
+    whole_json_counts: Option<GeminiJsonBaseline>,
     last_activity: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GeminiJsonBaseline {
+    turns: usize,
+    tools: usize,
+    user_msgs: usize,
+    errors: usize,
+}
+
+#[derive(Debug, Clone)]
+struct GeminiJsonSnapshot {
+    baseline: GeminiJsonBaseline,
+    latest_user_prompt: Option<String>,
+    latest_tool_action: Option<(ToolAction, Option<PathBuf>)>,
+    latest_error_text: Option<String>,
 }
 
 /// Shared incremental file-tail state machine used by both CLI adapters and the GUI connector daemon.
@@ -167,13 +187,23 @@ impl ProviderLogTracker {
 
     /// Polls enabled roots incrementally and returns newly observed signal events.
     pub fn poll(&mut self, now: Instant) -> Vec<SignalEvent> {
+        self.poll_with_tasks(now, None).0
+    }
+
+    /// Polls enabled roots incrementally and returns both EXP-eligible `SignalEvent`s
+    /// (with attached `TaskUpdate`s) and standalone non-EXP `TaskUpdate`s (`Starting`, `HitSnag`).
+    pub fn poll_with_tasks(
+        &mut self,
+        now: Instant,
+        custom_ticket_pattern: Option<&str>,
+    ) -> (Vec<SignalEvent>, Vec<TaskUpdate>) {
         if !self.enabled {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
 
         if !self.seeded {
             self.seed_all(now);
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
 
         // 1. Cheap directory mtime check: only scan directories whose mtime actually changed!
@@ -228,6 +258,7 @@ impl ProviderLogTracker {
 
         // 2. Poll all tracked active files incrementally
         let mut events = Vec::new();
+        let mut task_updates = Vec::new();
         let tracked_paths: Vec<PathBuf> = self.tracked.keys().cloned().collect();
         let mut missing_paths = Vec::new();
 
@@ -246,8 +277,10 @@ impl ProviderLogTracker {
                         &meta,
                         tf,
                         now,
+                        custom_ticket_pattern,
                         &mut self.metrics,
                         &mut events,
+                        &mut task_updates,
                     );
                 } else {
                     Self::poll_jsonl_file(
@@ -257,8 +290,10 @@ impl ProviderLogTracker {
                         &meta,
                         tf,
                         now,
+                        custom_ticket_pattern,
                         &mut self.metrics,
                         &mut events,
+                        &mut task_updates,
                     );
                 }
             }
@@ -269,7 +304,7 @@ impl ProviderLogTracker {
         }
         self.evict_excess_tracked();
 
-        events
+        (events, task_updates)
     }
 
     fn seed_all(&mut self, now: Instant) {
@@ -413,15 +448,26 @@ impl ProviderLogTracker {
                 if seed_at_eof {
                     let mtime = meta.modified().ok();
                     let len = meta.len();
-                    let counts = read_and_parse_gemini_json(&path, &mut self.metrics);
-                    if counts.is_some() {
-                        (0, None, mtime, len, counts)
+                    let snap = read_and_parse_gemini_json(&path, &mut self.metrics);
+                    if let Some(s) = snap {
+                        (0, None, mtime, len, Some(s.baseline))
                     } else {
                         // Partial/corrupt JSON at seed time: leave baseline unset so next valid parse establishes it.
                         (0, None, None, 0, None)
                     }
                 } else {
-                    (0, None, None, 0, Some((0, 0)))
+                    (
+                        0,
+                        None,
+                        None,
+                        0,
+                        Some(GeminiJsonBaseline {
+                            turns: 0,
+                            tools: 0,
+                            user_msgs: 0,
+                            errors: 0,
+                        }),
+                    )
                 }
             } else if seed_at_eof {
                 let len = meta.len();
@@ -473,8 +519,10 @@ impl ProviderLogTracker {
         meta: &fs::Metadata,
         tf: &mut TrackedFile,
         now: Instant,
+        custom_ticket_pattern: Option<&str>,
         metrics: &mut LogTailMetrics,
         events: &mut Vec<SignalEvent>,
+        task_updates: &mut Vec<TaskUpdate>,
     ) {
         let mtime = meta.modified().ok();
         let len = meta.len();
@@ -486,7 +534,7 @@ impl ProviderLogTracker {
         }
 
         // Only advance baseline after a complete, valid JSON parse!
-        let Some((turns, tools)) = read_and_parse_gemini_json(path, metrics) else {
+        let Some(snap) = read_and_parse_gemini_json(path, metrics) else {
             return;
         };
 
@@ -496,12 +544,59 @@ impl ProviderLogTracker {
 
         let Some(prev) = tf.whole_json_counts else {
             // Baseline established after a partial seed file became valid JSON.
-            tf.whole_json_counts = Some((turns, tools));
+            tf.whole_json_counts = Some(snap.baseline);
             return;
         };
-        tf.whole_json_counts = Some((turns, tools));
+        tf.whole_json_counts = Some(snap.baseline);
 
-        if turns > prev.0 {
+        // Extract prompt ticket/topic if present
+        let (prompt_ticket, prompt_topic) = match snap.latest_user_prompt.as_deref() {
+            Some(raw_p) => {
+                let unwrapped = unwrap_user_prompt(raw_p);
+                let tk = extract_ticket(&unwrapped, custom_ticket_pattern);
+                let tp = extract_topic(&unwrapped, tk.as_deref());
+                (tk, tp)
+            }
+            None => (None, None),
+        };
+
+        if snap.baseline.user_msgs > prev.user_msgs
+            && (prompt_ticket.is_some() || prompt_topic.is_some())
+        {
+            task_updates.push(TaskUpdate {
+                provider: provider_id.to_string(),
+                session_key: Some(tf.session_key.clone()),
+                phase: TaskPhase::Starting,
+                ticket: prompt_ticket.clone(),
+                topic: prompt_topic.clone(),
+                action: None,
+                snag: None,
+                commit_subject: None,
+                cwd_hint: None,
+            });
+        }
+
+        if snap.baseline.errors > prev.errors {
+            let snag = snap
+                .latest_error_text
+                .as_deref()
+                .map(classify_snag)
+                .unwrap_or_else(|| "command failed".to_string());
+            task_updates.push(TaskUpdate {
+                provider: provider_id.to_string(),
+                session_key: Some(tf.session_key.clone()),
+                phase: TaskPhase::HitSnag,
+                ticket: prompt_ticket.clone(),
+                topic: prompt_topic.clone(),
+                action: None,
+                snag: Some(snag),
+                commit_subject: None,
+                cwd_hint: None,
+            });
+        }
+
+        if snap.baseline.turns > prev.turns {
+            let turns = snap.baseline.turns;
             events.push(SignalEvent {
                 provider: provider_id.to_string(),
                 kind: TaskSignalKind::AiTurn,
@@ -509,8 +604,24 @@ impl ProviderLogTracker {
                 source: SignalSource::Log,
                 event_key: Some(format!("json:{}:{}:turn:{turns}", adapter_key, tf.session_key)),
                 session_key: Some(tf.session_key.clone()),
+                task_update: Some(TaskUpdate {
+                    provider: provider_id.to_string(),
+                    session_key: Some(tf.session_key.clone()),
+                    phase: TaskPhase::Finished,
+                    ticket: prompt_ticket,
+                    topic: prompt_topic,
+                    action: None,
+                    snag: None,
+                    commit_subject: None,
+                    cwd_hint: None,
+                }),
             });
-        } else if tools > prev.1 {
+        } else if snap.baseline.tools > prev.tools {
+            let tools = snap.baseline.tools;
+            let (action, cwd_hint) = match snap.latest_tool_action {
+                Some((a, c)) => (Some(a), c),
+                None => (None, None),
+            };
             events.push(SignalEvent {
                 provider: provider_id.to_string(),
                 kind: TaskSignalKind::ToolBurst,
@@ -518,6 +629,17 @@ impl ProviderLogTracker {
                 source: SignalSource::Log,
                 event_key: Some(format!("json:{}:{}:tool:{tools}", adapter_key, tf.session_key)),
                 session_key: Some(tf.session_key.clone()),
+                task_update: Some(TaskUpdate {
+                    provider: provider_id.to_string(),
+                    session_key: Some(tf.session_key.clone()),
+                    phase: TaskPhase::Doing,
+                    ticket: prompt_ticket,
+                    topic: prompt_topic,
+                    action,
+                    snag: None,
+                    commit_subject: None,
+                    cwd_hint,
+                }),
             });
         }
     }
@@ -530,8 +652,10 @@ impl ProviderLogTracker {
         meta: &fs::Metadata,
         tf: &mut TrackedFile,
         now: Instant,
+        custom_ticket_pattern: Option<&str>,
         metrics: &mut LogTailMetrics,
         events: &mut Vec<SignalEvent>,
+        task_updates: &mut Vec<TaskUpdate>,
     ) {
         let cur_identity = FileIdentity::from_meta(path, meta);
         let cur_len = meta.len();
@@ -628,41 +752,85 @@ impl ProviderLogTracker {
                     continue;
                 }
 
-                let classified = if is_codex_history {
-                    Some((TaskSignalKind::AiTurn, "Codex prompt completed".to_string()))
-                } else {
-                    classify_log_line(adapter_key, trimmed)
-                };
+                let (extracted_id, extracted_session) = extract_json_event_and_session(trimmed);
+                let session_key = extracted_session
+                    .map(|s| format!("{}:{}", normalize_provider_key(provider_id), hash_hex(&s)))
+                    .unwrap_or_else(|| tf.session_key.clone());
 
-                if let Some((kind, summary)) = classified {
-                    let (extracted_id, extracted_session) = extract_json_event_and_session(trimmed);
-                    let session_key = extracted_session
-                        .map(|s| format!("{}:{}", normalize_provider_key(provider_id), hash_hex(&s)))
-                        .unwrap_or_else(|| tf.session_key.clone());
+                if is_codex_history {
+                    let (ticket, topic) =
+                        extract_codex_history_prompt(trimmed, custom_ticket_pattern);
                     let event_key = match extracted_id {
                         Some(id) => format!(
                             "evt:{}:{}:{}",
                             normalize_provider_key(provider_id),
-                            kind.key(),
+                            TaskSignalKind::AiTurn.key(),
                             hash_hex(&id)
                         ),
                         None => format!(
                             "jsonl:{}:{}:{}:{}",
                             adapter_key,
                             tf.identity.opaque_hex(),
-                            kind.key(),
+                            TaskSignalKind::AiTurn.key(),
                             line_end_offset
                         ),
                     };
-
                     events.push(SignalEvent {
                         provider: provider_id.to_string(),
-                        kind,
-                        summary,
+                        kind: TaskSignalKind::AiTurn,
+                        summary: "Codex prompt completed".to_string(),
                         source: SignalSource::Log,
                         event_key: Some(event_key),
-                        session_key: Some(session_key),
+                        session_key: Some(session_key.clone()),
+                        task_update: Some(TaskUpdate {
+                            provider: provider_id.to_string(),
+                            session_key: Some(session_key),
+                            phase: TaskPhase::Starting,
+                            ticket,
+                            topic,
+                            action: None,
+                            snag: None,
+                            commit_subject: None,
+                            cwd_hint: None,
+                        }),
                     });
+                } else {
+                    let parsed = parse_log_line_details(
+                        adapter_key,
+                        provider_id,
+                        Some(session_key.clone()),
+                        trimmed,
+                        custom_ticket_pattern,
+                    );
+                    if let Some((kind, summary)) = parsed.signal {
+                        let event_key = match extracted_id {
+                            Some(id) => format!(
+                                "evt:{}:{}:{}",
+                                normalize_provider_key(provider_id),
+                                kind.key(),
+                                hash_hex(&id)
+                            ),
+                            None => format!(
+                                "jsonl:{}:{}:{}:{}",
+                                adapter_key,
+                                tf.identity.opaque_hex(),
+                                kind.key(),
+                                line_end_offset
+                            ),
+                        };
+
+                        events.push(SignalEvent {
+                            provider: provider_id.to_string(),
+                            kind,
+                            summary,
+                            source: SignalSource::Log,
+                            event_key: Some(event_key),
+                            session_key: Some(session_key),
+                            task_update: parsed.task_update,
+                        });
+                    } else if let Some(upd) = parsed.task_update {
+                        task_updates.push(upd);
+                    }
                 }
             } else {
                 // Incomplete trailing record without '\n': retain in partial_buf up to byte cap!
@@ -816,52 +984,115 @@ impl DesktopActivityTracker {
 
 /// Parses a Gemini JSON chat file structurally; returns `None` if the JSON is incomplete/invalid.
 pub fn parse_gemini_json_counts(raw: &str) -> Option<(usize, usize)> {
-    let val: Value = serde_json::from_str(raw).ok()?;
-    let mut turns = 0usize;
-    let mut tools = 0usize;
-    count_gemini_value(&val, &mut turns, &mut tools);
-    Some((turns, tools))
+    let snap = parse_gemini_json_snapshot(raw)?;
+    Some((snap.baseline.turns, snap.baseline.tools))
 }
 
-fn count_gemini_value(val: &Value, turns: &mut usize, tools: &mut usize) {
+fn parse_gemini_json_snapshot(raw: &str) -> Option<GeminiJsonSnapshot> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let mut snap = GeminiJsonSnapshot {
+        baseline: GeminiJsonBaseline {
+            turns: 0,
+            tools: 0,
+            user_msgs: 0,
+            errors: 0,
+        },
+        latest_user_prompt: None,
+        latest_tool_action: None,
+        latest_error_text: None,
+    };
+    collect_gemini_value(&val, &mut snap);
+    Some(snap)
+}
+
+fn collect_gemini_value(val: &Value, snap: &mut GeminiJsonSnapshot) {
     match val {
         Value::Object(map) => {
-            if matches!(
-                map.get("type").and_then(Value::as_str),
-                Some("gemini")
-            ) || matches!(
-                map.get("role").and_then(Value::as_str),
-                Some("model")
-            ) {
-                *turns += 1;
+            let ty = map.get("type").and_then(Value::as_str);
+            let role = map.get("role").and_then(Value::as_str);
+            if matches!(ty, Some("user")) || matches!(role, Some("user")) {
+                snap.baseline.user_msgs += 1;
+                if let Some(txt) = map
+                    .get("content")
+                    .or_else(|| map.get("text"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    snap.latest_user_prompt = Some(txt.to_string());
+                }
+            }
+            if matches!(ty, Some("gemini")) || matches!(role, Some("model")) {
+                snap.baseline.turns += 1;
             }
             if let Some(tc) = map.get("toolCalls") {
                 match tc {
-                    Value::Array(arr) => *tools += arr.len().max(1),
-                    _ => *tools += 1,
+                    Value::Array(arr) => {
+                        snap.baseline.tools += arr.len().max(1);
+                        if let Some(last) = arr.last() {
+                            let name = last.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            let args = last.get("args").or_else(|| last.get("arguments"));
+                            snap.latest_tool_action = Some(classify_tool_call(name, args, None));
+                        }
+                    }
+                    _ => snap.baseline.tools += 1,
                 }
             }
-            if map.contains_key("functionCall") {
-                *tools += 1;
+            if let Some(fc) = map.get("functionCall") {
+                snap.baseline.tools += 1;
+                let name = fc.get("name").and_then(Value::as_str).unwrap_or("tool");
+                let args = fc.get("args").or_else(|| fc.get("arguments"));
+                snap.latest_tool_action = Some(classify_tool_call(name, args, None));
+            }
+            if map.get("isError").and_then(Value::as_bool) == Some(true)
+                || map
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+            {
+                snap.baseline.errors += 1;
+                snap.latest_error_text = map
+                    .get("error")
+                    .or_else(|| map.get("content"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
             }
             for v in map.values() {
-                count_gemini_value(v, turns, tools);
+                collect_gemini_value(v, snap);
             }
         }
         Value::Array(arr) => {
             for item in arr {
-                count_gemini_value(item, turns, tools);
+                collect_gemini_value(item, snap);
             }
         }
         _ => {}
     }
 }
 
-fn read_and_parse_gemini_json(path: &Path, metrics: &mut LogTailMetrics) -> Option<(usize, usize)> {
+fn read_and_parse_gemini_json(path: &Path, metrics: &mut LogTailMetrics) -> Option<GeminiJsonSnapshot> {
     metrics.file_reads += 1;
     let raw = fs::read_to_string(path).ok()?;
     metrics.bytes_read += raw.len() as u64;
-    parse_gemini_json_counts(&raw)
+    parse_gemini_json_snapshot(&raw)
+}
+
+fn extract_codex_history_prompt(
+    line: &str,
+    custom_ticket_pattern: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line) else {
+        return (None, None);
+    };
+    let text = ["text", "prompt", "input", "message"]
+        .iter()
+        .find_map(|k| map.get(*k).and_then(Value::as_str));
+    let Some(raw) = text else {
+        return (None, None);
+    };
+    let unwrapped = unwrap_user_prompt(raw);
+    let ticket = extract_ticket(&unwrapped, custom_ticket_pattern);
+    let topic = extract_topic(&unwrapped, ticket.as_deref());
+    (ticket, topic)
 }
 
 fn read_prefix_hash(path: &Path, metrics: &mut LogTailMetrics) -> Option<u64> {

@@ -2796,6 +2796,7 @@ fn cross_process_and_cross_source_dedup_counts_one_turn_once_and_preserves_disti
         source: SignalSource::Pty,
         event_key: None,
         session_key: None,
+        task_update: None,
     };
 
     // Replay the same turn through hook, GUI, wrapper, and PTY -> EXACTLY ONE reward recorded!
@@ -2825,6 +2826,7 @@ fn cross_process_and_cross_source_dedup_counts_one_turn_once_and_preserves_disti
         source: SignalSource::Log,
         event_key: Some("evt:codex:turn:turn-100".to_string()),
         session_key: Some("codex:different_session_c".to_string()),
+        task_update: None,
     };
     let r_b = GameEngine::award_signal_event(&mut hook_store, &dex, &cfg, &sess_b_ev).unwrap();
     let r_c = GameEngine::award_signal_event(&mut gui_store, &dex, &cfg, &sess_c_log).unwrap();
@@ -3904,5 +3906,643 @@ fn multi_tick_gif_upload_completes_without_requeue_livelock() {
     pool.shutdown();
 }
 
+#[test]
+fn task_context_ticket_extraction_formats_false_positives_and_custom_regex() {
+    use crate::signals::task_context::{
+        extract_ticket, extract_ticket_from_branch, is_valid_custom_ticket_pattern,
+    };
+
+    // Standard tracker formats
+    assert_eq!(
+        extract_ticket("working on PROJ-123 fix oauth token", None).as_deref(),
+        Some("PROJ-123")
+    );
+    assert_eq!(
+        extract_ticket("investigate ab#9876 timeout", None).as_deref(),
+        Some("AB#9876")
+    );
+    assert_eq!(
+        extract_ticket("fix sc-4321 crash on macOS", None).as_deref(),
+        Some("sc-4321")
+    );
+    assert_eq!(
+        extract_ticket("review PR #45 comments", None).as_deref(),
+        Some("PR #45")
+    );
+    assert_eq!(
+        extract_ticket("fixes #128 retry logic", None).as_deref(),
+        Some("#128")
+    );
+    assert_eq!(
+        extract_ticket("check GH-77 regression", None).as_deref(),
+        Some("GH-77")
+    );
+
+    // Git branch names (case-insensitive normalization)
+    assert_eq!(
+        extract_ticket_from_branch("feat/proj-123-fix-oauth", None).as_deref(),
+        Some("PROJ-123")
+    );
+    assert_eq!(
+        extract_ticket_from_branch("fix/issue-42-login", None).as_deref(),
+        Some("#42")
+    );
+    assert_eq!(
+        extract_ticket_from_branch("feat/pr-89-refactor", None).as_deref(),
+        Some("PR #89")
+    );
+    assert_eq!(extract_ticket_from_branch("main", None), None);
+    assert_eq!(extract_ticket_from_branch("feat/123-no-prefix", None), None);
+
+    // False positives rejected (encodings, crypto, HTTP, models, CSS hex, line anchors, bare #1)
+    assert_eq!(
+        extract_ticket(
+            "Use UTF-8 with SHA-256 over HTTP-2 on GPT-4 with color #fff, #123abc, line #L10, and step #1",
+            None
+        ),
+        None
+    );
+
+    // Custom regex patterns
+    assert!(is_valid_custom_ticket_pattern("OPS-[0-9]{3,6}"));
+    assert!(is_valid_custom_ticket_pattern("(?i)case-\\d+"));
+    assert!(!is_valid_custom_ticket_pattern("[unclosed"));
+    assert_eq!(
+        extract_ticket("deploy OPS-4021 tonight", Some("OPS-[0-9]{3,6}")).as_deref(),
+        Some("OPS-4021")
+    );
+    assert_eq!(
+        extract_ticket("reopen Case-99 soon", Some("(?i)case-\\d+")).as_deref(),
+        Some("Case-99")
+    );
+}
+
+#[test]
+fn task_context_topic_extraction_secret_redaction_and_trivial_prompt_retention() {
+    use crate::signals::task_context::{
+        SessionTaskTracker, TaskPhase, TaskUpdate, extract_ticket, extract_topic, redact_secrets,
+        unwrap_user_prompt,
+    };
+    use std::time::{Duration, Instant};
+
+    // Antigravity XML + slash command unwrapping & deduplicating ticket from topic
+    let raw = "<USER_REQUEST>\n/grill-me please work on PROJ-123: fix OAuth token refresh\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>";
+    let unwrapped = unwrap_user_prompt(raw);
+    let ticket = extract_ticket(&unwrapped, None);
+    let topic = extract_topic(&unwrapped, ticket.as_deref());
+    assert_eq!(ticket.as_deref(), Some("PROJ-123"));
+    assert_eq!(topic.as_deref(), Some("work fix OAuth token refresh"));
+
+    // Secret redaction removes API keys, passwords, Bearer tokens, and JWTs
+    let secret_str = "PROJ-55 debug sk-ant-api03-1234567890abcdef password=mySuperSecret99 Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.sig";
+    let redacted = redact_secrets(secret_str);
+    assert!(!redacted.contains("sk-ant-api03"));
+    assert!(!redacted.contains("mySuperSecret99"));
+    assert!(!redacted.contains("eyJhbGci"));
+    assert!(redacted.contains("PROJ-55"));
+
+    // Trivial acknowledgements do not clobber active ticket/topic
+    assert_eq!(extract_topic("yes", None), None);
+    assert_eq!(extract_topic("implement please", None), None);
+    assert_eq!(extract_topic("continue", None), None);
+
+    let t0 = Instant::now();
+    let mut tracker = SessionTaskTracker::default();
+    let (ctx1, speak1) = tracker.observe(
+        &TaskUpdate {
+            provider: "claude_code".to_string(),
+            session_key: Some("claude:s1".to_string()),
+            phase: TaskPhase::Starting,
+            ticket: Some("PROJ-123".to_string()),
+            topic: Some("fix OAuth token refresh".to_string()),
+            action: None,
+            snag: None,
+            commit_subject: None,
+            cwd_hint: None,
+        },
+        t0,
+    );
+    assert!(speak1);
+    assert_eq!(ctx1.ticket.as_deref(), Some("PROJ-123"));
+
+    // Follow-up trivial "implement please" emits ticket=None, topic=None -> retains PROJ-123!
+    let (ctx2, speak2) = tracker.observe(
+        &TaskUpdate {
+            provider: "claude_code".to_string(),
+            session_key: Some("claude:s1".to_string()),
+            phase: TaskPhase::Starting,
+            ticket: None,
+            topic: None,
+            action: None,
+            snag: None,
+            commit_subject: None,
+            cwd_hint: None,
+        },
+        t0 + Duration::from_secs(10),
+    );
+    assert!(!speak2);
+    assert_eq!(ctx2.ticket.as_deref(), Some("PROJ-123"));
+    assert_eq!(ctx2.topic.as_deref(), Some("fix OAuth token refresh"));
+}
+
+#[test]
+fn session_task_tracker_precedence_doing_cooldown_git_branch_and_multi_session() {
+    use crate::pet::speech::{SpeechTone, TaskSpeechEvent, pick_task_speech};
+    use crate::signals::task_context::{
+        PinnedTask, SessionTaskTracker, TaskPhase, TaskUpdate, ToolAction, ToolCategory,
+        read_git_repo_and_branch,
+    };
+    use std::time::{Duration, Instant};
+
+    // Real filesystem `.git/HEAD` resolution (zero subprocesses)
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("my-service");
+    let nested_dir = repo_dir.join("src").join("auth");
+    std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    std::fs::create_dir_all(&nested_dir).unwrap();
+    std::fs::write(
+        repo_dir.join(".git").join("HEAD"),
+        "ref: refs/heads/feat/ENG-77-auth-fix\n",
+    )
+    .unwrap();
+
+    let (repo_name, branch_name) = read_git_repo_and_branch(&nested_dir);
+    assert_eq!(repo_name.as_deref(), Some("my-service"));
+    assert_eq!(branch_name.as_deref(), Some("feat/ENG-77-auth-fix"));
+
+    let t0 = Instant::now();
+    let mut tracker = SessionTaskTracker::default();
+
+    // 1. Only git branch available -> resolves ENG-77
+    let (ctx_branch, _) = tracker.observe(
+        &TaskUpdate {
+            provider: "claude_code".to_string(),
+            session_key: Some("claude:a".to_string()),
+            phase: TaskPhase::Doing,
+            ticket: None,
+            topic: None,
+            action: Some(ToolAction {
+                category: ToolCategory::Reading,
+                target: Some("auth.rs".to_string()),
+            }),
+            snag: None,
+            commit_subject: None,
+            cwd_hint: Some(nested_dir.clone()),
+        },
+        t0,
+    );
+    assert_eq!(ctx_branch.ticket.as_deref(), Some("ENG-77"));
+    assert_eq!(ctx_branch.repo_name.as_deref(), Some("my-service"));
+
+    // 2. Prompt ticket overrides git branch ticket (PROJ-123 > ENG-77)
+    let (ctx_prompt, speak_start) = tracker.observe(
+        &TaskUpdate {
+            provider: "claude_code".to_string(),
+            session_key: Some("claude:a".to_string()),
+            phase: TaskPhase::Starting,
+            ticket: Some("PROJ-123".to_string()),
+            topic: Some("fix login".to_string()),
+            action: None,
+            snag: None,
+            commit_subject: None,
+            cwd_hint: Some(nested_dir.clone()),
+        },
+        t0 + Duration::from_secs(1),
+    );
+    assert!(speak_start);
+    assert_eq!(ctx_prompt.ticket.as_deref(), Some("PROJ-123"));
+
+    // 3. Doing step immediately after Starting (<4s grace) does NOT clobber Starting bubble
+    let (_, speak_too_soon) = tracker.observe(
+        &TaskUpdate {
+            provider: "claude_code".to_string(),
+            session_key: Some("claude:a".to_string()),
+            phase: TaskPhase::Doing,
+            ticket: None,
+            topic: None,
+            action: Some(ToolAction {
+                category: ToolCategory::Editing,
+                target: Some("auth.rs".to_string()),
+            }),
+            snag: None,
+            commit_subject: None,
+            cwd_hint: None,
+        },
+        t0 + Duration::from_secs(2),
+    );
+    assert!(!speak_too_soon);
+
+    // 4. After grace (>=4s), Editing(auth.rs) speaks; repeating identical step does NOT speak;
+    //    switching to Testing within 10s cooldown waits, then speaks after 10s!
+    let edit_upd = TaskUpdate {
+        provider: "claude_code".to_string(),
+        session_key: Some("claude:a".to_string()),
+        phase: TaskPhase::Doing,
+        ticket: None,
+        topic: None,
+        action: Some(ToolAction {
+            category: ToolCategory::Editing,
+            target: Some("auth.rs".to_string()),
+        }),
+        snag: None,
+        commit_subject: None,
+        cwd_hint: None,
+    };
+    assert!(tracker.observe(&edit_upd, t0 + Duration::from_secs(6)).1);
+
+    let test_upd = TaskUpdate {
+        action: Some(ToolAction {
+            category: ToolCategory::Testing,
+            target: Some("cargo test".to_string()),
+        }),
+        ..edit_upd.clone()
+    };
+    // Within 10s cooldown from t0+6s -> held; after 10s cooldown -> speaks; repeating same step -> silent
+    assert!(!tracker.observe(&test_upd, t0 + Duration::from_secs(11)).1);
+    assert!(tracker.observe(&test_upd, t0 + Duration::from_secs(17)).1);
+    assert!(!tracker.observe(&test_upd, t0 + Duration::from_secs(30)).1);
+
+    // 5. HitSnag speaks immediately even during Doing cooldown
+    let (snag_ctx, speak_snag) = tracker.observe(
+        &TaskUpdate {
+            provider: "claude_code".to_string(),
+            session_key: Some("claude:a".to_string()),
+            phase: TaskPhase::HitSnag,
+            ticket: None,
+            topic: None,
+            action: None,
+            snag: Some("tests failed".to_string()),
+            commit_subject: None,
+            cwd_hint: None,
+        },
+        t0 + Duration::from_secs(18),
+    );
+    assert!(speak_snag);
+    let (snag_line, snag_tone) = pick_task_speech(
+        TaskSpeechEvent::HitSnag { ctx: &snag_ctx },
+        Some(crate::data::species::PokemonType::Fire),
+        0,
+    );
+    assert_eq!(snag_tone, SpeechTone::Snag);
+    assert!(snag_line.contains("PROJ-123") && snag_line.contains("tests failed"));
+
+    // 6. Manual pin overrides prompt & branch tickets; clearing restores prompt ticket
+    tracker.set_pinned_task(PinnedTask::from_input("PIN-999 hotfix deploy", None, 100));
+    let ctx_pinned = tracker.context_for_provider(
+        "claude_code",
+        Some("claude:a"),
+        TaskPhase::Finished,
+        t0 + Duration::from_secs(19),
+    );
+    assert_eq!(ctx_pinned.ticket.as_deref(), Some("PIN-999"));
+    assert_eq!(ctx_pinned.topic.as_deref(), Some("hotfix deploy"));
+    tracker.set_pinned_task(None);
+
+    // 7. Second concurrent session triggers `multi_session = true` with `[Agy]` / `[Claude]` tags
+    let (ctx_b, speak_b) = tracker.observe(
+        &TaskUpdate {
+            provider: "antigravity".to_string(),
+            session_key: Some("agy:b".to_string()),
+            phase: TaskPhase::Starting,
+            ticket: Some("PROJ-456".to_string()),
+            topic: Some("refactor UI".to_string()),
+            action: None,
+            snag: None,
+            commit_subject: None,
+            cwd_hint: None,
+        },
+        t0 + Duration::from_secs(20),
+    );
+    assert!(speak_b);
+    assert!(ctx_b.multi_session);
+    assert_eq!(ctx_b.ticket.as_deref(), Some("PROJ-456"));
+    let (line_b, _) = pick_task_speech(
+        TaskSpeechEvent::Starting { ctx: &ctx_b },
+        Some(crate::data::species::PokemonType::Electric),
+        0,
+    );
+    assert!(line_b.starts_with("[Agy] ") && line_b.contains("PROJ-456"));
+
+    // Session A retains its own PROJ-123 independently
+    let ctx_a_after = tracker.context_for_provider(
+        "claude_code",
+        Some("claude:a"),
+        TaskPhase::Finished,
+        t0 + Duration::from_secs(21),
+    );
+    assert!(ctx_a_after.multi_session);
+    assert_eq!(ctx_a_after.ticket.as_deref(), Some("PROJ-123"));
+    let (line_a, _) = pick_task_speech(
+        TaskSpeechEvent::Finished {
+            ctx: &ctx_a_after,
+            exp: 28,
+            coins: 40,
+        },
+        Some(crate::data::species::PokemonType::Fire),
+        0,
+    );
+    assert!(line_a.starts_with("[Claude] ") && line_a.contains("PROJ-123"));
+}
+
+#[test]
+fn log_parsers_extract_all_five_task_states_across_claude_codex_agy_and_gemini() {
+    use crate::signals::adapters::parse_log_line_details;
+    use crate::signals::log_tail::ProviderLogTracker;
+    use crate::signals::task_context::{TaskPhase, ToolCategory};
+    use std::time::{Duration, Instant};
+
+    // 1. Claude Code: Starting -> Doing(Edit) -> HitSnag(tool_result is_error) -> Finished
+    let c_start = parse_log_line_details(
+        "claude",
+        "claude_code",
+        Some("s1".into()),
+        r#"{"type":"user","cwd":"/tmp/app","message":{"role":"user","content":"Fix PROJ-101 login crash"}}"#,
+        None,
+    );
+    assert!(c_start.signal.is_none());
+    let u = c_start.task_update.unwrap();
+    assert_eq!(u.phase, TaskPhase::Starting);
+    assert_eq!(u.ticket.as_deref(), Some("PROJ-101"));
+
+    let c_edit = parse_log_line_details(
+        "claude",
+        "claude_code",
+        Some("s1".into()),
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/tmp/app/src/auth.rs"}}]}}"#,
+        None,
+    );
+    assert_eq!(c_edit.signal.map(|(k, _)| k), Some(TaskSignalKind::ToolBurst));
+    let act = c_edit.task_update.unwrap().action.unwrap();
+    assert_eq!(act.category, ToolCategory::Editing);
+    assert_eq!(act.target.as_deref(), Some("auth.rs"));
+
+    let c_snag = parse_log_line_details(
+        "claude",
+        "claude_code",
+        Some("s1".into()),
+        r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","is_error":true,"content":"test result: FAILED. 1 passed; 1 failed"}]}}"#,
+        None,
+    );
+    assert!(c_snag.signal.is_none());
+    let u_snag = c_snag.task_update.unwrap();
+    assert_eq!(u_snag.phase, TaskPhase::HitSnag);
+    assert_eq!(u_snag.snag.as_deref(), Some("tests failed"));
+
+    let c_done = parse_log_line_details(
+        "claude",
+        "claude_code",
+        Some("s1".into()),
+        r#"{"type":"assistant","message":{"stop_reason":"end_turn"}}"#,
+        None,
+    );
+    assert_eq!(c_done.signal.map(|(k, _)| k), Some(TaskSignalKind::AiTurn));
+    assert_eq!(c_done.task_update.unwrap().phase, TaskPhase::Finished);
+
+    // 2. Codex: Starting -> Doing(cargo test) -> HitSnag(nonzero exit) -> Finished
+    let x_start = parse_log_line_details(
+        "codex",
+        "codex",
+        Some("x1".into()),
+        r#"{"type":"event_msg","payload":{"type":"user_message","message":"Implement ENG-202 webhook retries"}}"#,
+        None,
+    );
+    assert_eq!(x_start.task_update.as_ref().unwrap().phase, TaskPhase::Starting);
+    assert_eq!(x_start.task_update.unwrap().ticket.as_deref(), Some("ENG-202"));
+
+    let x_tool = parse_log_line_details(
+        "codex",
+        "codex",
+        Some("x1".into()),
+        r#"{"type":"function_call","name":"shell","arguments":"{\"command\":\"cargo test\"}"}"#,
+        None,
+    );
+    assert_eq!(x_tool.signal.map(|(k, _)| k), Some(TaskSignalKind::ToolBurst));
+    let x_act = x_tool.task_update.unwrap().action.unwrap();
+    assert_eq!(x_act.category, ToolCategory::Testing);
+    assert_eq!(x_act.target.as_deref(), Some("cargo test"));
+
+    let x_snag = parse_log_line_details(
+        "codex",
+        "codex",
+        Some("x1".into()),
+        r#"{"type":"function_call_output","output":"Process exited with code 101\nerror[E0308]: mismatched types"}"#,
+        None,
+    );
+    let u_xsnag = x_snag.task_update.unwrap();
+    assert_eq!(u_xsnag.phase, TaskPhase::HitSnag);
+    assert_eq!(u_xsnag.snag.as_deref(), Some("build error"));
+
+    // 3. Antigravity real `transcript.jsonl` schema: USER_INPUT -> PLANNER_RESPONSE(tool_calls) -> GENERIC(exit_code=1) -> PLANNER_RESPONSE(content)
+    let a_start = parse_log_line_details(
+        "agy",
+        "antigravity",
+        Some("a1".into()),
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nFix AGY-77 dialog rendering\n</USER_REQUEST>"}"#,
+        None,
+    );
+    assert_eq!(a_start.task_update.as_ref().unwrap().phase, TaskPhase::Starting);
+    assert_eq!(a_start.task_update.unwrap().ticket.as_deref(), Some("AGY-77"));
+
+    let a_tool = parse_log_line_details(
+        "agy",
+        "antigravity",
+        Some("a1".into()),
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{"name":"edit_file","args":{"Path":"/repo/src/speech.rs"}}]}"#,
+        None,
+    );
+    assert_eq!(a_tool.signal.map(|(k, _)| k), Some(TaskSignalKind::ToolBurst));
+    let a_act = a_tool.task_update.unwrap().action.unwrap();
+    assert_eq!(a_act.category, ToolCategory::Editing);
+    assert_eq!(a_act.target.as_deref(), Some("speech.rs"));
+
+    let a_snag = parse_log_line_details(
+        "agy",
+        "antigravity",
+        Some("a1".into()),
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","exit_code":1,"content":"could not compile `poke`"}"#,
+        None,
+    );
+    assert_eq!(a_snag.task_update.as_ref().unwrap().phase, TaskPhase::HitSnag);
+    assert_eq!(a_snag.task_update.unwrap().snag.as_deref(), Some("build error"));
+
+    let a_done = parse_log_line_details(
+        "agy",
+        "antigravity",
+        Some("a1".into()),
+        r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","content":"All done!"}"#,
+        None,
+    );
+    assert_eq!(a_done.signal.map(|(k, _)| k), Some(TaskSignalKind::AiTurn));
+    assert_eq!(a_done.task_update.unwrap().phase, TaskPhase::Finished);
+
+    // 4. Gemini whole-file JSON tracker emits Starting, Doing, and Finished with ticket
+    let tmp = TempDir::new().unwrap();
+    let chat = tmp.path().join("chat.json");
+    std::fs::write(&chat, r#"{"messages":[]}"#).unwrap();
+    let t0 = Instant::now();
+    let mut g_tracker =
+        ProviderLogTracker::new("gemini", "gemini", vec![tmp.path().to_path_buf()], t0);
+    g_tracker.set_enabled(true);
+    let _ = g_tracker.poll_with_tasks(t0, None);
+
+    std::fs::write(
+        &chat,
+        r#"{"messages":[{"type":"user","content":"Work on GEM-55 caching"},{"type":"gemini","toolCalls":[{"name":"read_file","args":{"path":"/app/cache.rs"}}]}]}"#,
+    )
+    .unwrap();
+    let (evs, upds) = g_tracker.poll_with_tasks(t0 + Duration::from_secs(2), None);
+    assert!(upds.iter().any(|u| u.phase == TaskPhase::Starting && u.ticket.as_deref() == Some("GEM-55")));
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].kind, TaskSignalKind::AiTurn);
+}
+
+#[test]
+fn task_aware_speech_five_states_all_18_types_honest_app_fallback_and_milestone_priority() {
+    use crate::config::HudConfig;
+    use crate::data::species::PokemonType;
+    use crate::game::AwardResult;
+    use crate::pet::speech::{SpeechTone, TaskSpeechEvent, pick_task_speech};
+    use crate::pet::speech_from_award_with_task;
+    use crate::signals::task_context::{TaskContext, TaskPhase, ToolAction, ToolCategory};
+
+    let all_types = [
+        PokemonType::Normal,
+        PokemonType::Fire,
+        PokemonType::Water,
+        PokemonType::Electric,
+        PokemonType::Grass,
+        PokemonType::Ice,
+        PokemonType::Fighting,
+        PokemonType::Poison,
+        PokemonType::Ground,
+        PokemonType::Flying,
+        PokemonType::Psychic,
+        PokemonType::Bug,
+        PokemonType::Rock,
+        PokemonType::Ghost,
+        PokemonType::Dragon,
+        PokemonType::Dark,
+        PokemonType::Steel,
+        PokemonType::Fairy,
+    ];
+
+    let ctx = TaskContext {
+        provider: "claude_code".to_string(),
+        session_key: Some("s1".to_string()),
+        phase: TaskPhase::Doing,
+        ticket: Some("PROJ-123".to_string()),
+        topic: Some("fix OAuth".to_string()),
+        action: Some(ToolAction {
+            category: ToolCategory::Editing,
+            target: Some("auth.rs".to_string()),
+        }),
+        snag: Some("tests failed".to_string()),
+        commit_subject: Some("fix OAuth refresh".to_string()),
+        repo_name: Some("poke-cli-wrapper".to_string()),
+        app_name: "Claude Code".to_string(),
+        multi_session: false,
+    };
+
+    for ty in all_types {
+        let (s_start, _) = pick_task_speech(TaskSpeechEvent::Starting { ctx: &ctx }, Some(ty), 0);
+        let (s_doing, _) = pick_task_speech(TaskSpeechEvent::Doing { ctx: &ctx }, Some(ty), 0);
+        let (s_snag, t_snag) = pick_task_speech(TaskSpeechEvent::HitSnag { ctx: &ctx }, Some(ty), 0);
+        let (s_done, t_done) = pick_task_speech(
+            TaskSpeechEvent::Finished {
+                ctx: &ctx,
+                exp: 28,
+                coins: 40,
+            },
+            Some(ty),
+            0,
+        );
+        let (s_commit, _) = pick_task_speech(
+            TaskSpeechEvent::Committed {
+                ctx: &ctx,
+                exp: 90,
+                coins: 150,
+            },
+            Some(ty),
+            0,
+        );
+
+        assert!(s_start.contains("PROJ-123"), "Starting missing ticket for {ty:?}: {s_start}");
+        assert!(
+            s_doing.contains("PROJ-123") && s_doing.contains("auth.rs"),
+            "Doing missing ticket/file for {ty:?}: {s_doing}"
+        );
+        assert!(
+            s_snag.contains("PROJ-123") && s_snag.contains("tests failed"),
+            "HitSnag missing ticket/snag for {ty:?}: {s_snag}"
+        );
+        assert_eq!(t_snag, SpeechTone::Snag);
+        assert!(
+            s_done.contains("PROJ-123") && s_done.contains("+28 XP"),
+            "Finished missing ticket/XP for {ty:?}: {s_done}"
+        );
+        assert_eq!(t_done, SpeechTone::Done);
+        assert!(
+            s_commit.contains("PROJ-123") && s_commit.contains("fix OAuth refresh"),
+            "Committed missing ticket/subject for {ty:?}: {s_commit}"
+        );
+    }
+
+    // Honest active-app fallback when zero task/ticket/file context exists (e.g. Claude Desktop)
+    let desk_ctx = TaskContext {
+        provider: "claude_desktop".to_string(),
+        session_key: None,
+        phase: TaskPhase::Doing,
+        ticket: None,
+        topic: None,
+        action: None,
+        snag: None,
+        commit_subject: None,
+        repo_name: None,
+        app_name: "Claude Desktop".to_string(),
+        multi_session: false,
+    };
+    let (desk_doing, _) =
+        pick_task_speech(TaskSpeechEvent::Doing { ctx: &desk_ctx }, Some(PokemonType::Fire), 0);
+    let (desk_done, _) = pick_task_speech(
+        TaskSpeechEvent::Finished {
+            ctx: &desk_ctx,
+            exp: 28,
+            coins: 40,
+        },
+        Some(PokemonType::Fire),
+        0,
+    );
+    assert!(desk_doing.contains("Claude Desktop") && !desk_doing.contains("bug"));
+    assert!(desk_done.contains("Claude Desktop") && !desk_done.contains("bug"));
+
+    // Rare game milestone (LevelUp) retains priority over routine task completion on the same tick
+    let tmp = TempDir::new().unwrap();
+    let dex = Pokedex::load(&tmp.path().join("packs"), &[1]).unwrap();
+    let cfg = AppConfig::default();
+    let lvl_res = AwardResult {
+        partner_species_id: Some(4),
+        exp_gained: 28,
+        coins_gained: 40,
+        old_level: 5,
+        new_level: 6,
+        leveled_up: true,
+        ..Default::default()
+    };
+    let (toast, _, tone) = speech_from_award_with_task(
+        &lvl_res,
+        Some(TaskSignalKind::AiTurn),
+        Some(&ctx),
+        Some(PokemonType::Fire),
+        &dex,
+        &cfg,
+    );
+    assert_eq!(tone, SpeechTone::Milestone);
+    assert!(toast.unwrap().contains("LEVEL UP"));
+
+    // Backward-compatible HudConfig deserialization defaults `task_aware_speech = true`
+    let legacy: HudConfig = toml::from_str("pet_speech = true\n").unwrap();
+    assert!(legacy.task_aware_speech);
+    assert_eq!(legacy.custom_ticket_pattern, None);
+}
 
 

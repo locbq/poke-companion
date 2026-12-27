@@ -75,6 +75,7 @@ impl PtyTurnDetector {
                     source: crate::signals::SignalSource::Pty,
                     event_key: None,
                     session_key: None,
+                    task_update: None,
                 });
             }
         }
@@ -104,6 +105,7 @@ impl PtyTurnDetector {
                     source: crate::signals::SignalSource::Pty,
                     event_key: None,
                     session_key: None,
+                    task_update: None,
                 });
             }
         }

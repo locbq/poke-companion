@@ -149,6 +149,15 @@ pub enum Command {
         #[arg(value_enum, default_value_t = ShellKind::Zsh)]
         shell: ShellKind,
     },
+    /// Pin or inspect your current ticket/task for task-aware partner speech (`poke task PROJ-123 fix auth`)
+    Task {
+        /// Clear the currently pinned task
+        #[arg(long)]
+        clear: bool,
+        /// Ticket number and/or short task description to pin (omit to inspect current pin)
+        #[arg(trailing_var_arg = true)]
+        text: Vec<String>,
+    },
     /// Opt-in global CLI hook management (install / uninstall / status)
     Hooks {
         #[command(subcommand)]

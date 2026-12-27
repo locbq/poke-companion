@@ -12,9 +12,12 @@ use poke_core::game::encounter::{format_countdown, wild_remaining_secs};
 use poke_core::game::shop::format_price;
 use poke_core::game::{GameEngine, exp_progress_in_level};
 use poke_core::pet;
+use poke_core::pet::speech::{TaskSpeechEvent, random_task_speech};
+use poke_core::signals::CompanionMood;
 use poke_core::signals::hooks::{
     install_hooks, print_hooks_status, render_shell_init, uninstall_hooks,
 };
+use poke_core::signals::task_context::{PinnedTask, SessionTaskTracker, TaskPhase, TaskUpdate};
 use poke_core::ui::box_view::run_standalone_box;
 use poke_core::ui::card::render_trainer_card_ansi;
 use poke_core::ui::dex_view::run_standalone_dex;
@@ -22,7 +25,9 @@ use poke_core::ui::launcher::{LauncherChoice, run_launcher};
 use poke_core::ui::mart_view::run_standalone_mart;
 use poke_core::ui::session::{run_floating_pet_session, run_wrapped_session};
 use poke_core::ui::starter::run_starter_picker;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Read, Write};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 fn main() -> Result<()> {
     let cli = Cli::parse_from_env();
@@ -84,6 +89,9 @@ fn main() -> Result<()> {
         Some(Command::Packs { action }) => {
             return handle_packs_command(action, &mut config, &paths);
         }
+        Some(Command::Task { clear, text }) => {
+            return handle_task_command(*clear, text, &config, &paths);
+        }
         _ => {}
     }
 
@@ -98,23 +106,88 @@ fn main() -> Result<()> {
         payload,
     }) = cli.command
     {
-        let Some(sig) = poke_core::signals::hooks::resolve_hook_emit_event(
+        let stdin_payload = if payload.is_none() {
+            read_optional_hook_stdin()
+        } else {
+            None
+        };
+        let cwd = std::env::current_dir().ok();
+        let Some(sig) = poke_core::signals::hooks::resolve_hook_emit_with_context(
             &provider,
             &event,
             detail.as_deref(),
             payload.as_deref(),
+            stdin_payload.as_deref(),
+            cwd.as_deref(),
+            config.hud.custom_ticket_pattern.as_deref(),
         ) else {
             return Ok(());
         };
+
+        let now = Instant::now();
+        let mut tracker = SessionTaskTracker::new(config.hud.custom_ticket_pattern.clone());
+        tracker.set_pinned_task(pet::load_pinned_task(&paths));
+
+        // Non-EXP prompt/snag hook events update ephemeral speech without inflating EXP.
+        if event == "prompt" || event == "snag" {
+            if config.hud.pet_speech
+                && config.hud.task_aware_speech
+                && let Some(ref upd) = sig.task_update
+            {
+                let (task_ctx, should_speak) = tracker.observe(upd, now);
+                if should_speak {
+                    let ptype = store
+                        .load_snapshot()
+                        .ok()
+                        .and_then(|s| s.active_partner)
+                        .and_then(|p| pokedex.get(p.species_id))
+                        .map(|sp| sp.primary_type());
+                    let speech_ev = if upd.phase == TaskPhase::HitSnag {
+                        TaskSpeechEvent::HitSnag { ctx: &task_ctx }
+                    } else {
+                        TaskSpeechEvent::Starting { ctx: &task_ctx }
+                    };
+                    let (line, tone) = random_task_speech(speech_ev, ptype);
+                    let display = tracker.active_display(now);
+                    let _ = pet::write_cli_mood_with_task(
+                        &paths,
+                        &provider,
+                        CompanionMood::Thinking,
+                        Some(line),
+                        tone,
+                        display.as_ref().map(|d| d.label.clone()),
+                        display.and_then(|d| d.ticket),
+                    );
+                }
+            }
+            return Ok(());
+        }
+
         let res = GameEngine::award_signal_event(&mut store, &pokedex, &config, &sig)?;
         if res.exp_gained > 0 {
             let ptype = res
                 .partner_species_id
                 .and_then(|id| pokedex.get(id))
                 .map(|s| s.primary_type());
-            let (toast, mood) =
-                pet::speech_from_award(&res, Some(sig.kind), ptype, &pokedex, &config);
-            let _ = pet::write_cli_mood(&paths, &provider, mood, toast);
+            let task_ctx = sig.task_update.as_ref().map(|upd| tracker.observe(upd, now).0);
+            let (toast, mood, tone) = pet::speech_from_award_with_task(
+                &res,
+                Some(sig.kind),
+                task_ctx.as_ref(),
+                ptype,
+                &pokedex,
+                &config,
+            );
+            let display = tracker.active_display(now);
+            let _ = pet::write_cli_mood_with_task(
+                &paths,
+                &provider,
+                mood,
+                toast,
+                tone,
+                display.as_ref().map(|d| d.label.clone()),
+                display.and_then(|d| d.ticket),
+            );
         }
         return Ok(());
     }
@@ -291,6 +364,7 @@ fn main() -> Result<()> {
             | Command::Init { .. }
             | Command::Hooks { .. }
             | Command::Packs { .. }
+            | Command::Task { .. }
             | Command::HookEmit { .. }
             | Command::Pet { .. }
             | Command::Reset { .. }
@@ -342,6 +416,9 @@ fn print_status(store: &mut Store, pokedex: &Pokedex, paths: &AppPaths) -> Resul
         if pet::is_pet_running(paths) { "running" } else { "stopped" },
         pet::SessionLease::active_count(paths)
     );
+    if let Some(pin) = pet::load_pinned_task(paths) {
+        println!("Task    : {} (pinned)", pin.display_label());
+    }
     if let Some(wild) = &summary.wild_encounter {
         let wname = pokedex
             .get(wild.species_id)
@@ -394,6 +471,107 @@ fn print_activity_log(store: &Store, limit: usize) -> Result<()> {
             rec.provider, rec.summary
         );
     }
+    Ok(())
+}
+
+fn read_optional_hook_stdin() -> Option<String> {
+    if io::stdin().is_terminal() {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = String::new();
+        if io::stdin().take(65_536).read_to_string(&mut buf).is_ok() {
+            let _ = tx.send(buf);
+        }
+    });
+    rx.recv_timeout(Duration::from_millis(50))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| s.starts_with('{'))
+}
+
+fn handle_task_command(
+    clear: bool,
+    text: &[String],
+    config: &AppConfig,
+    paths: &AppPaths,
+) -> Result<()> {
+    if clear {
+        pet::clear_pinned_task(paths)?;
+        println!("Cleared pinned task.");
+        return Ok(());
+    }
+
+    if text.is_empty() {
+        match pet::load_pinned_task(paths) {
+            Some(pin) => {
+                println!("Pinned task: {}", pin.display_label());
+                if let Some(ref tk) = pin.ticket {
+                    println!("  Ticket : {tk}");
+                }
+                if let Some(ref tp) = pin.topic {
+                    println!("  Topic  : {tp}");
+                }
+                println!("Use `poke task --clear` to unpin.");
+            }
+            None => {
+                println!("No task is currently pinned.");
+                println!("Usage: poke task PROJ-123 fix OAuth token refresh");
+                println!("       poke task --clear");
+            }
+        }
+        return Ok(());
+    }
+
+    let joined = text.join(" ");
+    let Some(pin) = PinnedTask::from_input(
+        &joined,
+        config.hud.custom_ticket_pattern.as_deref(),
+        pet::now_ms(),
+    ) else {
+        println!("Task description was empty after sanitization.");
+        return Ok(());
+    };
+    pet::save_pinned_task(paths, &pin)?;
+    println!("Pinned task: {}", pin.display_label());
+
+    // Notify running floating pet immediately if available
+    if config.hud.pet_speech && config.hud.task_aware_speech {
+        let pokedex = Pokedex::load(&paths.packs_dir, &config.gameplay.enabled_generations).ok();
+        let ptype = Store::open(&paths.db_file, &config.trainer_name)
+            .ok()
+            .and_then(|s| s.load_snapshot().ok())
+            .and_then(|snap| snap.active_partner)
+            .and_then(|p| pokedex.as_ref().and_then(|dex| dex.get(p.species_id)))
+            .map(|sp| sp.primary_type());
+        let now = Instant::now();
+        let mut tracker = SessionTaskTracker::new(config.hud.custom_ticket_pattern.clone());
+        tracker.set_pinned_task(Some(pin.clone()));
+        let upd = TaskUpdate {
+            provider: "pinned".to_string(),
+            session_key: None,
+            phase: TaskPhase::Starting,
+            ticket: pin.ticket.clone(),
+            topic: pin.topic.clone(),
+            action: None,
+            snag: None,
+            commit_subject: None,
+            cwd_hint: None,
+        };
+        let (ctx, _) = tracker.observe(&upd, now);
+        let (line, tone) = random_task_speech(TaskSpeechEvent::Starting { ctx: &ctx }, ptype);
+        let _ = pet::write_cli_mood_with_task(
+            paths,
+            "pinned",
+            CompanionMood::Thinking,
+            Some(line),
+            tone,
+            Some(pin.display_label()),
+            pin.ticket.clone(),
+        );
+    }
+
     Ok(())
 }
 
