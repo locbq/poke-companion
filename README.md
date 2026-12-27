@@ -1,12 +1,30 @@
 <div align="center">
 
-# ★ Poke Companion (`poke`)
+<p>
+  <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/pokemon/versions/generation-v/black-white/animated/1.gif" height="54" alt="Bulbasaur" />
+  &nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/pokemon/versions/generation-v/black-white/animated/4.gif" height="54" alt="Charmander" />
+  &nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/pokemon/versions/generation-v/black-white/animated/7.gif" height="54" alt="Squirtle" />
+  &nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/pokemon/versions/generation-v/black-white/animated/25.gif" height="54" alt="Pikachu" />
+  &nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/pokemon/versions/generation-v/black-white/animated/133.gif" height="54" alt="Eevee" />
+  &nbsp;&nbsp;
+  <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/pokemon/versions/generation-v/black-white/animated/shiny/133.gif" height="54" alt="Shiny Eevee" />
+</p>
+
+<h1>
+  <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/poke-ball.png" width="30" align="absmiddle" alt="Poké Ball" />
+  Poke Companion (<code>poke</code>)
+  <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/poke-ball.png" width="30" align="absmiddle" alt="Poké Ball" />
+</h1>
 
 **A lightweight, pure native Rust Pokémon desktop companion & AI CLI wrapper for macOS and Windows.**
 
-Hatch and raise a floating pixel-art Pokémon partner that earns EXP, levels up, evolves through a frosted Evolution Ceremony, and encounters wild & Shiny Pokémon as you chat or code with **Antigravity**, **OpenAI Codex**, **ChatGPT Desktop**, **Claude Code**, **Claude Desktop**, and **Gemini CLI**.
+Hatch and raise a floating pixel-art Pokémon partner that chats along as you work, earns EXP & PokéCoins, evolves through a frosted Evolution Ceremony, and encounters wild & Shiny Pokémon as you chat or code with **Antigravity**, **OpenAI Codex**, **ChatGPT Desktop**, **Claude Code**, **Claude Desktop**, and **Gemini CLI**.
 
-[![Latest Release](https://img.shields.io/github/v/release/locbq/poke-companion?style=flat-square&color=f5c542)](https://github.com/locbq/poke-companion/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/release/locbq/poke-companion?sort=semver&label=release&style=flat-square&color=f5c542)](https://github.com/locbq/poke-companion/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/locbq/poke-companion/ci.yml?branch=master&label=CI&style=flat-square)](https://github.com/locbq/poke-companion/actions/workflows/ci.yml)
 [![Release Pipeline](https://img.shields.io/github/actions/workflow/status/locbq/poke-companion/release.yml?branch=master&label=Release&style=flat-square)](https://github.com/locbq/poke-companion/actions/workflows/release.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
@@ -16,7 +34,7 @@ Hatch and raise a floating pixel-art Pokémon partner that earns EXP, levels up,
 
 ---
 
-## Why Poke Companion?
+## <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/poke-ball.png" width="24" align="absmiddle" alt="Poké Ball" /> Why Poke Companion?
 
 - **Built for both non-developers & developers:** Non-developers can double-click `PokeCompanion.app` (macOS) or `Poke Companion` (Windows Start Menu) and never touch a terminal. Developers get a fast, sprite-free CLI wrapper (`poke claude`, `poke codex`, `poke agy`, `poke gemini`) sharing the exact same SQLite save live.
 - **100% Pure Native Rust — Zero Electron, Zero WebViews:** Crisp Retina/HiDPI nearest-neighbor pixel sprites and official Gen 5 animated GIFs in a ~11 MB native binary with tiny idle memory and CPU usage.
@@ -24,15 +42,16 @@ Hatch and raise a floating pixel-art Pokémon partner that earns EXP, levels up,
 
 ---
 
-## Features
+## <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/master-ball.png" width="24" align="absmiddle" alt="Master Ball" /> Features
 
-### Floating Desktop Pet & Hover Card
+### <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/soothe-bell.png" width="22" align="absmiddle" alt="Soothe Bell" /> Floating Desktop Pet, Speech Bubbles & Hover Card
 - **Always-On-Top & Full-Screen Ready:** Borderless, transparent, draggable companion that floats above normal desktops **and** native macOS Full-Screen apps (Antigravity, VS Code, Chrome, Terminal), with full multi-monitor and portrait-display support.
 - **Razor-Sharp Pixel Art:** Bundled offline full-native cropped sprites for all 151 Gen 1 Pokémon (normal + shiny), automatically upgrading to official **Gen 5 animated pixel-art GIFs** when cached.
-- **Clean by Default, Rich on Hover:** Hover over your partner for a frosted stats card showing Level, Type badges, Mood, Friendship hearts, EXP bar, Next Evolution hint, Daily Streak, PokéCoins, Pokédex progress, clickable **Wild Encounter catching**, and one-click **Evolution** buttons.
-- **Interactive:** Click to pet (`♥ ♥ ♥`), drag anywhere across screens (position is saved), right-click for quick actions (Switch Partner, Quick-Buy Balls, Pet Size `Small`/`Medium`/`Large`, EXP Pacing, Gentle Roam, 8-bit Chimes), or control from the Menu Bar / System Tray Poké Ball icon.
+- **Floating Comic Speech Bubbles:** Event-driven, click-through speech bubbles above your partner mixing playful dev-buddy reactions with **all 18 Pokémon type personalities** (working on tasks, task finished, Git commits, wild encounters, level-ups, petting, and napping)—toggleable anytime via **Pet Speech**.
+- **Clean by Default, Rich on Hover:** Hover over your partner for a frosted stats card showing Level, Type badges, Mood, Friendship hearts, EXP bar, Next Evolution hint, Daily Streak, PokéCoins, Pokédex progress, clickable **Wild Encounter catching** with live flee countdown, and one-click **Evolution** buttons.
+- **Interactive:** Click to pet (`♥ ♥ ♥`), drag anywhere across screens (position is saved), right-click for quick actions (Switch Partner, Quick-Buy Balls, Pet Size `Small`/`Medium`/`Large`, EXP Pacing, Pet Speech, Gentle Roam, 8-bit Chimes), or control from the Menu Bar / System Tray Poké Ball icon.
 
-### Direct Desktop AI App Connections
+### <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/vs-seeker.png" width="22" align="absmiddle" alt="VS Seeker" /> Direct Desktop AI App Connections
 Connect to desktop AI apps and terminal CLIs without changing your workflow—toggle each app anytime in **Trainer Hub → Connections**:
 
 | App | Platforms | How Poke Companion Connects |
@@ -46,26 +65,28 @@ Connect to desktop AI apps and terminal CLIs without changing your workflow—to
 
 *(Optional Global Hooks always save a `.poke.bak` backup of your existing config and can be installed or removed with one click.)*
 
-### Legends-Style Manual Evolutions & Center Ceremony
-- **Never interrupts your work:** Level-up evolutions never auto-trigger. When a level threshold is met—or when a matching Evolution Stone or Link Cable is in your Bag—a glowing clickable **Evolve** pill with an upward arrow appears above your floating pet (cleanly suppressed if holding an **Everstone**).
+### <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/fire-stone.png" width="22" align="absmiddle" alt="Fire Stone" /> Legends-Style Manual Evolutions & Center Ceremony
+- **Never interrupts your work:** Level-up evolutions never auto-trigger. When a level threshold is met—or when a matching Evolution Stone or Link Cable is in your Bag—a glowing clickable **Evolve** pill with an upward arrow appears above your floating pet (cleanly suppressed if holding an <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/everstone.png" width="18" align="absmiddle" alt="Everstone" /> **Everstone**).
 - **Centered Frosted Ceremony:** Clicking **Evolve** (or choosing a branch for Eevee) opens a centered frosted Evolution Ceremony with pulsing elemental aura, orbiting 4-point sparkles, 3×–4× pixel silhouette flash with a mid-flash **Cancel** button, golden burst ring, and animated reveal.
 
-### 6-Tab Trainer Hub & Progression
+### <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/town-map.png" width="22" align="absmiddle" alt="Town Map" /> 6-Tab Trainer Hub & Progression
 - **Starter Picker:** Search and choose from **all 74 Gen 1 first-stage Pokémon** (classic starters pinned at the top, plus Gastly, Dratini, Abra, Eevee, Magikarp, etc.) with optional nickname.
 - **PC Box:** Single active partner at a time—swap partners in one click, edit nicknames, hold/remove Everstone, or trigger ready evolutions.
 - **Pokédex:** Filter by name, `#id`, type, or generation—shows crisp sprites (and Shiny variants!) for discovered Pokémon and dark silhouettes for unseen species.
-- **PokéMart:** Spend earned PokéCoins on **Poké / Great / Ultra Balls**, **Evolution Stones** (Fire, Water, Thunder, Leaf, Moon, Sun, Prism), **Link Cable**, and **Everstone**.
+- **Classic PokéMart:** Spend earned PokéCoins on authentic classic-priced items:
+  - <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/poke-ball.png" width="18" align="absmiddle" alt="Poké Ball" /> **Poké Ball** (`200P`) &nbsp;•&nbsp; <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/great-ball.png" width="18" align="absmiddle" alt="Great Ball" /> **Great Ball** (`600P`) &nbsp;•&nbsp; <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/ultra-ball.png" width="18" align="absmiddle" alt="Ultra Ball" /> **Ultra Ball** (`1,200P`)
+  - <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/fire-stone.png" width="18" align="absmiddle" alt="Fire Stone" /> <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/water-stone.png" width="18" align="absmiddle" alt="Water Stone" /> <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/thunder-stone.png" width="18" align="absmiddle" alt="Thunder Stone" /> <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/leaf-stone.png" width="18" align="absmiddle" alt="Leaf Stone" /> <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/moon-stone.png" width="18" align="absmiddle" alt="Moon Stone" /> <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/sun-stone.png" width="18" align="absmiddle" alt="Sun Stone" /> **Evolution Stones** (`2,100P`) &nbsp;•&nbsp; <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/shiny-stone.png" width="18" align="absmiddle" alt="Prism Stone" /> **Prism Stone** (`2,400P`) &nbsp;•&nbsp; <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/linking-cord.png" width="18" align="absmiddle" alt="Link Cable" /> **Link Cable** (`2,500P`) &nbsp;•&nbsp; <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/everstone.png" width="18" align="absmiddle" alt="Everstone" /> **Everstone** (`500P`)
 - **Gen 2–9 Expansion Packs:** Gen 1 is bundled 100% offline; enable any of Gen 2–9 in **Settings & Reset** (or `poke packs enable <2..9>`) with automatic multi-CDN caching and self-healing sprite repair.
 - **Reset Anytime:** Start a fresh journey and choose a new starter from **Settings & Reset** (or `poke reset`), preserving settings, connections, and cached packs by default—or choose **Full factory reset** (`poke reset --all`).
 
 ---
 
-## Installation
+## <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/great-ball.png" width="24" align="absmiddle" alt="Great Ball" /> Installation
 
 ### macOS (Apple Silicon & Intel)
 
 **Option 1 — One-Line Installer (Recommended):**
-Installs `PokeCompanion.app` to `/Applications`, links the `poke` CLI to your `PATH`, and clears unsigned Gatekeeper quarantine automatically:
+Downloads the latest release, verifies its `SHA256SUMS.txt` checksum, atomically installs `PokeCompanion.app` to `/Applications`, and links the `poke` CLI to your `PATH`:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/locbq/poke-companion/master/scripts/install.sh | sh
 ```
@@ -111,7 +132,7 @@ open dist/PokeCompanion.app
 
 ---
 
-## Quick Start Guides
+## <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/rare-candy.png" width="24" align="absmiddle" alt="Rare Candy" /> Quick Start Guides
 
 ### For Non-Developers (Zero Terminal)
 1. **Launch:** Open **Poke Companion** from Applications / Spotlight (macOS) or Start Menu (Windows).
@@ -145,7 +166,7 @@ eval "$(poke init zsh)"    # supports zsh, bash, fish
 
 ---
 
-## CLI Command Reference
+## <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/up-grade.png" width="24" align="absmiddle" alt="Up-Grade" /> CLI Command Reference
 
 | Command | Description |
 | --- | --- |
@@ -165,16 +186,16 @@ eval "$(poke init zsh)"    # supports zsh, bash, fish
 
 ---
 
-## Gameplay & Progression
+## <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/exp-share.png" width="24" align="absmiddle" alt="Exp. Share" /> Gameplay & Progression
 
-- **How EXP & PokéCoins Work:** Completing AI conversation turns, tool execution bursts, Git commits, and meaningful diffs awards EXP and PokéCoins—multiplied by your **Daily Coding Streak** (`1.00×` up to `1.50×`).
-- **EXP Pacing Presets:** Switch anytime between **Fast (`3.0×`)**, **Normal (`1.0×`)**, and **Slow (`0.45×`)** in Settings or the pet's right-click menu.
-- **Wild Encounters & Shinies:** Milestones spawn wild Pokémon from your enabled generations (with a default **1/128 Shiny** chance). Catch them directly from the Hover Card using Poké, Great, or Ultra Balls—newly caught Pokémon join your PC Box and Pokédex.
-- **Manual Evolutions:** Crossing an evolution level—or owning a required Stone / Link Cable—lights up the **Evolve** button without interrupting your session. Equip an **Everstone** in PC Box to suppress the indicator.
+- <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/amulet-coin.png" width="18" align="absmiddle" alt="Amulet Coin" /> **How EXP & PokéCoins Work:** Completing AI conversation turns (`40P`), tool bursts (`15P`), Git diffs (`40P`), and Git commits (`150P`) awards EXP and PokéCoins—multiplied by your **Daily Coding Streak** (`1.00×` up to `1.50×`).
+- <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/rare-candy.png" width="18" align="absmiddle" alt="Rare Candy" /> **EXP Pacing Presets:** Switch anytime between **Fast (`3.0×`)**, **Normal (`1.0×`)**, and **Slow (`0.45×`)** in Settings or the pet's right-click menu.
+- <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/ultra-ball.png" width="18" align="absmiddle" alt="Ultra Ball" /> **Wild Encounters, Rarity Tiers & Shinies:** Milestones spawn wild Pokémon across explicit rarity tiers (**Common 45%**, **Uncommon 30%**, **Rare 17%**, **Very Rare 5%**, and **Legendary 3%** once unlocked, with **1/128 Shiny** odds). Mainline-style catching never flees on missed throws, while unattended wild Pokémon wander off after **8 minutes** (**16 minutes** for Shinies & Legendaries).
+- <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/everstone.png" width="18" align="absmiddle" alt="Everstone" /> **Manual Evolutions:** Crossing an evolution level—or owning a required Stone / Link Cable—lights up the **Evolve** button without interrupting your session. Equip an **Everstone** in PC Box to suppress the indicator.
 
 ---
 
-## Configuration & Save Data
+## <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/ultra-ball.png" width="24" align="absmiddle" alt="Ultra Ball" /> Configuration & Save Data
 
 All data is stored locally in standard OS directories (overrideable with `POKE_CONFIG_DIR` and `POKE_DATA_DIR`):
 
@@ -187,24 +208,24 @@ All data is stored locally in standard OS directories (overrideable with `POKE_C
 
 ---
 
-## Troubleshooting & FAQ
+## <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/shiny-stone.png" width="24" align="absmiddle" alt="Shiny Stone" /> Troubleshooting & FAQ
 
 - **How do I quit / stop the floating pet?**
   Click the **Poké Ball** icon in your Menu Bar / System Tray → **Quit Poke Companion**, right-click the pet → **Quit**, or run `poke pet --stop`.
 - **A Gen 2–9 Pokémon shows a Poké Ball instead of its sprite?**
   Click **Verify & Repair Sprites** in **Trainer Hub → Settings & Reset**, or run `poke packs repair` (Poke Companion also auto-repairs missing pack sprites on launch).
 - **macOS says "PokeCompanion cannot be opened because the developer cannot be verified"?**
-  Run `xattr -dr com.apple.quarantine /Applications/PokeCompanion.app` (or install via the one-line `install.sh` script, which handles this automatically).
+  Right-click **PokeCompanion.app** in Applications → **Open**, or run `xattr -dr com.apple.quarantine /Applications/PokeCompanion.app` after verifying the release checksum.
 - **Does it work over macOS Full-Screen apps and multiple monitors?**
   Yes! Poke Companion runs as a macOS Menu Bar accessory app with `FullScreenAuxiliary` + `CanJoinAllSpaces` and tracks per-monitor bounds across secondary and portrait displays.
 
 ---
 
-## Contributing & Releases
+## <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/linking-cord.png" width="24" align="absmiddle" alt="Link Cable" /> Contributing & Releases
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for local development instructions and our Conventional Commit rules (`feat:`, `fix:`, `feat!:`) that power automated SemVer bumps and human-readable release notes on every push to `master`. See [CHANGELOG.md](CHANGELOG.md) for version history.
 
-## License & Disclaimer
+## <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/everstone.png" width="24" align="absmiddle" alt="Everstone" /> License & Disclaimer
 
 Released under the [MIT License](LICENSE).
 
