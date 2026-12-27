@@ -1,0 +1,222 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 42%, #ffffff 0%, #f4f6fa 58%, #e8ecf4 100%);
+      font-family: "Nunito", "Outfit", sans-serif;
+      color: #10141f;
+    }
+
+    #s00-stage {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 32px;
+      padding: 80px 140px;
+    }
+
+    /* Hero visual centerpiece: Poké Ball -> Charmander Pop! */
+    .s00-actor-box {
+      position: relative;
+      width: 280px;
+      height: 240px;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+    }
+
+    .s00-shadow {
+      position: absolute;
+      bottom: 8px;
+      width: 176px;
+      height: 26px;
+      border-radius: 999px;
+      background: rgba(16, 20, 31, 0.16);
+    }
+
+    #s00-ball {
+      position: absolute;
+      bottom: 24px;
+      width: 128px;
+      height: 128px;
+      image-rendering: pixelated;
+      z-index: 4;
+    }
+
+    #s00-burst {
+      position: absolute;
+      bottom: 58px;
+      width: 120px;
+      height: 120px;
+      border-radius: 50%;
+      border: 10px solid #ffd64a;
+      z-index: 5;
+      pointer-events: none;
+    }
+
+    #s00-charmander {
+      position: relative;
+      width: 224px;
+      height: auto;
+      image-rendering: pixelated;
+      z-index: 6;
+      margin-bottom: 14px;
+    }
+
+    .s00-spark {
+      position: absolute;
+      width: 38px;
+      height: 38px;
+      z-index: 7;
+    }
+    #s00-sp1 { left: 14px; top: 18px; }
+    #s00-sp2 { right: 12px; top: 30px; width: 30px; height: 30px; }
+
+    /* Brand lockup & crisp 1-line hook (visible right from Frame 0 thumbnail!) */
+    .s00-copy {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+      text-align: center;
+    }
+
+    .s00-kicker {
+      padding: 6px 22px;
+      border-radius: 999px;
+      background: #10141f;
+      color: #ffd64a;
+      font-family: "Outfit", sans-serif;
+      font-weight: 800;
+      font-size: 28px;
+      letter-spacing: 0.04em;
+    }
+
+    .s00-title {
+      font-family: var(--font-display, "Outfit"), sans-serif;
+      font-weight: 800;
+      font-size: 94px;
+      letter-spacing: -0.03em;
+      color: #10141f;
+      line-height: 1.06;
+    }
+
+    .s00-sub {
+      font-family: "Nunito", "Outfit", sans-serif;
+      font-weight: 800;
+      font-size: 36px;
+      color: #36435e;
+      line-height: 1.28;
+    }
+
+    /* Golden-rimmed radial bloom from Charmander straight into Scene 1 Antigravity desktop */
+    #s00-iris-ring {
+      position: absolute;
+      left: 50%;
+      top: 34%;
+      width: 140px;
+      height: 140px;
+      margin-left: -70px;
+      margin-top: -70px;
+      border-radius: 50%;
+      border: 14px solid #ffd64a;
+      z-index: 29;
+      pointer-events: none;
+    }
+
+    #s00-iris {
+      position: absolute;
+      inset: 0;
+      background: radial-gradient(circle at 50% 34%, #fff8dc 0%, #f4f1e8 36%, #e8ecf2 100%);
+      z-index: 30;
+      pointer-events: none;
+    }
+  </style>
+
+  <div id="root" data-composition-id="s00-intro" data-width="1920" data-height="1080">
+    <div id="s00-stage" class="clip" data-start="0" data-duration="2.82" data-beat="intro">
+      <div class="s00-actor-box">
+        <div class="s00-shadow"></div>
+        <img id="s00-ball" src="assets/sprites/pokeball.png" alt="Poke Ball opening" />
+        <div id="s00-burst"></div>
+        <svg class="s00-spark" id="s00-sp1" viewBox="0 0 32 32">
+          <polygon points="16,1 20,12 31,16 20,20 16,31 12,20 1,16 12,12" fill="#ffd64a" />
+        </svg>
+        <svg class="s00-spark" id="s00-sp2" viewBox="0 0 32 32">
+          <polygon points="16,1 20,12 31,16 20,20 16,31 12,20 1,16 12,12" fill="#56e0f2" />
+        </svg>
+        <img id="s00-charmander" src="assets/sprites/charmander.png" alt="Charmander popping out" />
+      </div>
+
+      <div class="s00-copy">
+        <div class="s00-kicker">PURE NATIVE RUST · ~11 MB · 100% LOCAL</div>
+        <div class="s00-title" data-var-text="brand-name">Poke Companion</div>
+        <div class="s00-sub" data-var-text="intro-subtitle">A Pokémon partner for your AI apps &amp; CLI</div>
+      </div>
+    </div>
+
+    <div id="s00-iris-ring" data-layout-ignore></div>
+    <div id="s00-iris" data-layout-ignore></div>
+  </div>
+
+  <script>
+    (function () {
+      // Frame 0 is immediately bold, bright, and thumbnail-ready (zero blank frame!)
+      gsap.set("#s00-ball", { autoAlpha: 1, scale: 1, rotation: 0, y: 0 });
+      gsap.set("#s00-burst", { autoAlpha: 0, scale: 0.4 });
+      gsap.set("#s00-charmander", { autoAlpha: 0, scale: 0.35, y: 46 });
+      gsap.set(["#s00-sp1", "#s00-sp2"], { autoAlpha: 0, scale: 0.3 });
+      gsap.set("#s00-stage", { scale: 1 });
+      gsap.set("#s00-iris-ring", { autoAlpha: 0, scale: 0.4 });
+      gsap.set("#s00-iris", { clipPath: "circle(0% at 50% 34%)" });
+
+      const tl = gsap.timeline({ paused: true });
+
+      // 0.08s -> 0.62s: Playful Poké Ball wobble-wobble buildup
+      tl.to("#s00-ball", { rotation: -18, x: -8, duration: 0.14, ease: "sine.inOut" }, 0.08);
+      tl.to("#s00-ball", { rotation: 16, x: 8, duration: 0.16, ease: "sine.inOut" }, 0.22);
+      tl.to("#s00-ball", { rotation: -10, x: -4, scale: 1.08, duration: 0.14, ease: "sine.inOut" }, 0.38);
+      tl.to("#s00-ball", { rotation: 0, x: 0, scale: 0.9, duration: 0.12, ease: "power2.in" }, 0.52);
+
+      // 0.68s: POP! Golden burst ring -> Charmander springs out with sparkles!
+      tl.to("#s00-ball", { autoAlpha: 0, scale: 1.35, duration: 0.12, ease: "power2.out" }, 0.66);
+      tl.fromTo("#s00-burst",
+        { autoAlpha: 0.95, scale: 0.45 },
+        { autoAlpha: 0, scale: 2.35, duration: 0.44, ease: "power3.out", immediateRender: false },
+        0.68
+      );
+      tl.fromTo("#s00-charmander",
+        { autoAlpha: 0, scale: 0.35, y: 46 },
+        { autoAlpha: 1, scale: 1, y: 0, duration: 0.38, ease: "back.out(1.65)" },
+        0.68
+      );
+      tl.fromTo("#s00-sp1", { autoAlpha: 0, scale: 0.3 }, { autoAlpha: 1, scale: 1.15, rotation: 22, duration: 0.26, ease: "back.out(1.6)" }, 0.74);
+      tl.fromTo("#s00-sp2", { autoAlpha: 0, scale: 0.3 }, { autoAlpha: 1, scale: 1.05, rotation: -18, duration: 0.26, ease: "back.out(1.6)" }, 0.82);
+
+      // Charmander happy bounce while viewer reads the card
+      tl.to("#s00-charmander", { y: -14, duration: 0.26, ease: "sine.inOut" }, 1.4);
+      tl.to("#s00-charmander", { y: 0, duration: 0.26, ease: "sine.inOut" }, 1.66);
+
+      // 2.48s -> 2.81s: Crisp forward push + golden shockwave ring + warm sunlight iris right onto 2.82s groove drop!
+      tl.to("#s00-stage", { scale: 1.07, duration: 0.32, ease: "power2.in" }, 2.48);
+      tl.fromTo("#s00-iris-ring",
+        { autoAlpha: 0.95, scale: 0.5 },
+        { autoAlpha: 0, scale: 18, duration: 0.3, ease: "power3.in", immediateRender: false },
+        2.51
+      );
+      tl.fromTo("#s00-iris",
+        { clipPath: "circle(0% at 50% 34%)" },
+        { clipPath: "circle(135% at 50% 34%)", duration: 0.27, ease: "power3.in", immediateRender: false },
+        2.54
+      );
+
+      window.__timelines["s00-intro"] = tl;
+      tl.seek(0);
+    })();
+  </script>
+</template>

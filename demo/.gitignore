@@ -1,0 +1,10 @@
+# Rendered videos
+renders/*.mp4
+renders/*.mov
+renders/*.webm
+
+# HyperFrames caches and local preview artifacts
+.hyperframes/
+.media/
+.thumbnails/
+.waveform-cache/

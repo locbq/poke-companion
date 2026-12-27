@@ -1,0 +1,210 @@
+<template>
+  <style>
+    #root {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      background: #f6f7fa;
+      font-family: "Nunito", "Outfit", sans-serif;
+      color: #10141f;
+    }
+
+    #s07-stage {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 38px;
+      padding: 80px 120px;
+    }
+
+    .s07-parade {
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      gap: 44px;
+      height: 112px;
+    }
+
+    .s07-mon { height: 98px; width: auto; image-rendering: pixelated; }
+
+    .s07-lockup {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 32px;
+      position: relative;
+    }
+
+    .s07-mark-wrap {
+      position: relative;
+      width: 118px;
+      height: 118px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    #s07-mark-ring {
+      position: absolute;
+      width: 124px;
+      height: 124px;
+      border-radius: 50%;
+      border: 6px solid #e13232;
+      pointer-events: none;
+    }
+
+    #s07-ball { width: 112px; height: 112px; image-rendering: pixelated; position: relative; z-index: 2; }
+
+    #s07-wordmark-clip {
+      overflow: hidden;
+      padding: 10px 6px;
+    }
+
+    #s07-wordmark {
+      font-family: var(--font-display, "Outfit"), sans-serif;
+      font-weight: 800;
+      font-size: 90px;
+      letter-spacing: -0.03em;
+      color: #10141f;
+      line-height: 1.16;
+      white-space: nowrap;
+    }
+
+    #s07-cta-stack {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 20px;
+    }
+
+    .s07-platform-line {
+      font-family: "Outfit", sans-serif;
+      font-weight: 700;
+      font-size: 32px;
+      color: #3a4660;
+    }
+
+    .s07-cta-pill {
+      background: #10141f;
+      border: 3px solid #ffd64a;
+      border-radius: 20px;
+      padding: 20px 42px;
+      display: flex;
+      align-items: center;
+      gap: 24px;
+      box-shadow: 0 20px 54px rgba(16, 20, 31, 0.16);
+    }
+
+    .s07-cta-app { font-family: "Outfit", sans-serif; font-weight: 800; font-size: 32px; color: #ffd64a; }
+    .s07-cta-sep { color: #546488; font-size: 30px; font-weight: 700; }
+    .s07-cta-cmd { font-family: "IBM Plex Mono", monospace; font-weight: 600; font-size: 32px; color: #f4f7ff; }
+    .s07-cta-task { font-family: "IBM Plex Mono", monospace; font-weight: 600; font-size: 32px; color: #56e0f2; }
+
+    .s07-repo-url {
+      font-family: "IBM Plex Mono", monospace;
+      font-weight: 600;
+      font-size: 29px;
+      color: #273452;
+    }
+
+    #s07-cursor {
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 96px;
+      height: 96px;
+      z-index: 40;
+      pointer-events: none;
+      filter: drop-shadow(0 8px 14px rgba(0, 0, 0, 0.28));
+    }
+  </style>
+
+  <div id="root" data-composition-id="s07-endcard" data-width="1920" data-height="1080">
+    <div id="s07-stage" class="clip" data-start="0" data-duration="3.7" data-beat="endcard" data-hold="true">
+      <div class="s07-parade">
+        <img class="s07-mon" id="s07-m1" src="assets/sprites/bulbasaur.png" alt="Bulbasaur" />
+        <img class="s07-mon" id="s07-m2" src="assets/sprites/charmander.png" alt="Charmander" />
+        <img class="s07-mon" id="s07-m3" src="assets/sprites/squirtle.png" alt="Squirtle" />
+        <img class="s07-mon" id="s07-m4" src="assets/sprites/pikachu.png" alt="Pikachu" />
+        <img class="s07-mon" id="s07-m5" src="assets/sprites/eevee.png" alt="Eevee" />
+        <img class="s07-mon" id="s07-m6" src="assets/sprites/eevee-shiny.png" alt="Shiny Eevee" />
+      </div>
+
+      <div class="s07-lockup">
+        <div class="s07-mark-wrap">
+          <div id="s07-mark-ring"></div>
+          <img id="s07-ball" src="assets/sprites/pokeball.png" alt="Poke Companion Poké Ball mark" />
+        </div>
+        <div id="s07-wordmark-clip">
+          <div id="s07-wordmark" data-var-text="brand-name">Poke Companion</div>
+        </div>
+      </div>
+
+      <div id="s07-cta-stack">
+        <div class="s07-platform-line" data-var-text="cta-platforms">
+          macOS &amp; Windows  •  Pure Native Rust (~11 MB)  •  2,000P Starter Kit
+        </div>
+        <div class="s07-cta-pill">
+          <span class="s07-cta-app">PokeCompanion.app</span>
+          <span class="s07-cta-sep">|</span>
+          <span class="s07-cta-cmd">$ poke claude</span>
+          <span class="s07-cta-sep">|</span>
+          <span class="s07-cta-task">$ poke task</span>
+        </div>
+        <div class="s07-repo-url" data-var-text="cta-url">github.com/locbq/poke-companion</div>
+      </div>
+    </div>
+
+    <div id="s07-cursor" aria-hidden="true" data-layout-ignore>
+      <svg viewBox="0 0 24 24" width="96" height="96">
+        <path d="M5 3 L5 19 L9 15 L12 22 L15 20.5 L11.5 14 L18 14 Z" fill="#ffffff" stroke="#141414" stroke-width="1.4" stroke-linejoin="round" />
+      </svg>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const mons = ["#s07-m1", "#s07-m2", "#s07-m3", "#s07-m4", "#s07-m5", "#s07-m6"];
+      gsap.set(mons, { autoAlpha: 0, y: 18, scale: 0.85 });
+      gsap.set("#s07-ball", { scale: 0.92, autoAlpha: 1 });
+      gsap.set("#s07-mark-ring", { autoAlpha: 0, scale: 0.65 });
+      gsap.set("#s07-wordmark", { x: -46, autoAlpha: 0 });
+      gsap.set("#s07-cta-stack", { autoAlpha: 0, filter: "blur(6px)" });
+      gsap.set("#s07-cursor", { x: 420, y: 1120, scale: 1 });
+
+      const tl = gsap.timeline({ paused: true });
+
+      // Zero blank frame on seam; cursor clicks Poké Ball right on Beat 66 (0.46s = 32.82s global!)
+      tl.fromTo("#s07-ball", { scale: 0.92 }, { scale: 1, duration: 0.24, ease: "back.out(1.4)" }, 0.0);
+      tl.fromTo("#s07-cursor", { x: 420, y: 1120, scale: 1 }, { x: 590, y: 470, duration: 0.42, ease: "power3.out" }, 0.02);
+
+      tl.to("#s07-cursor", { scale: 0.86, duration: 0.08, ease: "power2.in" }, 0.46);
+      tl.to("#s07-ball", { scale: 0.88, duration: 0.08, ease: "power2.in" }, 0.46);
+      tl.to("#s07-cursor", { scale: 1.0, duration: 0.14, ease: "power2.out" }, 0.54);
+      tl.to("#s07-ball", { scale: 1.0, duration: 0.26, ease: "back.out(1.7)" }, 0.54);
+
+      tl.fromTo("#s07-mark-ring",
+        { autoAlpha: 0.9, scale: 0.85 },
+        { autoAlpha: 0, scale: 1.9, duration: 0.42, ease: "power3.out", immediateRender: false },
+        0.53
+      );
+      tl.fromTo("#s07-wordmark", { x: -46, autoAlpha: 0 }, { x: 0, autoAlpha: 1, duration: 0.34, ease: "power4.out" }, 0.54);
+
+      mons.forEach(function (sel, i) {
+        tl.fromTo(sel, { autoAlpha: 0, y: 18, scale: 0.85 }, { autoAlpha: 1, y: 0, scale: 1, duration: 0.24, ease: "back.out(1.45)" }, 0.58 + i * 0.042);
+      });
+
+      tl.to("#s07-cursor", { x: 460, y: 1140, duration: 0.34, ease: "power2.in" }, 0.78);
+
+      // 0.84s (33.20s global): CTA lands & holds rock-solid for 2.8s!
+      tl.fromTo("#s07-cta-stack", { autoAlpha: 0, filter: "blur(6px)" }, { autoAlpha: 1, filter: "blur(0px)", duration: 0.22, ease: "power4.out" }, 0.84);
+
+      window.__timelines["s07-endcard"] = tl;
+      tl.seek(0);
+    })();
+  </script>
+</template>
