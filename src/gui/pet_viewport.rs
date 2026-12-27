@@ -67,6 +67,34 @@ impl Default for ContextMenuState {
     }
 }
 
+/// Computes a tight, bob-free visual bounding rectangle in global screen coordinates around the
+/// rendered Pokémon sprite (plus the glowing `↑ Evolve` or `! Wild` pill when present) so the
+/// Hover Stats Card and Speech Bubble sit snugly right above the Pokémon's head rather than
+/// floating above the transparent upper padding of the pet window.
+pub fn pet_visual_anchor_rect(
+    pet_outer_rect: Rect,
+    sprite_height: f32,
+    has_evolve_pill: bool,
+    has_wild_pill: bool,
+) -> Rect {
+    let steady_sprite_top =
+        (pet_outer_rect.bottom() - 26.0 - sprite_height).max(pet_outer_rect.top());
+    let anchor_top = if has_evolve_pill {
+        (pet_outer_rect.top() + 4.0).min(steady_sprite_top - 4.0)
+    } else {
+        (steady_sprite_top - 4.0).max(pet_outer_rect.top())
+    };
+    let anchor_bottom = if has_wild_pill {
+        pet_outer_rect.bottom()
+    } else {
+        (pet_outer_rect.bottom() - 16.0).max(anchor_top + 16.0)
+    };
+    Rect::from_min_max(
+        Pos2::new(pet_outer_rect.left(), anchor_top),
+        Pos2::new(pet_outer_rect.right(), anchor_bottom),
+    )
+}
+
 /// Computes the multi-monitor-safe position for the Hover Stats Card above (or below) `pet_rect`
 /// clamped strictly inside `screen` (works identically for negative X/Y secondary monitors).
 pub fn position_hover_card(pet_rect: Rect, card_size: Vec2, screen: Rect) -> Pos2 {
@@ -331,18 +359,19 @@ pub struct PetRenderCtx<'a> {
 }
 
 /// Renders the transparent borderless Floating Desktop Pet inside the root viewport.
-/// Returns `(is_hovered, should_pin_hover, emitted_actions)`.
+/// Returns `(is_hovered, should_pin_hover, steady_sprite_height, emitted_actions)`.
 pub fn render_floating_pet(
     ctx: &egui::Context,
     rctx: &PetRenderCtx<'_>,
     textures: &mut TextureBank,
-) -> (bool, bool, Vec<GuiAction>) {
+) -> (bool, bool, f32, Vec<GuiAction>) {
     let mut actions = Vec::new();
     let mut is_hovered = false;
     let mut pin_hover = false;
+    let mut rendered_sprite_h = pet_sprite_box(&rctx.config.hud.pet_size);
 
     if !rctx.pet_visible {
-        return (false, false, actions);
+        return (false, false, rendered_sprite_h, actions);
     }
 
     let t = rctx.elapsed_ms as f32 / 1000.0;
@@ -466,6 +495,7 @@ pub fn render_floating_pet(
             );
             let is_animated = textures.is_animated_cached(partner.species_id, partner.is_shiny);
             let draw_sz = fit_sprite_size(&tex, max_sprite, max_sprite);
+            rendered_sprite_h = draw_sz.y;
 
             let bob_y = match rctx.mood {
                 CompanionMood::Celebrating => -(t * 10.0).sin().abs() * 7.5,
@@ -688,7 +718,7 @@ pub fn render_floating_pet(
             }
         });
 
-    (is_hovered, pin_hover, actions)
+    (is_hovered, pin_hover, rendered_sprite_h, actions)
 }
 
 /// Renders the Floating Pet right-click context menu in its OWN dedicated OS viewport so it is
@@ -1064,13 +1094,13 @@ pub fn render_hover_card(
     let has_wild = rctx.snapshot.wild_encounter.is_some();
 
     let card_w = 298.0;
-    let card_h = 206.0
+    let card_h = 166.0
         + if !ready_evos.is_empty() {
-            16.0 + (ready_evos.len().min(3) as f32) * 32.0
+            14.0 + (ready_evos.len().min(3) as f32) * 30.0
         } else {
             0.0
         }
-        + if has_wild { 126.0 } else { 0.0 };
+        + if has_wild { 118.0 } else { 0.0 };
 
     let fallback_mon = root_ctx
         .input(|i| i.viewport().monitor_size)

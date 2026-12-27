@@ -141,13 +141,13 @@ impl Store {
         set_meta_if_absent(&tx, "next_encounter_id", "2")?;
 
         // Classic 5x economy scale migration:
-        // - Brand-new saves start with 500P and mark `economy_v2_scaled = "1"`.
+        // - Brand-new saves start with 2,000P and mark `economy_v2_scaled = "1"`.
         // - Existing v1 saves have their saved `pokecoins` multiplied by 5 exactly once.
         let existing_coins = get_meta(&tx, "pokecoins")?;
         let already_scaled = get_meta(&tx, "economy_v2_scaled")?.is_some();
         match existing_coins {
             None => {
-                set_meta(&tx, "pokecoins", "500")?;
+                set_meta(&tx, "pokecoins", "2000")?;
                 set_meta(&tx, "economy_v2_scaled", "1")?;
             }
             Some(raw) if !already_scaled => {

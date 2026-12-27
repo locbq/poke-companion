@@ -315,9 +315,10 @@ fn reset_save_game_only_and_full_factory() {
     assert!(after_soft.active_partner.is_none());
     assert!(after_soft.box_pokemon.is_empty());
     assert!(after_soft.pokedex.is_empty());
-    assert_eq!(after_soft.profile.pokecoins, 500);
+    assert_eq!(after_soft.profile.pokecoins, 2000);
     assert_eq!(after_soft.profile.streak_days, 0);
     assert_eq!(after_soft.item_qty("poke_ball"), 0);
+    assert_eq!(after_soft.item_qty("great_ball"), 0);
     assert!(after_soft.recent_activity.is_empty());
 
     // Settings, Connections & cached Gen 2 pack MUST be preserved
@@ -326,10 +327,12 @@ fn reset_save_game_only_and_full_factory() {
     assert!(!cfg.connections.chatgpt_desktop);
     assert!(paths.packs_dir.join("gen2_pokedex.json").exists());
 
-    // 2. Choose a new starter right after reset (grants fresh 5 starter Poke Balls),
+    // 2. Choose a new starter right after reset (grants fresh 10 Poke Balls + 5 Great Balls),
     // then test Full Factory Reset (`full_factory = true`)
     GameEngine::choose_starter(&mut store, &dex, 25, None, 99999).unwrap();
-    assert_eq!(store.load_snapshot().unwrap().item_qty("poke_ball"), 5);
+    let after_pick = store.load_snapshot().unwrap();
+    assert_eq!(after_pick.item_qty("poke_ball"), 10);
+    assert_eq!(after_pick.item_qty("great_ball"), 5);
     GameEngine::reset_save(&mut store, &paths, &mut cfg, true).unwrap();
 
     let after_hard = store.load_snapshot().unwrap();
@@ -1009,16 +1012,16 @@ fn classic_pokemart_prices_formatting_and_one_time_coin_migration() {
     assert_eq!(TaskSignalKind::GitDiff.base_coins(), 40);
     assert_eq!(TaskSignalKind::GitCommit.base_coins(), 150);
 
-    // Brand-new save starts at 500P and does not re-multiply on reopen
+    // Brand-new save starts at 2,000P and does not re-multiply on reopen
     let tmp = TempDir::new().unwrap();
     let fresh_path = tmp.path().join("fresh.db");
     {
         let s = Store::open(&fresh_path, "Red").unwrap();
-        assert_eq!(s.load_snapshot().unwrap().profile.pokecoins, 500);
+        assert_eq!(s.load_snapshot().unwrap().profile.pokecoins, 2000);
     }
     {
         let s = Store::open(&fresh_path, "Red").unwrap();
-        assert_eq!(s.load_snapshot().unwrap().profile.pokecoins, 500);
+        assert_eq!(s.load_snapshot().unwrap().profile.pokecoins, 2000);
     }
 
     // Existing v1 save with 256P migrates once to 1,280P and stays at 1,280P thereafter
@@ -1223,16 +1226,26 @@ fn pet_speech_hybrid_dialog_and_type_flair() {
 #[cfg(feature = "desktop")]
 #[test]
 fn pet_speech_bubble_positioning() {
-    use crate::gui::pet_viewport::position_speech_bubble;
+    use crate::gui::pet_viewport::{pet_visual_anchor_rect, position_speech_bubble};
     use eframe::egui::{Pos2, Rect, Vec2};
+
+    // Visual anchor trims transparent upper padding above the sprite (unless Evolve pill is visible)
+    let pet_mid = Rect::from_min_size(Pos2::new(600.0, 400.0), Vec2::new(158.0, 174.0));
+    let tight = pet_visual_anchor_rect(pet_mid, 78.0, false, false);
+    assert!(tight.top() > pet_mid.top() + 50.0);
+    assert!((tight.top() - (pet_mid.bottom() - 26.0 - 78.0 - 4.0)).abs() < 0.1);
+    assert!((tight.bottom() - (pet_mid.bottom() - 16.0)).abs() < 0.1);
+
+    let with_pills = pet_visual_anchor_rect(pet_mid, 78.0, true, true);
+    assert!((with_pills.top() - (pet_mid.top() + 4.0)).abs() < 0.1);
+    assert!((with_pills.bottom() - pet_mid.bottom()).abs() < 0.1);
 
     // Speech bubble positioning: sits above pet normally, flips below when pet is at top edge
     let screen = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1440.0, 900.0));
     let bubble_sz = Vec2::new(220.0, 56.0);
-    let pet_mid = Rect::from_min_size(Pos2::new(600.0, 400.0), Vec2::new(158.0, 174.0));
-    let (pos_above, tail_bottom) = position_speech_bubble(pet_mid, bubble_sz, screen);
+    let (pos_above, tail_bottom) = position_speech_bubble(tight, bubble_sz, screen);
     assert!(tail_bottom);
-    assert!(pos_above.y < pet_mid.top());
+    assert!(pos_above.y < tight.top());
 
     let pet_top = Rect::from_min_size(Pos2::new(600.0, 12.0), Vec2::new(158.0, 174.0));
     let (pos_below, tail_bottom_top) = position_speech_bubble(pet_top, bubble_sz, screen);
@@ -1707,7 +1720,8 @@ fn concurrent_connections_preserve_totals_single_ball_encounter_identity_and_sin
         let verify = Store::open(&db_path, "Red").unwrap();
         let snap = verify.load_snapshot().unwrap();
         assert_eq!(snap.box_pokemon.len(), 1);
-        assert_eq!(snap.item_qty("poke_ball"), 5);
+        assert_eq!(snap.item_qty("poke_ball"), 10);
+        assert_eq!(snap.item_qty("great_ball"), 5);
     }
 
     // 2. Simultaneous awards across two connections: zero lost EXP, coins, tasks, or revisions

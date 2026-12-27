@@ -317,7 +317,7 @@ impl EvolutionCeremony {
                         );
 
                         if is_reveal {
-                            // Draw colored Type pills + +25 PokeCoins
+                            // Draw colored Type pills + +125 PokeCoins
                             let pill_y = rect.bottom() - 68.0;
                             let total_w = self.to_types.len() as f32 * 76.0 + 90.0;
                             let mut cur_x = rect.center().x - total_w * 0.5;
@@ -344,7 +344,7 @@ impl EvolutionCeremony {
                             painter.text(
                                 Pos2::new(cur_x + 42.0, pill_y),
                                 Align2::CENTER_CENTER,
-                                "+25P",
+                                "+125P",
                                 FontId::proportional(13.0),
                                 Color32::from_rgb(255, 214, 74),
                             );

@@ -23,8 +23,9 @@ use crate::gui::ceremony::{CeremonyOutcome, EvolutionCeremony};
 use crate::gui::hub::{HubState, HubTab, PackDownloadProgress, render_trainer_hub_viewport};
 use crate::gui::macos_overlay::{OverlaySync, screen_bounds_for_point};
 use crate::gui::pet_viewport::{
-    ContextMenuState, ContextSubmenu, GuiCatchAnim, PetRenderCtx, pet_window_size,
-    render_context_menu_viewport, render_floating_pet, render_hover_card, render_speech_bubble,
+    ContextMenuState, ContextSubmenu, GuiCatchAnim, PetRenderCtx, pet_visual_anchor_rect,
+    pet_window_size, render_context_menu_viewport, render_floating_pet, render_hover_card,
+    render_speech_bubble,
 };
 use crate::gui::textures::{TextureBank, WakeupCallback, build_pokeball_rgba};
 use crate::gui::tray::{AppTray, TrayAction};
@@ -1405,8 +1406,22 @@ impl eframe::App for PokeGuiApp {
         };
 
         // 1. Render Floating Pet (Root Viewport)
-        let (pet_hovered, pin_hover, mut pending_actions) =
+        let (pet_hovered, pin_hover, rendered_sprite_h, mut pending_actions) =
             render_floating_pet(ctx, &rctx, &mut self.textures);
+
+        let has_evolve_pill = self
+            .snapshot
+            .active_partner
+            .as_ref()
+            .is_some_and(|p| {
+                !all_ready_evolutions(p, &self.pokedex, &self.snapshot.inventory).is_empty()
+            });
+        let popup_anchor_rect = pet_visual_anchor_rect(
+            self.pet_outer_rect,
+            rendered_sprite_h,
+            has_evolve_pill,
+            self.snapshot.wild_encounter.is_some(),
+        );
 
         if pin_hover {
             self.hover_active_until = Some(Instant::now() + Duration::from_secs(6));
@@ -1423,7 +1438,7 @@ impl eframe::App for PokeGuiApp {
             && self.hover_active_until.is_some_and(|u| Instant::now() < u);
         if show_hover {
             let (card_hovered, card_actions) =
-                render_hover_card(ctx, &rctx, &mut self.textures, self.pet_outer_rect);
+                render_hover_card(ctx, &rctx, &mut self.textures, popup_anchor_rect);
             if card_hovered {
                 self.hover_active_until = Some(Instant::now() + Duration::from_millis(340));
             }
@@ -1439,7 +1454,7 @@ impl eframe::App for PokeGuiApp {
             && self.snapshot.active_partner.is_some()
             && rctx.toast.is_some();
         if show_speech {
-            render_speech_bubble(ctx, &rctx, self.pet_outer_rect);
+            render_speech_bubble(ctx, &rctx, popup_anchor_rect);
         }
 
         // 2b. Render Dedicated Unclipped Right-Click Context Menu Viewport

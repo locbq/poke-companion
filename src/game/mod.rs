@@ -142,10 +142,14 @@ pub fn streak_multiplier(streak_days: u32) -> f64 {
     1.0 + bonus_days * 0.05
 }
 
+pub const STARTING_POKECOINS: i64 = 2000;
+pub const STARTER_POKE_BALLS: i32 = 10;
+pub const STARTER_GREAT_BALLS: i32 = 5;
+
 pub struct GameEngine;
 
 impl GameEngine {
-    /// Creates the trainer's starter partner at classic Lv 5 with starter Poké Balls.
+    /// Creates the trainer's starter partner at classic Lv 5 with starter Poké Balls & Great Balls.
     /// Guarded inside an immediate write transaction so concurrent starter picks cannot
     /// create duplicate starters or grant duplicate starter balls.
     pub fn choose_starter(
@@ -200,7 +204,8 @@ impl GameEngine {
             set_meta(tx, "streak_days", "1")?;
             set_meta(tx, "best_streak", "1")?;
             mark_pokedex(tx, species_id, true, is_shiny)?;
-            add_inventory(tx, "poke_ball", 5)?;
+            add_inventory(tx, "poke_ball", STARTER_POKE_BALLS)?;
+            add_inventory(tx, "great_ball", STARTER_GREAT_BALLS)?;
             log_activity(
                 tx,
                 "poke",
@@ -1080,7 +1085,7 @@ impl GameEngine {
                 "DELETE FROM meta WHERE key IN ('active_pokemon_id', 'last_active_date')",
                 [],
             )?;
-            set_meta(tx, "pokecoins", "500")?;
+            set_meta(tx, "pokecoins", &STARTING_POKECOINS.to_string())?;
             set_meta(tx, "economy_v2_scaled", "1")?;
             set_meta(tx, "streak_days", "0")?;
             set_meta(tx, "best_streak", "0")?;
