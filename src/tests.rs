@@ -5460,13 +5460,16 @@ fn wave2_h20_h21_m31_c15_m35_hooks_symlinks_partial_json_agy_and_startup() {
         entry.contains(r"\\\\"),
         "expected double-layer backslash escaping in desktop entry: {entry}"
     );
+    let custom_xdg = tmp.path().join("custom_xdg");
     assert_eq!(
-        linux_autostart_path_with_xdg(&home, Some(Path::new("/custom/xdg"))),
-        PathBuf::from("/custom/xdg/autostart/poke-companion.desktop")
+        linux_autostart_path_with_xdg(&home, Some(custom_xdg.as_path())),
+        custom_xdg.join("autostart").join("poke-companion.desktop")
     );
     assert_eq!(
         linux_autostart_path_with_xdg(&home, Some(Path::new("relative/xdg"))),
-        home.join(".config/autostart/poke-companion.desktop")
+        home.join(".config")
+            .join("autostart")
+            .join("poke-companion.desktop")
     );
 }
 
@@ -5559,6 +5562,226 @@ fn wave2_h31_narrow_hud_bar_and_m2_m3_m4_pty_controls() {
         !inner.windows(6).any(|w| w == b"\x1b[201~" || w == b"\x1b[200~"),
         "bracketed paste inner payload must not contain breakout escape sequences"
     );
+}
+
+#[test]
+fn wave3_p4_p5_sqlite_fast_path_and_signal_dedup_index() {
+    use rusqlite::{Connection, TransactionBehavior};
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    paths.ensure_dirs().unwrap();
+
+    // Initial open migrates to v3 and creates idx_signal_dedup_created_at
+    {
+        let store = Store::open(&paths.db_file, "Red").unwrap();
+        let plan = store
+            .explain_query_plan("DELETE FROM signal_dedup WHERE created_at_ms < 100")
+            .unwrap();
+        assert!(
+            plan.iter().any(|p| p.contains("idx_signal_dedup_created_at")),
+            "P5: expected DELETE on signal_dedup to use idx_signal_dedup_created_at, got: {plan:?}"
+        );
+    }
+
+    // Hold an exclusive BEGIN IMMEDIATE write lock on another connection while calling
+    // Store::open on the already-v3 DB: fast-path must succeed immediately without a write lock
+    // and without incrementing PRAGMA data_version!
+    let observer = Connection::open(&paths.db_file).unwrap();
+    let dv_before: i64 = observer
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap();
+
+    let mut locker = Connection::open(&paths.db_file).unwrap();
+    let lock_tx = locker
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+
+    let t0 = Instant::now();
+    let fast_store = Store::open(&paths.db_file, "Red")
+        .expect("P4: Store::open on already-v3 DB must not require a write lock");
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "P4: Store::open should return immediately without waiting on write lock"
+    );
+    assert!(fast_store.revision().unwrap() >= 1);
+    drop(fast_store);
+
+    lock_tx.rollback().unwrap();
+    drop(locker);
+
+    let dv_after: i64 = observer
+        .query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(dv_before, dv_after, "P4: fast-path open must perform zero writes");
+}
+
+#[test]
+fn wave3_p6_active_partner_species_id_and_pokedex_arc_clone() {
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    paths.ensure_dirs().unwrap();
+
+    let mut dex = Pokedex::load(&[1, 2]).unwrap();
+    let mut store = Store::open(&paths.db_file, "Red").unwrap();
+    assert_eq!(store.active_partner_species_id().unwrap(), None);
+
+    GameEngine::choose_starter(&mut store, &dex, 25, None, 99999).unwrap();
+    assert_eq!(store.active_partner_species_id().unwrap(), Some(25));
+
+    // P6: Pokedex::clone shares the underlying Species allocation (O(1) Arc clone) while keeping
+    // enabled_generations independent.
+    let mut cloned = dex.clone();
+    assert!(std::ptr::eq(
+        dex.get(25).unwrap() as *const _,
+        cloned.get(25).unwrap() as *const _
+    ));
+    assert!(cloned.disable_generation(2));
+    assert!(!cloned.is_species_enabled(152));
+    assert!(dex.is_species_enabled(152));
+    assert!(dex.disable_generation(1));
+    assert!(cloned.is_species_enabled(25));
+}
+
+#[test]
+fn wave3_p7_p9_idle_jsonl_zero_reads_cooldown_oversized_gemini_and_bounded_latencies() {
+    use crate::game::TaskSignalKind;
+    use crate::signals::adapters::count_gemini_json_events;
+    use crate::signals::log_tail::{ProviderLogTracker, SessionCooldownFilter};
+    use crate::signals::{SignalEvent, SignalSource};
+    use crate::ui::session::{MAX_INPUT_LATENCY_SAMPLES, PassthroughBudget};
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let t0 = Instant::now();
+
+    // P7: Idle JSONL polls perform 0 file_reads once tracked file mtime+size are unchanged
+    let claude_dir = tmp.path().join("claude_idle");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let log_file = claude_dir.join("sess.jsonl");
+    std::fs::write(&log_file, "{\"type\":\"user\",\"message\":\"hello\"}\n").unwrap();
+    let mut tracker = ProviderLogTracker::new("claude", "claude", vec![claude_dir], t0);
+    tracker.set_enabled(true);
+    let _ = tracker.poll(t0);
+    let reads_after_seed = tracker.metrics.file_reads;
+    for step in 1..=5u64 {
+        let evs = tracker.poll(t0 + Duration::from_secs(step * 2));
+        assert!(evs.is_empty());
+    }
+    assert_eq!(
+        tracker.metrics.file_reads, reads_after_seed,
+        "P7: idle JSONL polls must perform 0 file_reads"
+    );
+    // Appending a real turn still reads and delivers the event
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log_file).unwrap();
+        writeln!(
+            f,
+            "{{\"type\":\"assistant\",\"message\":{{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{{\"type\":\"text\",\"text\":\"done\"}}]}}}}"
+        )
+        .unwrap();
+    }
+    let appended_evs = tracker.poll(t0 + Duration::from_secs(12));
+    assert!(
+        appended_evs
+            .iter()
+            .any(|e| e.kind == TaskSignalKind::AiTurn)
+    );
+
+    // P9: SessionCooldownFilter prunes expired entries once map exceeds 64 sessions
+    let mut filter = SessionCooldownFilter::new(Duration::from_secs(10), Duration::from_secs(10));
+    let mk_turn = |sess: String| SignalEvent {
+        provider: "claude".to_string(),
+        kind: TaskSignalKind::AiTurn,
+        summary: "turn".to_string(),
+        source: SignalSource::Log,
+        event_key: None,
+        session_key: Some(sess),
+        task_update: None,
+    };
+    for i in 0..75 {
+        assert!(filter.allow(&mk_turn(format!("claude:s{i}")), t0));
+    }
+    assert!(!filter.allow(&mk_turn("claude:s0".to_string()), t0 + Duration::from_secs(5)));
+    assert!(filter.allow(&mk_turn("claude:s75".to_string()), t0 + Duration::from_secs(30)));
+    assert!(filter.allow(&mk_turn("claude:s0".to_string()), t0 + Duration::from_secs(30)));
+
+    // P9: Oversized (>8 MiB) Gemini JSON chat file is skipped cleanly
+    let oversized_json = tmp.path().join("huge_chat.json");
+    {
+        let f = std::fs::File::create(&oversized_json).unwrap();
+        f.set_len(8 * 1024 * 1024 + 4096).unwrap();
+    }
+    assert_eq!(count_gemini_json_events(&oversized_json), (0, 0));
+
+    // P9: PassthroughBudget::default keeps latency recording enabled (bounded to 1024 samples)
+    assert!(PassthroughBudget::default().record_input_latencies);
+    assert_eq!(MAX_INPUT_LATENCY_SAMPLES, 1024);
+}
+
+#[test]
+fn wave3_h25_m30_h37_foreground_exe_sleep_clamp_and_win32_utf16_helpers() {
+    use crate::config::ConnectionsConfig;
+    use crate::signals::connectors::{
+        ConnectorDaemonState, ConnectorUpdate, classify_foreground_exe_path,
+    };
+    use crate::startup::{decode_reg_sz_bytes, encode_utf16_nul};
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    // H25: Windows foreground exe matching uses exact exe stem, rejecting browsers & editors
+    for (path, expected) in [
+        (r"C:\Users\dev\AppData\Local\Programs\Claude\Claude.exe", Some("claude_desktop")),
+        (r"C:\Program Files\OpenAI\ChatGPT\ChatGPT.exe", Some("chatgpt_desktop")),
+        (r"C:\Users\dev\AppData\Local\Programs\Codex\Codex.exe", Some("codex")),
+        (r"C:\Users\dev\AppData\Local\Programs\Antigravity\Antigravity.exe", Some("antigravity")),
+        (r"C:\Program Files\Google\Chrome\Application\chrome.exe", None),
+        (r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe", None),
+        (r"C:\Program Files\Mozilla Firefox\firefox.exe", None),
+        (r"C:\Users\dev\Claude\Code.exe", None),
+    ] {
+        assert_eq!(
+            classify_foreground_exe_path(path),
+            expected,
+            "unexpected classification for {path}"
+        );
+    }
+
+    // M30: Huge sleep gap passed to ConnectorDaemonState::poll_tick never awards fake presence XP
+    let tmp = TempDir::new().unwrap();
+    let t0 = Instant::now();
+    let mut desktop_roots = HashMap::new();
+    let claude_desktop_dir = tmp.path().join("claude_desktop");
+    std::fs::create_dir_all(&claude_desktop_dir).unwrap();
+    desktop_roots.insert("claude_desktop", vec![claude_desktop_dir]);
+    let mut daemon = ConnectorDaemonState::new_with_roots(HashMap::new(), desktop_roots, t0);
+    let cfg = ConnectionsConfig {
+        antigravity: false,
+        codex: false,
+        chatgpt_desktop: false,
+        claude_code: false,
+        claude_desktop: true,
+        gemini: false,
+        desktop_presence_fallback: true,
+        auto_launch_on_ai_session: false,
+    };
+    let updates = daemon.poll_tick(t0 + Duration::from_secs(7200), &cfg, false, 7200);
+    assert!(
+        !updates
+            .iter()
+            .any(|u| matches!(u, ConnectorUpdate::Signal(_))),
+        "M30: sleep jump must not award fake desktop presence XP"
+    );
+
+    // H37: Win32 UTF-16 registry helpers roundtrip non-ASCII Unicode paths accurately
+    let unicode_cmd = r#""C:\Users\Nguyễn\AppData\Local\Poké\poke.exe" gui-internal"#;
+    let encoded = encode_utf16_nul(unicode_cmd);
+    assert_eq!(encoded.last().copied(), Some(0));
+    let raw_bytes: Vec<u8> = encoded.iter().flat_map(|u| u.to_le_bytes()).collect();
+    assert_eq!(decode_reg_sz_bytes(&raw_bytes).as_deref(), Some(unicode_cmd));
+    assert_eq!(decode_reg_sz_bytes(&[]), None);
 }
 
 

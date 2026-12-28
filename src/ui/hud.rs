@@ -6,6 +6,7 @@ use crate::game::shop::format_price;
 use crate::game::{exp_progress_in_level, streak_multiplier};
 use crate::signals::CompanionMood;
 use crate::ui::animations::{CatchAnimation, EvolutionAnimation};
+use crate::ui::card::next_display_cluster;
 use crate::ui::{
     EXP_CYAN, GB_GOLD, HP_GREEN, MUTED, POKE_RED, SHINY_GOLD, SOFT_WHITE, exp_bar_line,
     hearts_span, type_spans,
@@ -15,7 +16,7 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 pub struct HudRenderState<'a> {
     pub snapshot: &'a TrainerSnapshot,
@@ -339,8 +340,9 @@ fn render_wild_box(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>) {
 }
 
 fn truncate_bar_text(s: &str, max_width: usize) -> String {
-    if UnicodeWidthStr::width(s) <= max_width {
-        return s.to_string();
+    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+    if UnicodeWidthStr::width(clean.as_str()) <= max_width {
+        return clean;
     }
     if max_width == 0 {
         return String::new();
@@ -349,24 +351,19 @@ fn truncate_bar_text(s: &str, max_width: usize) -> String {
         return "…".to_string();
     }
     let target = max_width - 1;
-    let mut out = String::with_capacity(s.len());
-    let mut width = 0usize;
-    for ch in s.chars() {
-        if ch.is_control() {
-            continue;
-        }
-        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if w == 0 {
-            if width <= target && !out.is_empty() {
-                out.push(ch);
-            }
-            continue;
-        }
-        if width + w > target {
+    let mut out = String::with_capacity(clean.len());
+    let mut rest = clean.as_str();
+    while let Some((cluster, next_rest)) = next_display_cluster(rest) {
+        let prev_len = out.len();
+        out.push_str(cluster);
+        if UnicodeWidthStr::width(out.as_str()) > target {
+            out.truncate(prev_len);
             break;
         }
-        out.push(ch);
-        width += w;
+        rest = next_rest;
+    }
+    while out.ends_with('\u{200D}') {
+        out.pop();
     }
     out.push('…');
     out
@@ -728,6 +725,52 @@ mod tests {
         assert!(
             catch_row.contains("[F4]HUD"),
             "hotkey missing during catch animation: {catch_row:?}"
+        );
+    }
+
+    #[test]
+    fn h31_render_bar_preserves_hotkey_with_vs16_and_zwj_emoji_toasts_on_60_col_bar() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("save.db");
+        let dex = Pokedex::load(&[1]).unwrap();
+        let mut store = Store::open(&db, "Red").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 25, Some("Pika".to_string()), 256).unwrap();
+        let snap = store.load_snapshot().unwrap();
+
+        // Exact Challenger Shard 2 reproducer: 25 VS16 hearts (`\u{2764}\u{FE0F}`) on a 60-col bar.
+        let heart_toast = "❤️".repeat(25);
+        assert!(UnicodeWidthStr::width(truncate_bar_text(&heart_toast, 15).as_str()) <= 15);
+        let heart_state = HudRenderState {
+            snapshot: &snap,
+            pokedex: &dex,
+            mood: CompanionMood::Idle,
+            hud_focused: false,
+            audio_enabled: false,
+            focus_hotkey_label: "alt+p",
+            provider_name: "claude",
+            toast: Some(&heart_toast),
+            evolution_anim: None,
+            catch_anim: None,
+        };
+        let row60 = render_bar_to_string(60, &heart_state);
+        assert!(
+            row60.contains("│ [ALT+P]HUD"),
+            "VS16 emoji toast overflowed and clipped [ALT+P]HUD on 60-col bar: {row60:?}"
+        );
+
+        // Also verify ZWJ family emoji toast never splits mid-ZWJ or clips the hotkey hint.
+        let zwj_toast = "👨‍👩‍👧‍👦".repeat(25);
+        let trunc_zwj = truncate_bar_text(&zwj_toast, 15);
+        assert!(UnicodeWidthStr::width(trunc_zwj.as_str()) <= 15);
+        assert!(!trunc_zwj.contains("\u{200D}…"));
+        let zwj_state = HudRenderState {
+            toast: Some(&zwj_toast),
+            ..heart_state
+        };
+        let zwj_row60 = render_bar_to_string(60, &zwj_state);
+        assert!(
+            zwj_row60.contains("│ [ALT+P]HUD"),
+            "ZWJ emoji toast clipped [ALT+P]HUD on 60-col bar: {zwj_row60:?}"
         );
     }
 }

@@ -18,7 +18,9 @@ use crate::game::shop::format_price;
 use crate::game::{GameEngine, TaskSignalKind};
 use crate::gui::ceremony::{CeremonyOutcome, EvolutionCeremony};
 use crate::gui::hub::{HubState, HubTab, render_trainer_hub_viewport};
-use crate::gui::macos_overlay::{OverlaySync, screen_bounds_for_point};
+use crate::gui::macos_overlay::{
+    OverlaySync, OverlayVisibilitySig, screen_bounds_for_point, should_sync_overlay,
+};
 use crate::gui::pet_viewport::{
     ContextMenuState, ContextSubmenu, GuiCatchAnim, PetRenderCtx, SPEECH_BUBBLE_LIFETIME_SECS,
     pet_visual_anchor_rect, pet_window_size, render_context_menu_viewport, render_floating_pet,
@@ -32,7 +34,7 @@ use crate::pet::speech::{
 use crate::pet::{self, GuiAcquireOutcome, GuiControlCommand, GuiInstanceGuard, PetPos};
 use crate::signals::CompanionMood;
 use crate::signals::connectors::{
-    ConnectorStatus, ConnectorUpdate, spawn_connector_daemon_with_options,
+    ConnectorStatus, ConnectorUpdate, ConnectorWake, spawn_connector_daemon_with_wake,
 };
 use crate::signals::hooks::{install_integrations, uninstall_integrations};
 use crate::startup;
@@ -43,10 +45,45 @@ use crate::signals::task_context::{
 use crate::sprites::SpriteBank;
 use anyhow::Result;
 use eframe::egui::{self, Pos2, Rect, Vec2};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+type FilePollMeta = Option<(Option<SystemTime>, u64)>;
+
+fn compute_snapshot_metrics(
+    snapshot: &TrainerSnapshot,
+    pokedex: &Pokedex,
+) -> (Vec<PendingEvolution>, (usize, usize, usize)) {
+    let ready_evos = snapshot
+        .active_partner
+        .as_ref()
+        .map(|p| all_ready_evolutions(p, pokedex, &snapshot.inventory))
+        .unwrap_or_default();
+    let dex_counts = (
+        snapshot.caught_species_count(),
+        snapshot.seen_species_count(),
+        snapshot.shiny_species_count(),
+    );
+    (ready_evos, dex_counts)
+}
+
+fn read_file_poll_meta(path: &Path) -> FilePollMeta {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+/// Checks whether a runtime JSON file's `(mtime, len)` changed since `last_meta`.
+/// Updates `*last_meta` and returns `true` only when reading/reparsing (or clearing on delete) is needed.
+fn file_poll_meta_changed(path: &Path, last_meta: &mut FilePollMeta) -> bool {
+    let cur = read_file_poll_meta(path);
+    if cur == *last_meta {
+        return false;
+    }
+    *last_meta = cur;
+    true
+}
 
 pub struct HeartParticle {
     pub born: Instant,
@@ -392,14 +429,15 @@ struct PokeGuiApp {
     store: Store,
     snapshot: TrainerSnapshot,
     known_revision: i64,
+    cached_ready_evos: Vec<PendingEvolution>,
+    cached_dex_counts: (usize, usize, usize),
     textures: TextureBank,
     tray: AppTray,
 
     // Background desktop app connector daemon
     conn_cfg: Arc<RwLock<ConnectionsConfig>>,
     ticket_pattern_shared: Arc<RwLock<Option<String>>>,
-    conn_stop: Arc<AtomicBool>,
-    conn_refresh: Arc<AtomicBool>,
+    conn_wake: Arc<ConnectorWake>,
     conn_rx: Receiver<ConnectorUpdate>,
     active_app: Option<&'static str>,
     connector_statuses: Vec<ConnectorStatus>,
@@ -407,6 +445,8 @@ struct PokeGuiApp {
     // Per-session ephemeral task & ticket context (never persisted to save.db)
     task_tracker: SessionTaskTracker,
     last_pinned_sync_ms: Option<i64>,
+    last_pinned_file_meta: FilePollMeta,
+    last_cli_mood_file_meta: FilePollMeta,
     cli_active_task: Option<(String, Option<String>, Instant)>,
 
     // Live mood & CLI sync
@@ -446,6 +486,8 @@ struct PokeGuiApp {
     hub: HubState,
     startup_enabled: bool,
     overlay_sync: OverlaySync,
+    last_overlay_sig: OverlayVisibilitySig,
+    overlay_sync_countdown: u8,
 
     // Single-instance OS lock & authenticated control channel (held for full GUI lifetime)
     instance_guard: GuiInstanceGuard,
@@ -469,21 +511,29 @@ impl PokeGuiApp {
         let conn_cfg = Arc::new(RwLock::new(config.connections.clone()));
         let ticket_pattern_shared =
             Arc::new(RwLock::new(config.hud.custom_ticket_pattern.clone()));
-        let conn_stop = Arc::new(AtomicBool::new(false));
-        let conn_refresh = Arc::new(AtomicBool::new(false));
-        let conn_rx = spawn_connector_daemon_with_options(
+        let conn_wake = ConnectorWake::new();
+        let conn_rx = spawn_connector_daemon_with_wake(
             conn_cfg.clone(),
             Some(ticket_pattern_shared.clone()),
-            conn_stop.clone(),
-            conn_refresh.clone(),
+            conn_wake.clone(),
             Some(wakeup.clone()),
         );
         let tray = AppTray::init(Some(wakeup.clone()));
         let init_sz = pet_window_size(&config.hud.pet_size);
-        let last_cli_toast_id = pet::read_cli_mood(&paths)
-            .map(|m| m.toast_id)
-            .unwrap_or(0);
-        let init_pinned = pet::load_pinned_task(&paths);
+        let last_cli_mood_file_meta = read_file_poll_meta(&pet::cli_mood_path(&paths));
+        let last_cli_toast_id = if last_cli_mood_file_meta.is_some() {
+            pet::read_cli_mood(&paths)
+                .map(|m| m.toast_id)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let last_pinned_file_meta = read_file_poll_meta(&pet::pinned_task_path(&paths));
+        let init_pinned = if last_pinned_file_meta.is_some() {
+            pet::load_pinned_task(&paths)
+        } else {
+            None
+        };
         let last_pinned_sync_ms = init_pinned.as_ref().map(|p| p.updated_at_ms);
         let mut task_tracker = SessionTaskTracker::new(config.hud.custom_ticket_pattern.clone());
         task_tracker.set_pinned_task(init_pinned.clone());
@@ -514,17 +564,20 @@ impl PokeGuiApp {
             store,
             snapshot,
             known_revision,
+            cached_ready_evos: Vec::new(),
+            cached_dex_counts: (0, 0, 0),
             textures,
             tray,
             conn_cfg,
             ticket_pattern_shared,
-            conn_stop,
-            conn_refresh,
+            conn_wake,
             conn_rx,
             active_app: None,
             connector_statuses: Vec::new(),
             task_tracker,
             last_pinned_sync_ms,
+            last_pinned_file_meta,
+            last_cli_mood_file_meta,
             cli_active_task: None,
             booted_at: now,
             last_db_poll: now,
@@ -558,10 +611,24 @@ impl PokeGuiApp {
             hub,
             startup_enabled: startup::is_startup_enabled(),
             overlay_sync,
+            last_overlay_sig: (true, false, false, false, false, needs_starter),
+            overlay_sync_countdown: 2,
             instance_guard,
         };
+        app.refresh_cached_snapshot_metrics();
         app.sync_sprite_generations();
         app
+    }
+
+    fn refresh_cached_snapshot_metrics(&mut self) {
+        let (ready_evos, dex_counts) = compute_snapshot_metrics(&self.snapshot, &self.pokedex);
+        self.cached_ready_evos = ready_evos;
+        self.cached_dex_counts = dex_counts;
+        self.hub.sync_dex_counts(
+            self.snapshot.profile.revision,
+            self.snapshot.pokedex.len(),
+            self.cached_dex_counts,
+        );
     }
 
     fn snapshot_species_ids(&self) -> Vec<u16> {
@@ -696,9 +763,18 @@ impl PokeGuiApp {
         }
     }
 
-    /// Syncs `pinned_task.json` from disk so CLI `poke task` updates reflect live in the GUI.
+    /// Syncs `pinned_task.json` from disk so CLI `poke task` updates reflect live in the GUI,
+    /// skipping file reads & JSON parsing whenever `(mtime, len)` metadata is unchanged.
     fn sync_pinned_task_from_disk(&mut self) {
-        let loaded = pet::load_pinned_task(&self.paths);
+        let path = pet::pinned_task_path(&self.paths);
+        if !file_poll_meta_changed(&path, &mut self.last_pinned_file_meta) {
+            return;
+        }
+        let loaded = if self.last_pinned_file_meta.is_some() {
+            pet::load_pinned_task(&self.paths)
+        } else {
+            None
+        };
         let disk_ts = loaded.as_ref().map(|p| p.updated_at_ms);
         if disk_ts != self.last_pinned_sync_ms {
             self.last_pinned_sync_ms = disk_ts;
@@ -777,6 +853,7 @@ impl PokeGuiApp {
         if let Ok(fresh) = self.store.load_snapshot() {
             self.known_revision = fresh.profile.revision;
             self.snapshot = fresh;
+            self.refresh_cached_snapshot_metrics();
             let ids = self.snapshot_species_ids();
             self.sprites.ensure_species_loaded(ids);
         }
@@ -938,7 +1015,11 @@ impl PokeGuiApp {
                 }
             }
             self.sync_pinned_task_from_disk();
-            if let Some(sig) = pet::read_cli_mood(&self.paths) {
+            let cli_mood_path = pet::cli_mood_path(&self.paths);
+            if file_poll_meta_changed(&cli_mood_path, &mut self.last_cli_mood_file_meta)
+                && self.last_cli_mood_file_meta.is_some()
+                && let Some(sig) = pet::read_cli_mood(&self.paths)
+            {
                 let age_ms = pet::now_ms().saturating_sub(sig.updated_at_ms);
                 if age_ms < 8_000 {
                     if sig.mood == "thinking" {
@@ -996,7 +1077,7 @@ impl PokeGuiApp {
                 self.set_pet_visibility(ctx, false);
             }
             GuiAction::Quit => {
-                self.conn_stop.store(true, Ordering::Relaxed);
+                self.conn_wake.stop();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             GuiAction::PetPartner => {
@@ -1243,6 +1324,8 @@ impl PokeGuiApp {
                     pet::now_ms(),
                 ) {
                     let _ = pet::save_pinned_task(&self.paths, &pin);
+                    self.last_pinned_file_meta =
+                        read_file_poll_meta(&pet::pinned_task_path(&self.paths));
                     self.last_pinned_sync_ms = Some(pin.updated_at_ms);
                     self.hub.pinned_task_buf = pin.raw.clone();
                     let label = pin.display_label();
@@ -1260,6 +1343,8 @@ impl PokeGuiApp {
             }
             GuiAction::ClearPinnedTask => {
                 let _ = pet::clear_pinned_task(&self.paths);
+                self.last_pinned_file_meta =
+                    read_file_poll_meta(&pet::pinned_task_path(&self.paths));
                 self.last_pinned_sync_ms = None;
                 self.hub.pinned_task_buf.clear();
                 self.task_tracker.set_pinned_task(None);
@@ -1316,7 +1401,7 @@ impl PokeGuiApp {
                         st.enabled = enabled;
                     }
                 }
-                self.conn_refresh.store(true, Ordering::Release);
+                self.conn_wake.request_refresh();
                 self.hub.status_banner = Some(format!(
                     "{} {}",
                     crate::signals::connectors::app_display_name(&id),
@@ -1329,7 +1414,7 @@ impl PokeGuiApp {
                 if let Ok(mut g) = self.conn_cfg.write() {
                     *g = self.config.connections.clone();
                 }
-                self.conn_refresh.store(true, Ordering::Release);
+                self.conn_wake.request_refresh();
             }
             GuiAction::ToggleAutoLaunchOnAiSession(enabled) => {
                 self.config.connections.auto_launch_on_ai_session = enabled;
@@ -1375,7 +1460,7 @@ impl PokeGuiApp {
             }
             GuiAction::InstallHook(prov) => match install_integrations(Some(&prov)) {
                 Ok(()) => {
-                    self.conn_refresh.store(true, Ordering::Release);
+                    self.conn_wake.request_refresh();
                     self.hub.status_banner = Some(format!(
                         "Installed {prov} integration (auto-launch hook + /pokecompanion skill; original config backed up to .poke.bak)."
                     ));
@@ -1386,7 +1471,7 @@ impl PokeGuiApp {
             },
             GuiAction::UninstallHook(prov) => match uninstall_integrations(Some(&prov)) {
                 Ok(()) => {
-                    self.conn_refresh.store(true, Ordering::Release);
+                    self.conn_wake.request_refresh();
                     self.hub.status_banner =
                         Some(format!("Removed {prov} integration (hooks + /pokecompanion)."));
                 }
@@ -1395,7 +1480,7 @@ impl PokeGuiApp {
                 }
             },
             GuiAction::RefreshConnectors => {
-                self.conn_refresh.store(true, Ordering::Release);
+                self.conn_wake.request_refresh();
                 self.hub.status_banner = Some("Refreshing connector status in background...".to_string());
             }
             GuiAction::EnablePack(gen_num) => {
@@ -1408,6 +1493,7 @@ impl PokeGuiApp {
                     }
                     self.pokedex
                         .set_enabled_generations(&self.config.gameplay.enabled_generations);
+                    self.refresh_cached_snapshot_metrics();
                     self.sync_sprite_generations();
                     self.hub.status_banner =
                         Some(format!("Enabled Generation {gen_num} (offline)!"));
@@ -1424,6 +1510,7 @@ impl PokeGuiApp {
                     let _ = self.config.save(&self.paths);
                     self.pokedex
                         .set_enabled_generations(&self.config.gameplay.enabled_generations);
+                    self.refresh_cached_snapshot_metrics();
                     self.sync_sprite_generations();
                     if let Some(info) = gen_info(gen_num) {
                         self.textures
@@ -1437,6 +1524,7 @@ impl PokeGuiApp {
                 let _ = self.config.save(&self.paths);
                 self.pokedex
                     .set_enabled_generations(&self.config.gameplay.enabled_generations);
+                self.refresh_cached_snapshot_metrics();
                 self.sync_sprite_generations();
                 self.hub.status_banner =
                     Some("Enabled all 9 generations (#0001–#1025) offline!".to_string());
@@ -1452,7 +1540,7 @@ impl PokeGuiApp {
                         if let Ok(mut g) = self.conn_cfg.write() {
                             *g = self.config.connections.clone();
                         }
-                        self.conn_refresh.store(true, Ordering::Release);
+                        self.conn_wake.request_refresh();
                         if full_factory {
                             self.textures.on_pack_reset();
                             self.pokedex
@@ -1463,6 +1551,8 @@ impl PokeGuiApp {
                             self.hub.custom_ticket_buf.clear();
                             self.hub.pinned_task_buf.clear();
                             self.last_pinned_sync_ms = None;
+                            self.last_pinned_file_meta =
+                                read_file_poll_meta(&pet::pinned_task_path(&self.paths));
                             self.cli_active_task = None;
                             self.task_tracker.set_pinned_task(None);
                             self.task_tracker.set_custom_ticket_pattern(
@@ -1503,7 +1593,7 @@ impl PokeGuiApp {
 
 impl Drop for PokeGuiApp {
     fn drop(&mut self) {
-        self.conn_stop.store(true, Ordering::Relaxed);
+        self.conn_wake.stop();
         self.textures.shutdown_fast();
     }
 }
@@ -1748,6 +1838,8 @@ impl eframe::App for PokeGuiApp {
             sprites: &self.sprites,
             config: &self.config,
             paths: &self.paths,
+            ready_evos: &self.cached_ready_evos,
+            caught_species_count: self.cached_dex_counts.0,
             mood,
             active_app: self.active_app,
             active_task: active_task_display.as_ref(),
@@ -1762,13 +1854,7 @@ impl eframe::App for PokeGuiApp {
         let (pet_hovered, pin_hover, rendered_sprite_h, mut pending_actions) =
             render_floating_pet(ctx, &rctx, &mut self.textures);
 
-        let has_evolve_pill = self
-            .snapshot
-            .active_partner
-            .as_ref()
-            .is_some_and(|p| {
-                !all_ready_evolutions(p, &self.pokedex, &self.snapshot.inventory).is_empty()
-            });
+        let has_evolve_pill = !self.cached_ready_evos.is_empty();
         let popup_anchor_rect = pet_visual_anchor_rect(
             self.pet_outer_rect,
             rendered_sprite_h,
@@ -1908,11 +1994,28 @@ impl eframe::App for PokeGuiApp {
         }
 
         // Enforce macOS Full-Screen Space overlay flags (Accessory policy + FullScreenAuxiliary
-        // + CanJoinAllSpaces + Status/PopUp levels) across root & newly spawned secondary windows,
-        // and complete bounded Hub focus handoff once the Hub window is actually rendered & visible.
+        // + CanJoinAllSpaces + Status/PopUp levels) across root & newly spawned secondary windows
+        // only on viewport visibility transitions or explicit Hub focus requests (P11).
         let now = Instant::now();
         let overlay_bring_hub = hub_rendered_this_frame && self.hub_open && self.hub_focus.pending;
-        let overlay_focused = self.overlay_sync.sync(overlay_bring_hub);
+        let overlay_sig: OverlayVisibilitySig = (
+            self.pet_visible,
+            show_hover,
+            show_speech,
+            self.context_menu.open,
+            self.ceremony.is_some(),
+            self.hub_open,
+        );
+        let overlay_focused = if should_sync_overlay(
+            &mut self.last_overlay_sig,
+            &mut self.overlay_sync_countdown,
+            overlay_sig,
+            overlay_bring_hub,
+        ) {
+            self.overlay_sync.sync(overlay_bring_hub)
+        } else {
+            !overlay_bring_hub
+        };
         let needs_hub_focus_retry = self.hub_focus.complete_frame(
             self.hub_open,
             hub_rendered_this_frame,
@@ -1929,11 +2032,7 @@ impl eframe::App for PokeGuiApp {
         } else {
             DB_POLL_HIDDEN_INTERVAL
         };
-        let has_ready_evolutions = self
-            .snapshot
-            .active_partner
-            .as_ref()
-            .is_some_and(|p| !all_ready_evolutions(p, &self.pokedex, &self.snapshot.inventory).is_empty());
+        let has_ready_evolutions = !self.cached_ready_evos.is_empty();
         let partner_is_shiny = self
             .snapshot
             .active_partner
@@ -2426,5 +2525,114 @@ mod tests {
         let bad_pos = clamp_pet_pos_to_screen(Pos2::new(f32::NAN, f32::INFINITY), sz, screen_720p);
         assert!(bad_pos.x.is_finite() && bad_pos.y.is_finite());
         assert!(screen_720p.contains(bad_pos));
+    }
+
+    #[test]
+    fn file_poll_meta_guard_skips_unchanged_and_detects_create_update_delete() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("pinned_task.json");
+        let mut last_meta: FilePollMeta = None;
+
+        // Missing file -> unchanged (skips open/read/parse)
+        assert!(!file_poll_meta_changed(&path, &mut last_meta));
+        assert!(last_meta.is_none());
+
+        // Creating file triggers read
+        std::fs::write(&path, r#"{"raw":"ENG-1"}"#).unwrap();
+        assert!(file_poll_meta_changed(&path, &mut last_meta));
+        assert!(last_meta.is_some());
+
+        // Unchanged file skips read
+        assert!(!file_poll_meta_changed(&path, &mut last_meta));
+
+        // Updating file triggers read
+        std::fs::write(&path, r#"{"raw":"ENG-12345 updated"}"#).unwrap();
+        assert!(file_poll_meta_changed(&path, &mut last_meta));
+        assert!(!file_poll_meta_changed(&path, &mut last_meta));
+
+        // Deleting file triggers clear, then subsequent missing polls skip read
+        std::fs::remove_file(&path).unwrap();
+        assert!(file_poll_meta_changed(&path, &mut last_meta));
+        assert!(last_meta.is_none());
+        assert!(!file_poll_meta_changed(&path, &mut last_meta));
+    }
+
+    #[test]
+    fn cached_snapshot_metrics_match_fresh_ready_evos_and_dex_counts_across_updates() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = tmp.path().join("save.db");
+        let mut store = Store::open(&db_path, "Red").unwrap();
+        let mut dex = Pokedex::load(&[1, 2]).unwrap();
+
+        // Empty save: no ready evos, 0 caught
+        let snap0 = store.load_snapshot().unwrap();
+        let (evos0, counts0) = compute_snapshot_metrics(&snap0, &dex);
+        assert!(evos0.is_empty());
+        assert_eq!(counts0.0, snap0.caught_species_count());
+        assert_eq!(counts0.0, 0);
+
+        // Choose Charmander (id=4): 1 caught, not yet Lv.16 so no ready evos
+        let mon = GameEngine::choose_starter(&mut store, &dex, 4, None, 99999).unwrap();
+        let snap1 = store.load_snapshot().unwrap();
+        let (evos1, counts1) = compute_snapshot_metrics(&snap1, &dex);
+        let fresh_evos1 =
+            all_ready_evolutions(snap1.active_partner.as_ref().unwrap(), &dex, &snap1.inventory);
+        assert_eq!(evos1.len(), fresh_evos1.len());
+        assert!(evos1.is_empty());
+        assert_eq!(counts1.0, snap1.caught_species_count());
+        assert_eq!(counts1.0, 1);
+
+        // Level up to Lv.16: cached ready evos reflect Charmander -> Charmeleon (id=5)
+        store
+            .transact(|tx| {
+                tx.execute(
+                    "UPDATE pokemon SET level = 16, exp = ?1 WHERE id = ?2",
+                    rusqlite::params![crate::game::exp_for_level(16) as i64, mon.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let snap2 = store.load_snapshot().unwrap();
+        let (evos2, counts2) = compute_snapshot_metrics(&snap2, &dex);
+        let fresh_evos2 =
+            all_ready_evolutions(snap2.active_partner.as_ref().unwrap(), &dex, &snap2.inventory);
+        assert_eq!(evos2.len(), fresh_evos2.len());
+        assert_eq!(evos2.len(), 1);
+        assert_eq!(evos2[0].to_species_id, 5);
+        assert_eq!(counts2.0, snap2.caught_species_count());
+
+        // Complete evolution: caught count becomes 2 and ready evos clear
+        GameEngine::complete_evolution(&mut store, &dex, &evos2[0]).unwrap();
+        let snap3 = store.load_snapshot().unwrap();
+        let (evos3, counts3) = compute_snapshot_metrics(&snap3, &dex);
+        let fresh_evos3 =
+            all_ready_evolutions(snap3.active_partner.as_ref().unwrap(), &dex, &snap3.inventory);
+        assert_eq!(evos3.len(), fresh_evos3.len());
+        assert!(evos3.is_empty());
+        assert_eq!(counts3.0, snap3.caught_species_count());
+        assert_eq!(counts3.0, 2);
+
+        // Cross-gen pack toggle: give Golbat (42) Lv.30 -> Crobat (169, Gen 2) ready only when Gen 2 enabled
+        store
+            .transact(|tx| {
+                tx.execute(
+                    "UPDATE pokemon SET species_id = 42, level = 30, friendship = 255 WHERE id = ?1",
+                    rusqlite::params![mon.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let snap4 = store.load_snapshot().unwrap();
+        let (evos_g12, _) = compute_snapshot_metrics(&snap4, &dex);
+        let fresh_g12 =
+            all_ready_evolutions(snap4.active_partner.as_ref().unwrap(), &dex, &snap4.inventory);
+        assert_eq!(evos_g12.len(), fresh_g12.len());
+
+        dex.set_enabled_generations(&[1]);
+        let (evos_g1, _) = compute_snapshot_metrics(&snap4, &dex);
+        let fresh_g1 =
+            all_ready_evolutions(snap4.active_partner.as_ref().unwrap(), &dex, &snap4.inventory);
+        assert_eq!(evos_g1.len(), fresh_g1.len());
+        assert!(evos_g1.is_empty());
     }
 }

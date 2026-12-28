@@ -406,31 +406,38 @@ pub fn resolve_hook_emit_with_context(
         }
 
         // Ephemeral prompt ticket/topic extraction (never written to save.db or stdout/stderr)
-        let raw_prompt = map
-            .get("prompt")
-            .or_else(|| map.get("user_prompt"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
+        let raw_prompt = ["prompt", "user_prompt"]
+            .iter()
+            .find_map(|k| {
+                map.get(*k)
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            })
             .or_else(|| {
-                map.get("input-messages")
-                    .or_else(|| map.get("input_messages"))
-                    .and_then(Value::as_array)
+                ["input-messages", "input_messages"]
+                    .iter()
+                    .find_map(|k| map.get(*k).and_then(Value::as_array))
                     .and_then(|arr| arr.iter().rev().find_map(Value::as_str))
                     .map(str::to_string)
             });
         if let Some(p) = raw_prompt {
             let unwrapped = unwrap_user_prompt(&p);
-            extracted_ticket = extract_ticket(&unwrapped, custom_ticket_pattern);
-            extracted_topic = extract_topic(&unwrapped, extracted_ticket.as_deref());
+            let redacted = redact_secrets(&unwrapped);
+            extracted_ticket = extract_ticket(&redacted, custom_ticket_pattern);
+            extracted_topic = extract_topic(&redacted, extracted_ticket.as_deref());
         }
 
         // Tool info (Claude Code PostToolUse / Gemini AfterTool stdin JSON)
         if let Some(tool_name) = map
             .get("tool_name")
-            .or_else(|| map.get("toolName"))
             .and_then(Value::as_str)
+            .or_else(|| map.get("toolName").and_then(Value::as_str))
         {
-            let tool_input = map.get("tool_input").or_else(|| map.get("toolInput"));
+            let tool_input = map
+                .get("tool_input")
+                .filter(|v| !v.is_null())
+                .or_else(|| map.get("toolInput").filter(|v| !v.is_null()));
             let (act, path_hint) = classify_tool_call(tool_name, tool_input, None);
             extracted_action = Some(act);
             if extracted_cwd.is_none() {
@@ -441,8 +448,8 @@ pub fn resolve_hook_emit_with_context(
         // Tool error / snag detection in hook payload (both Claude snake_case and Gemini camelCase)
         let tool_resp_obj = map
             .get("tool_response")
-            .or_else(|| map.get("toolResponse"))
-            .and_then(Value::as_object);
+            .and_then(Value::as_object)
+            .or_else(|| map.get("toolResponse").and_then(Value::as_object));
         let resp_error = tool_resp_obj.is_some_and(object_indicates_hook_error)
             || object_indicates_hook_error(&map);
         if resp_error {
@@ -487,10 +494,11 @@ pub fn resolve_hook_emit_with_context(
 
     let commit_subject = if phase == TaskPhase::Committed {
         detail.and_then(|d| {
+            let redacted = redact_secrets(d);
             if extracted_ticket.is_none() {
-                extracted_ticket = extract_ticket(d, custom_ticket_pattern);
+                extracted_ticket = extract_ticket(&redacted, custom_ticket_pattern);
             }
-            sanitize_commit_subject(d, extracted_ticket.as_deref())
+            sanitize_commit_subject(&redacted, extracted_ticket.as_deref())
         })
     } else {
         None
@@ -1181,10 +1189,9 @@ fn object_indicates_hook_error(obj: &serde_json::Map<String, Value>) -> bool {
             .get("exitCode")
             .and_then(Value::as_i64)
             .is_some_and(|c| c != 0)
-        || obj
-            .get("status")
-            .and_then(Value::as_str)
-            .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+        || obj.get("status").and_then(Value::as_str).is_some_and(|s| {
+            s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
+        })
         || obj.get("error").is_some_and(is_non_empty_error_value)
 }
 
@@ -1194,12 +1201,13 @@ fn extract_hook_error_text(obj: &serde_json::Map<String, Value>) -> Option<&str>
             if let Some(s) = val.as_str().filter(|s| !s.trim().is_empty()) {
                 return Some(s);
             }
-            if let Some(msg) = val
-                .as_object()
-                .and_then(|o| o.get("message").or_else(|| o.get("text")))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-            {
+            if let Some(msg) = val.as_object().and_then(|o| {
+                ["message", "text"].iter().find_map(|k| {
+                    o.get(*k)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+            }) {
                 return Some(msg);
             }
         }
@@ -1936,6 +1944,21 @@ mod tests {
                 r#"{"toolName":"edit","error":"syntaxerror near line 4"}"#,
                 Some("build error"),
             ),
+            (
+                "gemini",
+                r#"{"tool_name":null,"toolName":"run_shell","tool_response":null,"toolResponse":{"isError":true,"stderr":"test result: FAILED"}}"#,
+                Some("tests failed"),
+            ),
+            (
+                "gemini",
+                r#"{"toolName":"run_shell","toolResponse":{"status":"failed","content":"clippy lint failed"}}"#,
+                Some("lint error"),
+            ),
+            (
+                "claude",
+                r#"{"tool_name":"Bash","status":"FAILED","error":{"message":null,"text":"fatal: merge conflict"}}"#,
+                Some("git error"),
+            ),
         ];
 
         for (provider, stdin_json, expected_snag) in cases {
@@ -2059,6 +2082,63 @@ mod tests {
         assert!(!ev.summary.contains("hunter2"));
         assert!(!ev.summary.contains("abc123"));
         assert!(ev.summary.contains("[redacted]"));
+
+        // M24 / H16: secrets in `--detail` must be redacted BEFORE `extract_ticket` so
+        // ticket-shaped secret values never leak into `task_update.ticket`.
+        let commit_ev = resolve_hook_emit_with_context(
+            "claude",
+            "commit",
+            Some("rotate password: PROJ-9999 for prod"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!commit_ev.summary.contains("PROJ-9999"));
+        let commit_upd = commit_ev.task_update.unwrap();
+        assert_eq!(commit_upd.ticket, None);
+        assert!(
+            commit_upd
+                .commit_subject
+                .as_deref()
+                .is_some_and(|s| !s.contains("PROJ-9999"))
+        );
+
+        // Real ticket alongside a secret still extracts the real ticket while redacting the secret
+        let mixed_commit = resolve_hook_emit_with_context(
+            "claude",
+            "commit",
+            Some("PROJ-123 rotate password: SECRET-9999 for prod"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let mixed_upd = mixed_commit.task_update.unwrap();
+        assert_eq!(mixed_upd.ticket.as_deref(), Some("PROJ-123"));
+        assert!(!mixed_commit.summary.contains("SECRET-9999"));
+
+        // Same for prompt payloads carrying ticket-shaped secrets (and null `prompt` shadowing `user_prompt`)
+        let prompt_ev = resolve_hook_emit_with_context(
+            "claude",
+            "prompt",
+            None,
+            None,
+            Some(r#"{"prompt":null,"user_prompt":"rotate password: PROJ-9999 for prod"}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        let prompt_upd = prompt_ev.task_update.unwrap();
+        assert_eq!(prompt_upd.ticket, None);
+        assert!(
+            prompt_upd
+                .topic
+                .as_deref()
+                .is_none_or(|t| !t.contains("PROJ-9999"))
+        );
     }
 
     #[test]

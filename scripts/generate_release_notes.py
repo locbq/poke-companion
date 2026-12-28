@@ -144,10 +144,24 @@ def call_github_models(
     try:
         with urllib.request.urlopen(req, timeout=25) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        content = data["choices"][0]["message"]["content"].strip()
+        message = data["choices"][0]["message"]
+        if not isinstance(message, dict):
+            return None
+        raw_content = message.get("content")
+        if not isinstance(raw_content, str):
+            return None
+        content = raw_content.strip()
         if content and len(content) > 25:
             return content
-    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, ValueError) as exc:
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        KeyError,
+        IndexError,
+        ValueError,
+        TypeError,
+        AttributeError,
+    ) as exc:
         print(f"Note: GitHub Models unavailable ({exc}); using structured fallback.", file=sys.stderr)
     return None
 

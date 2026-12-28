@@ -1,5 +1,5 @@
 use crate::game::TaskSignalKind;
-use crate::signals::adapters::parse_log_line_details;
+use crate::signals::adapters::{parse_log_line_details, parse_log_line_from_map};
 use crate::signals::task_context::{
     TaskPhase, TaskUpdate, ToolAction, classify_snag, classify_tool_call, extract_ticket,
     extract_topic, unwrap_user_prompt,
@@ -18,6 +18,10 @@ pub const MAX_ACTIVE_FILES: usize = 16;
 pub const MAX_PARTIAL_LINE_BYTES: usize = 256 * 1024;
 /// Maximum bytes read from a single JSONL file per poll tick.
 const MAX_READ_BYTES_PER_POLL: usize = 512 * 1024;
+/// Maximum whole-file Gemini `.json` size loaded into memory (8 MiB).
+pub const MAX_GEMINI_JSON_BYTES: u64 = 8 * 1024 * 1024;
+/// Entry count threshold above which `SessionCooldownFilter` prunes expired keys.
+const COOLDOWN_PRUNE_THRESHOLD: usize = 64;
 /// Initial tree reconciliation backoff when no watched directory mtimes change.
 pub const RECONCILE_MIN_BACKOFF: Duration = Duration::from_secs(10);
 /// Maximum tree reconciliation backoff in steady idle state.
@@ -95,6 +99,7 @@ struct TrackedFile {
     whole_json_len: u64,
     whole_json_counts: Option<GeminiJsonBaseline>,
     file_mtime: SystemTime,
+    last_mtime: Option<SystemTime>,
     last_activity: Instant,
 }
 
@@ -460,7 +465,7 @@ impl ProviderLogTracker {
         let mut canonical_session_id = initial_canonical_session_id(&path, self.adapter_key);
         let whole_json = is_whole_json_file(&path);
 
-        let (offset, prefix_hash, whole_json_mtime, whole_json_len, whole_json_counts) =
+        let (offset, prefix_hash, whole_json_mtime, whole_json_len, whole_json_counts, last_mtime) =
             if whole_json {
                 if seed_at_eof {
                     let mtime = meta.modified().ok();
@@ -470,10 +475,10 @@ impl ProviderLogTracker {
                         if let Some(sid) = s.session_id {
                             canonical_session_id = Some(sid);
                         }
-                        (0, None, mtime, len, Some(s.baseline))
+                        (0, None, mtime, len, Some(s.baseline), None)
                     } else {
-                        // Partial/corrupt JSON at seed time: leave baseline unset so next valid parse establishes it.
-                        (0, None, None, 0, None)
+                        // Partial/corrupt/oversized JSON at seed time: leave baseline unset so next valid parse establishes it.
+                        (0, None, None, 0, None, None)
                     }
                 } else {
                     (
@@ -487,14 +492,19 @@ impl ProviderLogTracker {
                             user_msgs: 0,
                             errors: 0,
                         }),
+                        None,
                     )
                 }
             } else if seed_at_eof {
                 let len = meta.len();
-                let prefix = read_prefix_hash(&path, &mut self.metrics);
-                (len, prefix, None, 0, None)
+                let prefix = if len >= 64 {
+                    read_prefix_hash(&path, &mut self.metrics)
+                } else {
+                    None
+                };
+                (len, prefix, None, 0, None, meta.modified().ok())
             } else {
-                (0, None, None, 0, None)
+                (0, None, None, 0, None, None)
             };
 
         self.tracked.insert(
@@ -511,6 +521,7 @@ impl ProviderLogTracker {
                 whole_json_len,
                 whole_json_counts,
                 file_mtime,
+                last_mtime,
                 last_activity: now,
             },
         );
@@ -550,6 +561,9 @@ impl ProviderLogTracker {
             tf.file_mtime = t;
         }
         let len = meta.len();
+        if len > MAX_GEMINI_JSON_BYTES {
+            return;
+        }
         if tf.whole_json_counts.is_some()
             && mtime == tf.whole_json_mtime
             && len == tf.whole_json_len
@@ -687,14 +701,31 @@ impl ProviderLogTracker {
     ) {
         let cur_identity = FileIdentity::from_meta(path, meta);
         let cur_len = meta.len();
-        if let Ok(t) = meta.modified() {
+        let cur_mtime = meta.modified().ok();
+        if let Some(t) = cur_mtime {
             tf.file_mtime = t;
         }
 
-        // Detect rotation or truncation explicitly via identity, size, or 64-byte header prefix change.
+        // P7 fast-path: skip File::open completely when identity, byte offset, and mtime are unchanged.
+        if cur_identity == tf.identity
+            && cur_len == tf.offset
+            && cur_mtime.is_some()
+            && cur_mtime == tf.last_mtime
+        {
+            return;
+        }
+
+        let Ok(mut file) = File::open(path) else {
+            return;
+        };
+
+        // Detect rotation or truncation explicitly via identity, size, or 64-byte header prefix change,
+        // reusing this single open File handle for prefix check and tail read.
         let mut rotated = cur_identity != tf.identity || cur_len < tf.offset;
+        let mut checked_prefix: Option<u64> = None;
         if !rotated && tf.offset >= 64 {
-            let cur_prefix = read_prefix_hash(path, metrics);
+            let cur_prefix = read_prefix_hash_from_file(&mut file, metrics);
+            checked_prefix = cur_prefix;
             if should_rotate_on_prefix(tf.prefix_hash, cur_prefix) {
                 rotated = true;
             }
@@ -706,16 +737,14 @@ impl ProviderLogTracker {
             tf.offset = 0;
             tf.partial_buf.clear();
             tf.skip_until_newline = false;
-            tf.prefix_hash = read_prefix_hash(path, metrics);
+            tf.prefix_hash = checked_prefix;
         }
 
         if cur_len == tf.offset {
+            tf.last_mtime = cur_mtime;
             return;
         }
 
-        let Ok(mut file) = File::open(path) else {
-            return;
-        };
         if file.seek(SeekFrom::Start(tf.offset)).is_err() {
             return;
         }
@@ -733,9 +762,16 @@ impl ProviderLogTracker {
         let chunk_start_offset = tf.offset;
         tf.offset += n as u64;
         tf.last_activity = now;
+        if tf.offset >= cur_len {
+            tf.last_mtime = cur_mtime;
+        }
 
         if tf.prefix_hash.is_none() && tf.offset >= 64 {
-            tf.prefix_hash = read_prefix_hash(path, metrics);
+            if chunk_start_offset == 0 && chunk.len() >= 64 {
+                tf.prefix_hash = Some(fnv1a_64(&chunk[..64]));
+            } else {
+                tf.prefix_hash = read_prefix_hash_from_file(&mut file, metrics);
+            }
         }
 
         let is_codex_history = path
@@ -779,7 +815,15 @@ impl ProviderLogTracker {
                     continue;
                 }
 
-                let (extracted_id, extracted_session) = extract_json_event_and_session(trimmed);
+                let parsed_json_map = match serde_json::from_str::<Value>(trimmed) {
+                    Ok(Value::Object(map)) => Some(map),
+                    _ => None,
+                };
+
+                let (extracted_id, extracted_session) = match parsed_json_map.as_ref() {
+                    Some(map) => extract_json_event_and_session_from_map(map),
+                    None => (None, None),
+                };
                 if let Some(sid) = extracted_session {
                     tf.canonical_session_id = Some(sid);
                 }
@@ -790,8 +834,12 @@ impl ProviderLogTracker {
                     // H17: Codex `history.jsonl` logs user prompt submissions, not completed turns.
                     // Emit only a non-EXP `Starting` TaskUpdate so turns are never prematurely
                     // announced or double-counted against `sessions/*.jsonl`.
-                    let (ticket, topic) =
-                        extract_codex_history_prompt(trimmed, custom_ticket_pattern);
+                    let (ticket, topic) = match parsed_json_map.as_ref() {
+                        Some(map) => {
+                            extract_codex_history_prompt_from_map(map, custom_ticket_pattern)
+                        }
+                        None => (None, None),
+                    };
                     if ticket.is_some() || topic.is_some() {
                         task_updates.push(TaskUpdate {
                             provider: provider_id.to_string(),
@@ -806,13 +854,22 @@ impl ProviderLogTracker {
                         });
                     }
                 } else {
-                    let parsed = parse_log_line_details(
-                        adapter_key,
-                        provider_id,
-                        session_key.clone(),
-                        trimmed,
-                        custom_ticket_pattern,
-                    );
+                    let parsed = match parsed_json_map.as_ref() {
+                        Some(map) => parse_log_line_from_map(
+                            adapter_key,
+                            provider_id,
+                            session_key.clone(),
+                            map,
+                            custom_ticket_pattern,
+                        ),
+                        None => parse_log_line_details(
+                            adapter_key,
+                            provider_id,
+                            session_key.clone(),
+                            trimmed,
+                            custom_ticket_pattern,
+                        ),
+                    };
                     if let Some((kind, summary)) = parsed.signal {
                         let event_key = match extracted_id {
                             Some(id) => format!(
@@ -1124,20 +1181,45 @@ fn collect_gemini_value(val: &Value, snap: &mut GeminiJsonSnapshot) {
     }
 }
 
-fn read_and_parse_gemini_json(path: &Path, metrics: &mut LogTailMetrics) -> Option<GeminiJsonSnapshot> {
-    metrics.file_reads += 1;
-    let raw = fs::read_to_string(path).ok()?;
-    metrics.bytes_read += raw.len() as u64;
+/// Reads a whole-file Gemini `.json` chat log up to `MAX_GEMINI_JSON_BYTES` (8 MiB),
+/// skipping oversized files cleanly via both `metadata().len()` and `.take(MAX_GEMINI_JSON_BYTES + 1)`.
+pub(crate) fn read_bounded_gemini_json(
+    path: &Path,
+    metrics: Option<&mut LogTailMetrics>,
+) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > MAX_GEMINI_JSON_BYTES {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let cap = (meta.len() as usize).min(MAX_GEMINI_JSON_BYTES as usize);
+    let mut buf = Vec::with_capacity(cap);
+    let n = file
+        .take(MAX_GEMINI_JSON_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if let Some(m) = metrics {
+        m.file_reads += 1;
+        m.bytes_read += n as u64;
+    }
+    if buf.len() as u64 > MAX_GEMINI_JSON_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn read_and_parse_gemini_json(
+    path: &Path,
+    metrics: &mut LogTailMetrics,
+) -> Option<GeminiJsonSnapshot> {
+    let raw = read_bounded_gemini_json(path, Some(metrics))?;
     parse_gemini_json_snapshot(&raw)
 }
 
-fn extract_codex_history_prompt(
-    line: &str,
+fn extract_codex_history_prompt_from_map(
+    map: &serde_json::Map<String, Value>,
     custom_ticket_pattern: Option<&str>,
 ) -> (Option<String>, Option<String>) {
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line) else {
-        return (None, None);
-    };
     let text = ["text", "prompt", "input", "message"]
         .iter()
         .find_map(|k| map.get(*k).and_then(Value::as_str));
@@ -1152,6 +1234,11 @@ fn extract_codex_history_prompt(
 
 fn read_prefix_hash(path: &Path, metrics: &mut LogTailMetrics) -> Option<u64> {
     let mut file = File::open(path).ok()?;
+    read_prefix_hash_from_file(&mut file, metrics)
+}
+
+fn read_prefix_hash_from_file(file: &mut File, metrics: &mut LogTailMetrics) -> Option<u64> {
+    file.seek(SeekFrom::Start(0)).ok()?;
     let mut buf = [0u8; 64];
     metrics.file_reads += 1;
     let n = file.read(&mut buf).ok()?;
@@ -1171,13 +1258,12 @@ fn non_empty_str_field(map: &serde_json::Map<String, Value>, keys: &[&str]) -> O
     })
 }
 
-fn extract_json_event_and_session(line: &str) -> (Option<String>, Option<String>) {
-    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line) else {
-        return (None, None);
-    };
+fn extract_json_event_and_session_from_map(
+    map: &serde_json::Map<String, Value>,
+) -> (Option<String>, Option<String>) {
     let payload_obj = map.get("payload").and_then(Value::as_object);
     let event_id = non_empty_str_field(
-        &map,
+        map,
         &["uuid", "turn_id", "turn-id", "message_id", "requestId", "id"],
     )
     .or_else(|| {
@@ -1195,7 +1281,7 @@ fn extract_json_event_and_session(line: &str) -> (Option<String>, Option<String>
     });
 
     let session_id = non_empty_str_field(
-        &map,
+        map,
         &[
             "sessionId",
             "session_id",
@@ -1357,20 +1443,40 @@ impl SessionCooldownFilter {
         match event.kind {
             TaskSignalKind::AiTurn => {
                 if let Some(&prev) = self.turns.get(&key)
-                    && now.duration_since(prev) < self.turn_window
+                    && now.saturating_duration_since(prev) < self.turn_window
                 {
+                    if self.turns.len() > COOLDOWN_PRUNE_THRESHOLD {
+                        let window = self.turn_window;
+                        self.turns
+                            .retain(|_, &mut t| now.saturating_duration_since(t) < window);
+                    }
                     return false;
                 }
                 self.turns.insert(key, now);
+                if self.turns.len() > COOLDOWN_PRUNE_THRESHOLD {
+                    let window = self.turn_window;
+                    self.turns
+                        .retain(|_, &mut t| now.saturating_duration_since(t) < window);
+                }
                 true
             }
             TaskSignalKind::ToolBurst => {
                 if let Some(&prev) = self.tools.get(&key)
-                    && now.duration_since(prev) < self.tool_window
+                    && now.saturating_duration_since(prev) < self.tool_window
                 {
+                    if self.tools.len() > COOLDOWN_PRUNE_THRESHOLD {
+                        let window = self.tool_window;
+                        self.tools
+                            .retain(|_, &mut t| now.saturating_duration_since(t) < window);
+                    }
                     return false;
                 }
                 self.tools.insert(key, now);
+                if self.tools.len() > COOLDOWN_PRUNE_THRESHOLD {
+                    let window = self.tool_window;
+                    self.tools
+                        .retain(|_, &mut t| now.saturating_duration_since(t) < window);
+                }
                 true
             }
             _ => true,
@@ -1752,6 +1858,7 @@ mod tests {
                     whole_json_len: 0,
                     whole_json_counts: None,
                     file_mtime: base_sys + Duration::from_secs(i as u64 * 10),
+                    last_mtime: None,
                     // Give oldest_mtime the most recent last_activity to prove file_mtime wins!
                     last_activity: if i == 0 {
                         t0 + Duration::from_secs(999)
@@ -1827,5 +1934,157 @@ mod tests {
         let f_fresh = logs_dir.join("fresh.log");
         fs::write(&f_fresh, "fresh").unwrap();
         assert!(tracker.poll_burst(t0 + Duration::from_secs(8)));
+    }
+
+    #[test]
+    fn p7_idle_jsonl_polls_perform_zero_file_reads_and_single_pass_tailing_works() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("claude_idle");
+        fs::create_dir_all(&root).unwrap();
+        let sess = root.join("session.jsonl");
+        let seed_line = "{\"type\":\"assistant\",\"stop_reason\":\"end_turn\",\"uuid\":\"seed-id-padding-0123456789\"}\n";
+        assert!(seed_line.len() >= 64);
+        fs::write(&sess, seed_line).unwrap();
+
+        let t0 = Instant::now();
+        let mut tracker = ProviderLogTracker::new("claude_code", "claude", vec![root.clone()], t0);
+        tracker.set_enabled(true);
+        assert!(tracker.poll(t0).is_empty());
+
+        // Steady-state idle polling MUST execute ZERO file_reads!
+        let reads_after_seed = tracker.metrics.file_reads;
+        for step in 1..=10 {
+            let evs = tracker.poll(t0 + Duration::from_secs(step * 2));
+            assert!(evs.is_empty());
+        }
+        assert_eq!(
+            tracker.metrics.file_reads, reads_after_seed,
+            "idle JSONL polls must perform 0 File::open / file_reads when (identity, len, mtime) unchanged"
+        );
+
+        // Appending a new JSONL line reads via the single handle and parses once cleanly.
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&sess).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"assistant","stop_reason":"end_turn","uuid":"turn-2","sessionId":"sess-p7"}}"#
+            )
+            .unwrap();
+        }
+        let evs = tracker.poll(t0 + Duration::from_secs(25));
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].kind, TaskSignalKind::AiTurn);
+        assert_eq!(
+            evs[0].session_key.as_deref(),
+            Some(format!("claude:{}", hash_hex("sess-p7")).as_str())
+        );
+        assert_eq!(
+            evs[0].event_key.as_deref(),
+            Some(format!("evt:claude:turn:{}", hash_hex("turn-2")).as_str())
+        );
+
+        // Subsequent idle polls after append ALSO perform ZERO file_reads!
+        let reads_after_append = tracker.metrics.file_reads;
+        for step in 1..=5 {
+            assert!(tracker.poll(t0 + Duration::from_secs(25 + step * 2)).is_empty());
+        }
+        assert_eq!(tracker.metrics.file_reads, reads_after_append);
+
+        // Malformed non-JSON synthetic line still falls back to parse_log_line_details.
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&sess).unwrap();
+            writeln!(f, r#"{{"type":"assistant","stop_reason":"end_turn""#).unwrap();
+        }
+        let malformed_evs = tracker.poll(t0 + Duration::from_secs(40));
+        assert_eq!(malformed_evs.len(), 1);
+        assert_eq!(malformed_evs[0].kind, TaskSignalKind::AiTurn);
+    }
+
+    #[test]
+    fn p9_session_cooldown_filter_prunes_expired_entries_past_64_keys() {
+        let t0 = Instant::now();
+        let mut filter = SessionCooldownFilter::new(Duration::from_secs(12), Duration::from_secs(20));
+
+        // Populate 80 distinct sessions at t0 for both AiTurn and ToolBurst.
+        for i in 0..80 {
+            let turn_ev = SignalEvent {
+                provider: "codex".to_string(),
+                kind: TaskSignalKind::AiTurn,
+                summary: "turn".to_string(),
+                source: SignalSource::Log,
+                event_key: None,
+                session_key: Some(format!("codex:sess-{i}")),
+                task_update: None,
+            };
+            assert!(filter.allow(&turn_ev, t0));
+
+            let tool_ev = SignalEvent {
+                provider: "codex".to_string(),
+                kind: TaskSignalKind::ToolBurst,
+                summary: "tool".to_string(),
+                source: SignalSource::Log,
+                event_key: None,
+                session_key: Some(format!("codex:sess-{i}")),
+                task_update: None,
+            };
+            assert!(filter.allow(&tool_ev, t0));
+        }
+        assert_eq!(filter.turns.len(), 80);
+        assert_eq!(filter.tools.len(), 80);
+
+        // Advance past both cooldown windows and submit 1 new event -> expired 80 keys are pruned!
+        let t_later = t0 + Duration::from_secs(30);
+        let fresh_turn = SignalEvent {
+            provider: "codex".to_string(),
+            kind: TaskSignalKind::AiTurn,
+            summary: "turn".to_string(),
+            source: SignalSource::Log,
+            event_key: None,
+            session_key: Some("codex:sess-fresh".to_string()),
+            task_update: None,
+        };
+        assert!(filter.allow(&fresh_turn, t_later));
+        assert_eq!(filter.turns.len(), 1);
+
+        let fresh_tool = SignalEvent {
+            provider: "codex".to_string(),
+            kind: TaskSignalKind::ToolBurst,
+            summary: "tool".to_string(),
+            source: SignalSource::Log,
+            event_key: None,
+            session_key: Some("codex:sess-fresh".to_string()),
+            task_update: None,
+        };
+        assert!(filter.allow(&fresh_tool, t_later));
+        assert_eq!(filter.tools.len(), 1);
+    }
+
+    #[test]
+    fn p9_oversized_gemini_json_over_8_mib_is_skipped_without_reading() {
+        let tmp = TempDir::new().unwrap();
+        let gem_dir = tmp.path().join("gemini_huge");
+        fs::create_dir_all(&gem_dir).unwrap();
+        let huge = gem_dir.join("huge_chat.json");
+        let f = File::create(&huge).unwrap();
+        f.set_len(MAX_GEMINI_JSON_BYTES + 1).unwrap();
+
+        let mut metrics = LogTailMetrics::default();
+        assert!(read_bounded_gemini_json(&huge, Some(&mut metrics)).is_none());
+        assert_eq!(
+            metrics.file_reads, 0,
+            "oversized Gemini JSON must be skipped via metadata length check before reading"
+        );
+        assert_eq!(metrics.bytes_read, 0);
+
+        // ProviderLogTracker also skips the >8 MiB Gemini JSON cleanly across seed + polls with 0 reads.
+        let t0 = Instant::now();
+        let mut tracker = ProviderLogTracker::new("gemini", "gemini", vec![gem_dir.clone()], t0);
+        tracker.set_enabled(true);
+        assert!(tracker.poll(t0).is_empty());
+        assert!(tracker.poll(t0 + Duration::from_secs(2)).is_empty());
+        assert_eq!(tracker.metrics.file_reads, 0);
+        assert_eq!(tracker.metrics.bytes_read, 0);
     }
 }

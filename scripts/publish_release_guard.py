@@ -114,8 +114,12 @@ def cmd_validate_artifacts(args: argparse.Namespace) -> int:
         ):
             raise RuntimeError(f"Forbidden timing or debug file in release artifacts: {f}")
 
-    # Validate macOS tarballs (#3 layout: regular poke + relative symlink poke-gui -> poke)
+    # Validate macOS DMG installers and tarballs (#3 layout: regular poke + relative symlink poke-gui -> poke)
     for arch in ("arm64", "x64"):
+        dmg_path = artifacts_dir / f"PokeCompanion-{tag}-macos-{arch}.dmg"
+        if not dmg_path.is_file() or dmg_path.stat().st_size == 0:
+            raise RuntimeError(f"Missing or empty expected macOS DMG: {dmg_path.name}")
+
         tar_path = artifacts_dir / f"PokeCompanion-{tag}-macos-{arch}.tar.gz"
         if not tar_path.is_file():
             raise RuntimeError(f"Missing expected macOS tarball: {tar_path.name}")
@@ -171,12 +175,23 @@ def _remote_tag_commit_sha(repo: Path, remote: str, tag: str) -> str:
     return peeled or direct
 
 
+ALLOWED_RELEASE_METADATA_FILES = frozenset({"Cargo.toml", "Cargo.lock", "CHANGELOG.md"})
+
+
 def _tag_matches_manifest(repo: Path, tag_commit: str, manifest: dict[str, str]) -> bool:
     # A valid release commit is either source_sha itself or a release metadata commit whose
-    # first parent is source_sha and whose Cargo.toml + Cargo.lock match the prepared manifest.
-    if tag_commit != manifest["source_sha"]:
+    # first parent is source_sha, touching ONLY allowed release metadata files, and whose
+    # Cargo.toml + Cargo.lock match the prepared manifest.
+    source_sha = manifest["source_sha"]
+    if tag_commit != source_sha:
         parent_res = run_git(repo, "rev-parse", f"{tag_commit}^1", check=False)
-        if parent_res.returncode != 0 or parent_res.stdout.strip() != manifest["source_sha"]:
+        if parent_res.returncode != 0 or parent_res.stdout.strip() != source_sha:
+            return False
+        diff_res = run_git(repo, "diff", "--name-only", "-z", source_sha, tag_commit, check=False)
+        if diff_res.returncode != 0:
+            return False
+        changed_files = {p for p in diff_res.stdout.split("\0") if p}
+        if not changed_files.issubset(ALLOWED_RELEASE_METADATA_FILES):
             return False
 
     toml_res = subprocess.run(
@@ -249,7 +264,14 @@ def cmd_commit_and_push(args: argparse.Namespace) -> int:
         )
         return 0
 
-    # 3. Stage prepared Cargo.toml, Cargo.lock, and CHANGELOG.md on top of source_sha
+    # 3. Verify checked-out HEAD matches source_sha before staging/committing release metadata
+    head_sha = run_git(repo, "rev-parse", "HEAD").stdout.strip()
+    if head_sha != source_sha:
+        raise RuntimeError(
+            f"Checked-out HEAD {head_sha} does not match manifest source_sha {source_sha}; refusing to commit release."
+        )
+
+    # Stage prepared Cargo.toml, Cargo.lock, and CHANGELOG.md on top of source_sha
     run_git(repo, "add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md")
     diff_cached = run_git(repo, "diff", "--cached", "--quiet", check=False)
     if diff_cached.returncode != 0:
@@ -270,11 +292,20 @@ def cmd_commit_and_push(args: argparse.Namespace) -> int:
         check=False,
     )
     if push.returncode != 0:
-        # Check if rejected because branch advanced concurrently -> skip stale cleanly
-        new_tip = _remote_ref_sha(repo, remote, f"refs/heads/{target_branch}")
-        if new_tip and new_tip != source_sha:
+        # Classify push rejection: only treat as skip_stale when the branch advanced
+        # concurrently AND the tag still does not exist on the remote. Tag collisions,
+        # auth errors, and network errors MUST raise RuntimeError.
+        try:
+            new_tip = _remote_ref_sha(repo, remote, f"refs/heads/{target_branch}")
+            raced_tag_sha = _remote_tag_commit_sha(repo, remote, tag)
+        except subprocess.CalledProcessError as exc:
+            raise RuntimeError(
+                f"Atomic push failed and remote inspection failed:\n{push.stdout}\n{push.stderr}\n{exc.stderr}"
+            ) from exc
+
+        if new_tip and new_tip != source_sha and not raced_tag_sha:
             print(
-                f"Atomic push rejected because {target_branch} advanced to {new_tip}; skipping stale release run."
+                f"Atomic push rejected because {target_branch} advanced to {new_tip} (and tag {tag} does not exist); skipping stale release run."
             )
             write_outputs(
                 args.github_output,
@@ -284,6 +315,10 @@ def cmd_commit_and_push(args: argparse.Namespace) -> int:
                 },
             )
             return 0
+        if raced_tag_sha:
+            raise RuntimeError(
+                f"Atomic push failed because tag {tag} already exists on {remote} at {raced_tag_sha}:\n{push.stdout}\n{push.stderr}"
+            )
         raise RuntimeError(f"Atomic push failed:\n{push.stdout}\n{push.stderr}")
 
     # 5. Explicitly verify remote tag now points to release_commit

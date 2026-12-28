@@ -54,6 +54,8 @@ pub const SESSION_DRAIN_BYTE_BUDGET: usize = 256 * 1024;
 pub const SESSION_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(4);
 /// Bounded capacity for off-hot-path reward persistence signals.
 pub const REWARD_QUEUE_CAPACITY: usize = 64;
+/// Hard upper bound on recorded control-input latency samples in `PassthroughStats`.
+pub const MAX_INPUT_LATENCY_SAMPLES: usize = 1024;
 
 struct RawModeGuard;
 
@@ -197,6 +199,10 @@ pub struct PassthroughBudget {
     pub max_bytes_per_iter: usize,
     pub max_time_per_iter: Duration,
     pub timer_interval: Duration,
+    /// Record per-control-event input latencies in `PassthroughStats` (capped at
+    /// `MAX_INPUT_LATENCY_SAMPLES`). Defaults to `true` for tests/telemetry; disabled in
+    /// production `run_floating_pet_session` where stats are discarded on exit.
+    pub record_input_latencies: bool,
 }
 
 impl Default for PassthroughBudget {
@@ -205,7 +211,26 @@ impl Default for PassthroughBudget {
             max_bytes_per_iter: SESSION_DRAIN_BYTE_BUDGET,
             max_time_per_iter: SESSION_DRAIN_TIME_BUDGET,
             timer_interval: Duration::from_millis(120),
+            record_input_latencies: true,
         }
+    }
+}
+
+fn record_input_latency_sample(
+    stats: &mut PassthroughStats,
+    record: bool,
+    enqueued_at: Instant,
+) {
+    if !record {
+        return;
+    }
+    let sample = enqueued_at.elapsed().as_micros() as u64;
+    if stats.input_latencies_us.len() < MAX_INPUT_LATENCY_SAMPLES {
+        stats.input_latencies_us.push(sample);
+    } else if MAX_INPUT_LATENCY_SAMPLES > 0 {
+        let slot = ((stats.control_events_handled.saturating_sub(1)) as usize)
+            % MAX_INPUT_LATENCY_SAMPLES;
+        stats.input_latencies_us[slot] = sample;
     }
 }
 
@@ -384,10 +409,10 @@ impl RewardWorker {
                                 && should_speak
                             {
                                 let ptype = worker_store
-                                    .load_snapshot()
+                                    .active_partner_species_id()
                                     .ok()
-                                    .and_then(|s| s.active_partner)
-                                    .and_then(|p| pokedex.get(p.species_id))
+                                    .flatten()
+                                    .and_then(|id| pokedex.get(id))
                                     .map(|sp| sp.primary_type());
                                 let ev = match upd.phase {
                                     TaskPhase::Starting => {
@@ -637,6 +662,7 @@ where
     let mut exit_code: Option<i32> = None;
     let mut fatal_err: Option<anyhow::Error> = None;
 
+    let record_latencies = budget.record_input_latencies;
     let service_control = |control_q: &PassthroughControlQueue,
                            pty_ref: &mut PtyHandle,
                            pty_rx_ref: &PtyReceiver,
@@ -645,22 +671,17 @@ where
      -> bool {
         while let Some((ev, enqueued_at)) = control_q.try_pop() {
             st.control_events_handled += 1;
+            record_input_latency_sample(st, record_latencies, enqueued_at);
             match ev {
                 PassthroughControl::Stdin(bytes) => {
-                    st.input_latencies_us
-                        .push(enqueued_at.elapsed().as_micros() as u64);
                     let is_enter = bytes.contains(&b'\r') || bytes.contains(&b'\n');
                     let _ = pty_ref.write_bytes(&bytes);
                     notify_detector_user_bytes(det, &bytes, is_enter);
                 }
                 PassthroughControl::Resize { rows, cols } => {
-                    st.input_latencies_us
-                        .push(enqueued_at.elapsed().as_micros() as u64);
                     let _ = pty_ref.resize(rows, cols);
                 }
                 PassthroughControl::Cancel => {
-                    st.input_latencies_us
-                        .push(enqueued_at.elapsed().as_micros() as u64);
                     st.cancelled = true;
                     pty_rx_ref.close();
                     pty_ref.cancel();
@@ -854,6 +875,39 @@ fn poll_fd_readable(fd: std::ffi::c_int, timeout_ms: std::ffi::c_int) -> StdinWa
     }
 }
 
+#[cfg(unix)]
+struct RawFdReader(std::ffi::c_int);
+
+#[cfg(unix)]
+impl Read for RawFdReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        unsafe extern "C" {
+            fn read(fd: std::ffi::c_int, buf: *mut std::ffi::c_void, count: usize) -> isize;
+        }
+        // SAFETY: `buf.as_mut_ptr()` is valid for `buf.len()` writable bytes.
+        let n = unsafe { read(self.0, buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(n as usize)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn pump_raw_fd_into_control(
+    fd: std::ffi::c_int,
+    timeout_ms: std::ffi::c_int,
+    ctrl_in: &PassthroughControlQueue,
+) {
+    // Reading raw fd via unbuffered POSIX `read(2)` guarantees every unread byte stays
+    // visible to `poll(2)` (unlike `std::io::stdin()`, whose internal 8 KiB `BufReader`
+    // would drain >1024-byte pastes out of the kernel and trap the tail in userspace).
+    pump_stdin_into_control(RawFdReader(fd), ctrl_in, |r| {
+        poll_fd_readable(r.0, timeout_ms)
+    });
+}
+
 fn pump_stdin_into_control<R, FWait>(
     mut reader: R,
     ctrl_in: &PassthroughControlQueue,
@@ -919,23 +973,23 @@ pub fn run_floating_pet_session(
     let _close_control_guard = CloseControlOnDrop(control.clone());
 
     // Stdin reader pushes directly onto the priority control queue (never blocked behind PTY output).
-    // On Unix, poll(2) with a 100 ms timeout lets the thread exit promptly when the session ends
-    // and retries EINTR so SIGWINCH resizes never terminate keyboard input.
+    // On Unix, poll(2) + unbuffered raw read(2) on fd 0 lets the thread exit promptly when the
+    // session ends, retries EINTR so SIGWINCH never kills input, and never traps large pastes
+    // inside `std::io::Stdin`'s userspace BufReader.
     let ctrl_in = control.clone();
     thread::Builder::new()
         .name("poke-stdin-reader".to_string())
         .spawn(move || {
-            let stdin = io::stdin();
-            pump_stdin_into_control(stdin, &ctrl_in, |_r| {
-                #[cfg(unix)]
-                {
-                    poll_fd_readable(_r.as_raw_fd(), 100)
-                }
-                #[cfg(not(unix))]
-                {
-                    StdinWaitOutcome::Ready
-                }
-            });
+            #[cfg(unix)]
+            {
+                let stdin_fd = io::stdin().as_raw_fd();
+                pump_raw_fd_into_control(stdin_fd, 100, &ctrl_in);
+            }
+            #[cfg(not(unix))]
+            {
+                let stdin = io::stdin();
+                pump_stdin_into_control(stdin, &ctrl_in, |_| StdinWaitOutcome::Ready);
+            }
         })
         .ok();
 
@@ -1016,7 +1070,10 @@ pub fn run_floating_pet_session(
         &mut stdout,
         &mut detector,
         Some(&reward_worker),
-        PassthroughBudget::default(),
+        PassthroughBudget {
+            record_input_latencies: false,
+            ..PassthroughBudget::default()
+        },
         || {
             if let Ok((cols, rows)) = crossterm::terminal::size()
                 && (cols != cur_cols || rows != cur_rows)
@@ -2581,5 +2638,93 @@ mod tests {
         // Ctrl+C (0x03) cancels the pending response and returns mood to Idle.
         notify_detector_user_bytes(&mut det, &[0x03], false);
         assert_eq!(det.mood(), CompanionMood::Idle);
+    }
+
+    #[test]
+    fn p9_passthrough_budget_defaults_and_caps_input_latency_samples() {
+        // Default keeps latency recording enabled so telemetry/integration tests pass unmodified.
+        assert!(PassthroughBudget::default().record_input_latencies);
+
+        // When disabled (production run_floating_pet_session), zero samples or capacity are allocated.
+        let mut prod_stats = PassthroughStats::default();
+        let t0 = Instant::now();
+        for _ in 0..256 {
+            prod_stats.control_events_handled += 1;
+            record_input_latency_sample(&mut prod_stats, false, t0);
+        }
+        assert!(prod_stats.input_latencies_us.is_empty());
+        assert_eq!(prod_stats.input_latencies_us.capacity(), 0);
+
+        // When enabled, recorded samples are strictly bounded at MAX_INPUT_LATENCY_SAMPLES (1024).
+        let mut test_stats = PassthroughStats::default();
+        for _ in 0..(MAX_INPUT_LATENCY_SAMPLES + 500) {
+            test_stats.control_events_handled += 1;
+            record_input_latency_sample(&mut test_stats, true, t0);
+        }
+        assert_eq!(
+            test_stats.input_latencies_us.len(),
+            MAX_INPUT_LATENCY_SAMPLES
+        );
+        assert_eq!(MAX_INPUT_LATENCY_SAMPLES, 1024);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c11_unix_unbuffered_raw_fd_delivers_large_paste_over_1024_bytes_without_trapping() {
+        use std::os::unix::net::UnixStream;
+
+        let (reader_end, mut writer_end) = UnixStream::pair().expect("UnixStream::pair");
+        let notifier = PassthroughNotifier::new();
+        let queue = PassthroughControlQueue::new(notifier);
+        let q_bg = queue.clone();
+
+        let handle = thread::spawn(move || {
+            let _keep_open = reader_end;
+            pump_raw_fd_into_control(_keep_open.as_raw_fd(), 25, &q_bg);
+        });
+
+        // Build an exact 2500-byte bracketed paste payload (> 1024-byte read chunk size)
+        // ending in the closing bracketed-paste sequence `\x1b[201~`.
+        let open_seq = b"\x1b[200~";
+        let close_seq = b"\x1b[201~";
+        let mut payload = Vec::with_capacity(2500);
+        payload.extend_from_slice(open_seq);
+        let body_len = 2500 - open_seq.len() - close_seq.len();
+        for i in 0..body_len {
+            payload.push(b'a' + (i % 26) as u8);
+        }
+        payload.extend_from_slice(close_seq);
+        assert_eq!(payload.len(), 2500);
+
+        // Single write while keeping `writer_end` open: all 2500 bytes (including `\x1b[201~`)
+        // must arrive immediately with zero bytes trapped in a userspace buffer.
+        writer_end.write_all(&payload).expect("write 2500-byte paste");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut received = Vec::with_capacity(2500);
+        while Instant::now() < deadline && received.len() < payload.len() {
+            if let Some((PassthroughControl::Stdin(bytes), _)) = queue.try_pop() {
+                received.extend_from_slice(&bytes);
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(
+            received.len(),
+            2500,
+            "expected all 2500 pasted bytes without waiting for another keystroke"
+        );
+        assert_eq!(received, payload);
+        assert!(received.ends_with(close_seq));
+
+        // Closing the control queue still terminates the reader thread promptly.
+        let t_close = Instant::now();
+        queue.close();
+        handle.join().expect("reader thread joined cleanly");
+        assert!(
+            t_close.elapsed() < Duration::from_secs(1),
+            "unbuffered raw fd reader failed to exit promptly after control.close()"
+        );
+        drop(writer_end);
     }
 }

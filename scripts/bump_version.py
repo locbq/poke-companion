@@ -31,7 +31,7 @@ LOCK_ROOT_PKG_RE = re.compile(
 )
 
 
-def run_git(*args: str, cwd: Path = ROOT) -> str:
+def run_git(*args: str, cwd: Path = ROOT, allow_fail: bool = False) -> str:
     res = subprocess.run(
         ["git", *args],
         cwd=cwd,
@@ -39,7 +39,10 @@ def run_git(*args: str, cwd: Path = ROOT) -> str:
         text=True,
     )
     if res.returncode != 0:
-        return ""
+        if allow_fail:
+            return ""
+        detail = (res.stderr or res.stdout).strip()
+        raise RuntimeError(f"git {' '.join(args)} failed (exit {res.returncode}): {detail}")
     return res.stdout.strip()
 
 
@@ -106,7 +109,12 @@ def write_lock_version(
     if not path.exists():
         return False
     before = path.read_text(encoding="utf-8")
-    updated, count = LOCK_ROOT_PKG_RE.subn(rf"\g<1>{new_ver}\g<3>", before, count=1)
+    matches = LOCK_ROOT_PKG_RE.findall(before)
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"Failed to locate unique root package '{PACKAGE_NAME}' version in {path} (matches={len(matches)})"
+        )
+    updated, count = LOCK_ROOT_PKG_RE.subn(rf"\g<1>{new_ver}\g<3>", before)
     if count != 1:
         raise RuntimeError(
             f"Failed to locate unique root package '{PACKAGE_NAME}' version in {path} (matches={count})"
@@ -129,24 +137,29 @@ def latest_version_tag() -> str:
 
 
 def tag_exists(tag: str) -> bool:
-    return bool(run_git("rev-parse", "-q", "--verify", f"refs/tags/{tag}"))
+    return bool(run_git("rev-parse", "-q", "--verify", f"refs/tags/{tag}", allow_fail=True))
 
 
 def commits_since(prev_tag: str) -> list[str]:
     rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
-    raw = run_git("log", rev_range, "--format=%s%n%b---COMMIT-END---")
+    raw = run_git("log", rev_range, "--format=%s%n%b%x1e")
     if not raw:
         return []
-    return [c.strip() for c in raw.split("---COMMIT-END---") if c.strip()]
+    return [c.strip() for c in raw.split("\x1e") if c.strip()]
+
+
+BREAKING_HEADER_RE = re.compile(r"^[a-zA-Z0-9_-]+(\([^)]*\))?!:")
+BREAKING_FOOTER_RE = re.compile(r"^BREAKING[ -]CHANGE:\s+", re.MULTILINE)
+FEAT_HEADER_RE = re.compile(r"^feat(\([^)]*\))?:", re.IGNORECASE)
 
 
 def detect_bump_kind(commits: list[str]) -> str:
     bump = "patch"
     for msg in commits:
         first_line = msg.splitlines()[0] if msg else ""
-        if "BREAKING CHANGE" in msg or re.match(r"^[a-zA-Z0-9_-]+(\([^)]*\))?!:", first_line):
+        if BREAKING_HEADER_RE.match(first_line) or BREAKING_FOOTER_RE.search(msg):
             return "major"
-        if re.match(r"^feat(\([^)]*\))?:", first_line, re.IGNORECASE):
+        if FEAT_HEADER_RE.match(first_line):
             bump = "minor"
     return bump
 

@@ -12,7 +12,9 @@ from __future__ import annotations
 import functools
 import hashlib
 import http.server
+import importlib.util
 import io
+import json
 import os
 import shutil
 import stat
@@ -21,14 +23,31 @@ import sys
 import tarfile
 import tempfile
 import threading
+import types
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GUARD_SCRIPT = REPO_ROOT / "scripts" / "publish_release_guard.py"
+BUMP_SCRIPT = REPO_ROOT / "scripts" / "bump_version.py"
+RELEASE_NOTES_SCRIPT = REPO_ROOT / "scripts" / "generate_release_notes.py"
 INSTALL_SH = REPO_ROOT / "scripts" / "install.sh"
 INSTALL_PS1 = REPO_ROOT / "scripts" / "install.ps1"
+
+
+def load_script_module(name: str, path: Path) -> types.ModuleType:
+    prev = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location(name, path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        sys.dont_write_bytecode = prev
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -341,12 +360,29 @@ class ReleaseGuardTests(unittest.TestCase):
         art = self.tmp / "artifacts"
         art.mkdir()
         tag = "v0.2.8"
+        arm_dmg = art / f"PokeCompanion-{tag}-macos-arm64.dmg"
+        x64_dmg = art / f"PokeCompanion-{tag}-macos-x64.dmg"
+        arm_dmg.write_bytes(b"fake-arm64-dmg-payload")
+        x64_dmg.write_bytes(b"fake-x64-dmg-payload")
         make_macos_tarball(art / f"PokeCompanion-{tag}-macos-arm64.tar.gz", tag)
         make_macos_tarball(art / f"PokeCompanion-{tag}-macos-x64.tar.gz", tag)
         make_windows_zip(art / f"PokeCompanion-{tag}-windows-x64.zip", tag)
 
         ok = self._run_guard("validate-artifacts", "--artifacts-dir", str(art), "--tag", tag)
         self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        # H42: Reject missing macOS DMG
+        arm_dmg.unlink()
+        missing_dmg = self._run_guard("validate-artifacts", "--artifacts-dir", str(art), "--tag", tag)
+        self.assertNotEqual(missing_dmg.returncode, 0)
+        self.assertIn("Missing or empty expected macOS DMG", missing_dmg.stderr)
+
+        # H42: Reject 0-byte macOS DMG
+        arm_dmg.write_bytes(b"")
+        empty_dmg = self._run_guard("validate-artifacts", "--artifacts-dir", str(art), "--tag", tag)
+        self.assertNotEqual(empty_dmg.returncode, 0)
+        self.assertIn("Missing or empty expected macOS DMG", empty_dmg.stderr)
+        arm_dmg.write_bytes(b"fake-arm64-dmg-payload")
 
         # Reject leaked cargo timing report
         (art / "cargo-timing.html").write_text("<html></html>", encoding="utf-8")
@@ -371,6 +407,113 @@ class ReleaseGuardTests(unittest.TestCase):
         win_bad = self._run_guard("validate-artifacts", "--artifacts-dir", str(art), "--tag", tag)
         self.assertNotEqual(win_bad.returncode, 0)
         self.assertIn("missing required executable poke-gui.exe", win_bad.stderr)
+
+    def test_tag_resume_rejects_unexpected_src_diff(self) -> None:
+        manifest = self._prepare_release_manifest("0.2.8")
+
+        # Create a commit whose first parent is source_sha and whose Cargo.toml/Cargo.lock match
+        # the manifest, but which ALSO sneaks in a change under src/!
+        rogue = self.tmp / "rogue-tag"
+        git(self.tmp, "clone", str(self.bare), str(rogue))
+        git(rogue, "checkout", self.source_sha)
+        git(rogue, "config", "user.name", "Dev")
+        git(rogue, "config", "user.email", "dev@example.com")
+        self._write_crate_version(rogue, "0.2.8")
+        (rogue / "src").mkdir(exist_ok=True)
+        (rogue / "src" / "sneaky.rs").write_text("// unexpected code diff\n", encoding="utf-8")
+        git(rogue, "add", "Cargo.toml", "Cargo.lock", "src/sneaky.rs")
+        git(rogue, "commit", "-m", "chore(release): tampered v0.2.8")
+        git(rogue, "tag", "-a", "v0.2.8", "-m", "tampered tag")
+        git(rogue, "push", "origin", "refs/tags/v0.2.8")
+
+        res = self._run_guard(
+            "commit-and-push",
+            "--repo",
+            str(self.work),
+            "--remote",
+            "origin",
+            "--target-branch",
+            "master",
+            "--manifest",
+            str(manifest),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("does NOT match built source", res.stderr)
+
+    def test_commit_and_push_rejects_head_mismatch(self) -> None:
+        manifest = self._prepare_release_manifest("0.2.8")
+        # Advance local HEAD without pushing so remote master still matches source_sha
+        # while local checked-out HEAD != source_sha.
+        (self.work / "local_only.txt").write_text("unpushed\n", encoding="utf-8")
+        git(self.work, "add", "local_only.txt")
+        git(self.work, "commit", "-m", "local unpushed commit")
+
+        res = self._run_guard(
+            "commit-and-push",
+            "--repo",
+            str(self.work),
+            "--remote",
+            "origin",
+            "--target-branch",
+            "master",
+            "--manifest",
+            str(manifest),
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("does not match manifest source_sha", res.stderr)
+
+    def test_push_race_classifies_tag_collision_and_push_failure_as_error(self) -> None:
+        guard_mod = load_script_module("publish_release_guard", GUARD_SCRIPT)
+        manifest = self._prepare_release_manifest("0.2.8")
+        gh_out = self.tmp / "race_out.txt"
+        ns = guard_mod.argparse.Namespace(
+            repo=str(self.work),
+            remote="origin",
+            target_branch="master",
+            manifest=str(manifest),
+            github_output=str(gh_out),
+        )
+
+        real_run_git = guard_mod.run_git
+
+        # Case 1: Push fails (e.g. auth/network error) while branch did NOT move and tag does NOT exist -> RuntimeError
+        def fail_push_only(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+            if args and args[0] == "push":
+                return subprocess.CompletedProcess(
+                    ["git", *args], 1, stdout="", stderr="fatal: authentication failed\n"
+                )
+            return real_run_git(repo, *args, check=check)
+
+        with mock.patch.object(guard_mod, "run_git", side_effect=fail_push_only):
+            with self.assertRaises(RuntimeError) as ctx1:
+                guard_mod.cmd_commit_and_push(ns)
+        self.assertIn("Atomic push failed", str(ctx1.exception))
+        self.assertFalse(gh_out.exists())
+
+        # Reset local worktree back to source_sha for Case 2
+        git(self.work, "reset", "--hard", self.source_sha)
+        git(self.work, "tag", "-d", "v0.2.8", check=False)
+        self._write_crate_version(self.work, "0.2.8")
+
+        # Case 2: Tag appears mid-flight during push rejection -> RuntimeError (NEVER skip_stale)
+        tag_calls = {"n": 0}
+        real_tag_sha = guard_mod._remote_tag_commit_sha
+
+        def raced_tag_sha(repo: Path, remote: str, tag: str) -> str:
+            tag_calls["n"] += 1
+            if tag_calls["n"] == 1:
+                return ""
+            return "deadbeef" * 5
+
+        with (
+            mock.patch.object(guard_mod, "run_git", side_effect=fail_push_only),
+            mock.patch.object(guard_mod, "_remote_tag_commit_sha", side_effect=raced_tag_sha),
+        ):
+            with self.assertRaises(RuntimeError) as ctx2:
+                guard_mod.cmd_commit_and_push(ns)
+        self.assertIn("already exists", str(ctx2.exception))
+        self.assertFalse(gh_out.exists())
+        _ = real_tag_sha
 
 
 @unittest.skipIf(sys.platform == "win32", "install.sh tests run on POSIX (macOS/Linux)")
@@ -410,7 +553,11 @@ class MacOSInstallerFixtureTests(unittest.TestCase):
                 link.unlink()
             link.symlink_to(macos / name)
 
-    def _run_installer(self, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    def _run_installer(
+        self,
+        extra_env: dict[str, str] | None = None,
+        shell: str = "sh",
+    ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.update(
             {
@@ -425,7 +572,7 @@ class MacOSInstallerFixtureTests(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         return subprocess.run(
-            ["bash", str(INSTALL_SH)],
+            [shell, str(INSTALL_SH)],
             env=env,
             capture_output=True,
             text=True,
@@ -446,8 +593,60 @@ class MacOSInstallerFixtureTests(unittest.TestCase):
         self.assertNotIn("com.apple.quarantine", script)
         self.assertNotIn("xattr", script)
 
+    def test_posix_sh_syntax_and_tag_traversal_rejected_across_shells(self) -> None:
+        shells = ["sh", "bash"]
+        if shutil.which("dash"):
+            shells.append("dash")
+
+        for sh_bin in shells:
+            syn = subprocess.run(
+                [sh_bin, "-n", str(INSTALL_SH)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(syn.returncode, 0, f"{sh_bin} -n failed: {syn.stderr}")
+
+            for bad_tag in ("../evil", "v1.2.3/../../pwn", "v1.2", "v1.2.3\nevil"):
+                res = self._run_installer({"POKE_TAG": bad_tag}, shell=sh_bin)
+                self.assertNotEqual(res.returncode, 0, f"{sh_bin} accepted bad tag {bad_tag!r}")
+                self.assertIn("Invalid release tag", res.stderr)
+
     def test_valid_upgrade_and_no_leftover_stage_dirs(self) -> None:
-        self._seed_existing_install("v0.9.8")
+        shells = ["sh", "bash"]
+        if shutil.which("dash"):
+            shells.append("dash")
+
+        for sh_bin in shells:
+            self._seed_existing_install("v0.9.8")
+            archive = self.serve_dir / self.archive_name
+            make_macos_tarball(archive, self.tag)
+            (self.serve_dir / "SHA256SUMS.txt").write_text(
+                f"{sha256_file(archive)}  {self.archive_name}\n",
+                encoding="utf-8",
+            )
+
+            res = self._run_installer(shell=sh_bin)
+            self.assertEqual(res.returncode, 0, f"{sh_bin}: {res.stdout}{res.stderr}")
+            self.assertEqual(self._installed_poke_output(), f"poke-{self.tag}")
+            self.assertEqual(
+                os.readlink(self.app_dir / "PokeCompanion.app" / "Contents" / "MacOS" / "poke-gui"),
+                "poke",
+            )
+            leftovers = list(self.app_dir.glob(".poke-install.*"))
+            self.assertEqual(leftovers, [])
+
+    def test_dangling_dest_app_symlink_replaced_cleanly_under_sh(self) -> None:
+        dest_app = self.app_dir / "PokeCompanion.app"
+        if dest_app.exists() or dest_app.is_symlink():
+            if dest_app.is_dir() and not dest_app.is_symlink():
+                shutil.rmtree(dest_app)
+            else:
+                dest_app.unlink()
+        dest_app.symlink_to(self.tmp / "nonexistent-previous-bundle.app")
+        self.assertTrue(dest_app.is_symlink())
+        self.assertFalse(dest_app.exists())
+
         archive = self.serve_dir / self.archive_name
         make_macos_tarball(archive, self.tag)
         (self.serve_dir / "SHA256SUMS.txt").write_text(
@@ -455,15 +654,12 @@ class MacOSInstallerFixtureTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        res = self._run_installer()
+        res = self._run_installer(shell="sh")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(dest_app.is_symlink())
+        self.assertTrue(dest_app.is_dir())
         self.assertEqual(self._installed_poke_output(), f"poke-{self.tag}")
-        self.assertEqual(
-            os.readlink(self.app_dir / "PokeCompanion.app" / "Contents" / "MacOS" / "poke-gui"),
-            "poke",
-        )
-        leftovers = list(self.app_dir.glob(".poke-install.*"))
-        self.assertEqual(leftovers, [])
+        self.assertEqual(list(self.app_dir.glob(".poke-install.*")), [])
 
     def test_missing_checksum_entry_preserves_previous_install(self) -> None:
         self._seed_existing_install("v0.9.8")
@@ -672,6 +868,138 @@ class WindowsInstallerFixtureTests(unittest.TestCase):
         self.assertTrue((self.install_dir / "stale-old-file.txt").exists())
         leftovers = list(self.install_dir.parent.glob(".poke-install-*"))
         self.assertEqual(leftovers, [])
+
+
+class BumpVersionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="poke-bump-test-"))
+        self.mod = load_script_module("bump_version", BUMP_SCRIPT)
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_detect_bump_kind_ignores_prose_breaking_change_and_honors_footer_and_bang(self) -> None:
+        # H43: Prose mentioning "BREAKING CHANGE" must NOT trigger a 1.0.0 major bump
+        self.assertEqual(
+            self.mod.detect_bump_kind(
+                ["fix: clarify docs that mention BREAKING CHANGE in prose"]
+            ),
+            "patch",
+        )
+        self.assertEqual(
+            self.mod.detect_bump_kind(
+                ["docs: explain why we avoid BREAKING CHANGE regressions\n\nNo BREAKING CHANGE here."]
+            ),
+            "patch",
+        )
+        # Conventional Commit footer & bang header DO trigger major
+        self.assertEqual(
+            self.mod.detect_bump_kind(
+                ["feat: overhaul IPC\n\nBREAKING CHANGE: drop v0 control schema"]
+            ),
+            "major",
+        )
+        self.assertEqual(
+            self.mod.detect_bump_kind(["fix(cli)!: remove deprecated flag"]),
+            "major",
+        )
+        self.assertEqual(
+            self.mod.detect_bump_kind(["feat(ui): add generation filter"]),
+            "minor",
+        )
+
+    def test_write_lock_version_rejects_duplicate_root_entries(self) -> None:
+        # H43: Duplicate root package entries in Cargo.lock must raise RuntimeError
+        lock_file = self.tmp / "Cargo.lock"
+        lock_file.write_text(
+            'version = 4\n\n'
+            '[[package]]\nname = "poke-cli-wrapper"\nversion = "0.3.1"\n\n'
+            '[[package]]\nname = "poke-cli-wrapper"\nversion = "0.3.1"\n',
+            encoding="utf-8",
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            self.mod.write_lock_version("0.3.2", path=lock_file)
+        self.assertIn("matches=2", str(ctx.exception))
+
+    def test_commits_since_uses_rs_separator_and_run_git_raises_on_error(self) -> None:
+        # M38: Commits containing literal `---COMMIT-END---` stay intact under \x1e separation
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        git(repo, "init")
+        git(repo, "config", "user.name", "Test Bot")
+        git(repo, "config", "user.email", "test@example.com")
+        (repo / "a.txt").write_text("1\n", encoding="utf-8")
+        git(repo, "add", "a.txt")
+        git(repo, "commit", "-m", "chore: base")
+        git(repo, "tag", "v0.1.0")
+
+        (repo / "a.txt").write_text("2\n", encoding="utf-8")
+        git(repo, "add", "a.txt")
+        git(
+            repo,
+            "commit",
+            "-m",
+            "fix: handle sentinel\n\nLiteral ---COMMIT-END--- in commit body stays intact.",
+        )
+        (repo / "a.txt").write_text("3\n", encoding="utf-8")
+        git(repo, "add", "a.txt")
+        git(repo, "commit", "-m", "feat: second commit")
+
+        orig_run_git = self.mod.run_git
+        with mock.patch.object(
+            self.mod,
+            "run_git",
+            side_effect=lambda *a, **kw: orig_run_git(*a, cwd=repo, **kw),
+        ):
+            commits = self.mod.commits_since("v0.1.0")
+        self.assertEqual(len(commits), 2)
+        self.assertTrue(any("---COMMIT-END---" in c for c in commits))
+        self.assertEqual(self.mod.detect_bump_kind(commits), "minor")
+
+        # M38: run_git raises RuntimeError on git failures unless allow_fail=True
+        with self.assertRaises(RuntimeError):
+            orig_run_git("rev-parse", "--verify", "refs/tags/does-not-exist", cwd=repo)
+        self.assertEqual(
+            orig_run_git("rev-parse", "--verify", "refs/tags/does-not-exist", cwd=repo, allow_fail=True),
+            "",
+        )
+
+
+class ReleaseNotesTests(unittest.TestCase):
+    def test_call_github_models_returns_none_on_null_content(self) -> None:
+        # H44: GitHub Models returning `"content": null` must fall back cleanly instead of crashing
+        mod = load_script_module("generate_release_notes", RELEASE_NOTES_SCRIPT)
+
+        for payload in (
+            {"choices": [{"message": {"role": "assistant", "content": None}}]},
+            {"choices": [{"message": None}]},
+            {"choices": []},
+        ):
+            raw = json.dumps(payload).encode("utf-8")
+
+            class _FakeResp:
+                def __enter__(self) -> "_FakeResp":
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    return None
+
+                def read(self) -> bytes:
+                    return raw
+
+            with mock.patch.object(mod.urllib.request, "urlopen", return_value=_FakeResp()):
+                result = mod.call_github_models(
+                    "fake-token",
+                    "0.3.2",
+                    "v0.3.1",
+                    [("fix: prevent null crash", "")],
+                    "1 file changed",
+                    "",
+                )
+            self.assertIsNone(result)
+
+        fallback = mod.build_fallback_notes("0.3.2", "v0.3.1", [("fix: prevent null crash", "")])
+        self.assertIn("Prevent null crash.", fallback)
 
 
 if __name__ == "__main__":

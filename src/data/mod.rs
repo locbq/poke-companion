@@ -2,12 +2,13 @@ pub mod packs;
 pub mod species;
 
 use anyhow::{Context, Result};
-use species::Species;
+use species::{PokemonType, Species};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct Pokedex {
-    all_species: BTreeMap<u16, Species>,
+    all_species: Arc<BTreeMap<u16, Species>>,
     enabled_generations: BTreeSet<u8>,
 }
 
@@ -29,9 +30,27 @@ impl Pokedex {
         let enabled_generations = norm.into_iter().collect();
 
         Ok(Self {
-            all_species,
+            all_species: Arc::new(all_species),
             enabled_generations,
         })
+    }
+
+    /// Lightweight lookup of a single species's primary type without deserializing all 9
+    /// bundled generations (1,025 full `Species` entries).
+    pub fn primary_type_for_species(species_id: u16) -> Option<PokemonType> {
+        #[derive(serde::Deserialize)]
+        struct SpeciesTypeEntry {
+            id: u16,
+            types: Vec<PokemonType>,
+        }
+
+        let gen_num = packs::generation_for_species(species_id)?;
+        let raw = packs::bundled_pokedex_json(gen_num)?;
+        let entries: Vec<SpeciesTypeEntry> = serde_json::from_str(raw).ok()?;
+        entries
+            .into_iter()
+            .find(|e| e.id == species_id)
+            .map(|e| e.types.first().copied().unwrap_or(PokemonType::Normal))
     }
 
     pub fn enabled_generations(&self) -> Vec<u8> {
@@ -135,5 +154,47 @@ impl Pokedex {
             .values()
             .map(|s| (s.id, s.showdown_slug()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p6_pokedex_clone_shares_species_arc_and_isolates_enabled_generations() {
+        let dex1 = Pokedex::load(&[1, 2]).unwrap();
+        let mut dex2 = dex1.clone();
+
+        assert!(
+            Arc::ptr_eq(&dex1.all_species, &dex2.all_species),
+            "Pokedex::clone must share all_species via O(1) Arc::clone"
+        );
+
+        // Mutating enabled_generations on the clone must not affect the original.
+        assert!(dex2.enable_generation(3));
+        assert_eq!(dex1.enabled_generations(), vec![1, 2]);
+        assert_eq!(dex2.enabled_generations(), vec![1, 2, 3]);
+        assert!(Arc::ptr_eq(&dex1.all_species, &dex2.all_species));
+    }
+
+    #[test]
+    fn p6_primary_type_for_species_matches_full_pokedex_across_generations() {
+        let dex = Pokedex::load(&packs::ALL_GENERATIONS).unwrap();
+        // Check boundary species from all 9 generations plus iconic starters.
+        let sample_ids = [
+            1, 4, 7, 25, 151, 152, 251, 252, 386, 387, 493, 494, 649, 650, 721, 722, 809, 810,
+            905, 906, 1025,
+        ];
+        for id in sample_ids {
+            assert_eq!(
+                Pokedex::primary_type_for_species(id),
+                dex.get(id).map(|s| s.primary_type()),
+                "mismatch for species #{id}"
+            );
+        }
+        assert_eq!(Pokedex::primary_type_for_species(0), None);
+        assert_eq!(Pokedex::primary_type_for_species(1026), None);
+        assert_eq!(Pokedex::primary_type_for_species(9999), None);
     }
 }

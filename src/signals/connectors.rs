@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,22 @@ pub const CONNECTOR_IDS: &[&str] = &[
     "claude_desktop",
     "gemini",
 ];
+
+/// Connectors that have a desktop GUI app whose foreground presence should be tracked.
+/// CLI-only connectors (`claude_code`, `gemini`) are intentionally excluded so foreground OS
+/// polling never runs when only CLI connectors are enabled.
+pub const DESKTOP_FOREGROUND_CONNECTOR_IDS: &[&str] = &[
+    "antigravity",
+    "codex",
+    "chatgpt_desktop",
+    "claude_desktop",
+];
+
+fn has_desktop_foreground_connector_enabled(cfg: &ConnectionsConfig) -> bool {
+    DESKTOP_FOREGROUND_CONNECTOR_IDS
+        .iter()
+        .any(|&id| is_connector_enabled(cfg, id))
+}
 
 pub fn app_display_name(id: &str) -> &'static str {
     match id {
@@ -271,19 +287,71 @@ pub fn classify_foreground_app(raw: &str) -> Option<&'static str> {
     None
 }
 
-/// Caches the last observed macOS ASN so unchanged foreground apps avoid invoking a second
-/// `lsappinfo info` subprocess on every poll.
+/// Maps a foreground process executable path (Windows `\` or POSIX `/`) to a desktop AI connector
+/// ID by matching the exact executable stem (case-insensitively stripping `.exe`).
+/// Rejects browsers (`chrome`, `msedge`, `firefox`, `brave`, `arc`) and editors (`code`, `cursor`)
+/// regardless of window or tab titles.
+pub fn classify_foreground_exe_path(exe_path: &str) -> Option<&'static str> {
+    let trimmed = exe_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let file_name = trimmed.rsplit(['\\', '/']).next()?;
+    if file_name.is_empty() {
+        return None;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    match stem {
+        "claude" => Some("claude_desktop"),
+        "chatgpt" => Some("chatgpt_desktop"),
+        "codex" => Some("codex"),
+        "antigravity" => Some("antigravity"),
+        _ => None,
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "desktop"))]
+fn detect_macos_foreground_nsworkspace() -> Option<&'static str> {
+    use objc2::rc::autoreleasepool;
+    use objc2_app_kit::NSWorkspace;
+
+    autoreleasepool(|_| {
+        let ws = NSWorkspace::sharedWorkspace();
+        let app = ws.frontmostApplication()?;
+        if let Some(bundle_id) = app.bundleIdentifier()
+            && let Some(id) = classify_foreground_app(&bundle_id.to_string())
+        {
+            return Some(id);
+        }
+        if let Some(name) = app.localizedName()
+            && let Some(id) = classify_foreground_app(&name.to_string())
+        {
+            return Some(id);
+        }
+        None
+    })
+}
+
+/// Caches the last observed macOS ASN (in CLI-only fallback builds) so unchanged foreground apps
+/// avoid invoking a second `lsappinfo info` subprocess on every poll.
+/// On macOS desktop builds, `NSWorkspace` is queried in-process with zero child processes.
 #[derive(Default)]
 struct ForegroundAppCache {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(feature = "desktop")))]
     last_asn: Option<String>,
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(feature = "desktop")))]
     last_app: Option<&'static str>,
 }
 
 impl ForegroundAppCache {
     fn detect(&mut self, child_processes: &mut usize) -> Option<&'static str> {
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", feature = "desktop"))]
+        {
+            let _ = child_processes;
+            detect_macos_foreground_nsworkspace()
+        }
+        #[cfg(all(target_os = "macos", not(feature = "desktop")))]
         {
             use std::process::{Command, Stdio};
             *child_processes += 1;
@@ -351,7 +419,12 @@ impl ForegroundAppCache {
 
 /// Detects the current foreground AI desktop app without requesting Accessibility,
 /// Automation, or Screen Recording permissions (read-only OS metadata only).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "desktop"))]
+pub fn detect_foreground_ai_app() -> Option<&'static str> {
+    detect_macos_foreground_nsworkspace()
+}
+
+#[cfg(all(target_os = "macos", not(feature = "desktop")))]
 pub fn detect_foreground_ai_app() -> Option<&'static str> {
     let mut cache = ForegroundAppCache::default();
     let mut procs = 0usize;
@@ -360,23 +433,65 @@ pub fn detect_foreground_ai_app() -> Option<&'static str> {
 
 #[cfg(target_os = "windows")]
 pub fn detect_foreground_ai_app() -> Option<&'static str> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetForegroundWindow() -> isize;
-        fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: isize, lpdw_process_id: *mut u32) -> u32;
     }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> isize;
+        fn QueryFullProcessImageNameW(
+            h_process: isize,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    struct ProcessHandle(isize);
+    impl Drop for ProcessHandle {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd == 0 {
             return None;
         }
-        let mut buf = [0u16; 256];
-        let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-        if len <= 0 {
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == 0 {
             return None;
         }
-        let title = String::from_utf16_lossy(&buf[..len as usize]);
-        classify_foreground_app(&title)
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle == 0 {
+            return None;
+        }
+        let _guard = ProcessHandle(handle);
+
+        let mut buf = vec![0u16; 2048];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+        if ok == 0 || len == 0 || (len as usize) > buf.len() {
+            return None;
+        }
+        let exe_path = String::from_utf16_lossy(&buf[..len as usize]);
+        classify_foreground_exe_path(&exe_path)
     }
 }
 
@@ -387,6 +502,7 @@ pub fn detect_foreground_ai_app() -> Option<&'static str> {
 
 pub const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_secs(6);
 pub const STATUS_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+pub const MAX_FOREGROUND_TICK_SECS: u64 = 10;
 
 /// Privacy-safe aggregate counters for connector daemon steady-state verification.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -554,18 +670,10 @@ impl ConnectorDaemonState {
             }
         }
 
-        // 2. Foreground AI app live presence (skipped unless presence fallback AND a desktop app are enabled)
-        let any_desktop_enabled = self
-            .desktop_tracks
-            .keys()
-            .any(|&id| is_connector_enabled(cfg, id));
-        let any_connector_enabled = any_desktop_enabled
-            || self
-                .transcript_tracks
-                .keys()
-                .any(|&id| is_connector_enabled(cfg, id));
+        // 2. Foreground AI app live presence (gated strictly to desktop-app connectors, never CLI-only)
+        let any_fg_desktop_enabled = has_desktop_foreground_connector_enabled(cfg);
 
-        let fg_app = if cfg.desktop_presence_fallback && any_connector_enabled {
+        let fg_app = if cfg.desktop_presence_fallback && any_fg_desktop_enabled {
             if self
                 .last_fg_poll
                 .is_none_or(|prev| now.duration_since(prev) >= FOREGROUND_POLL_INTERVAL)
@@ -590,6 +698,7 @@ impl ConnectorDaemonState {
         };
 
         // 3. Encrypted desktop app activity (bounded dir-mtime + backoff, zero work when disabled)
+        let clamped_elapsed = elapsed_secs.min(MAX_FOREGROUND_TICK_SECS);
         for (&id, st) in &mut self.desktop_tracks {
             let enabled = is_connector_enabled(cfg, id);
             st.tracker.set_enabled(enabled);
@@ -601,7 +710,7 @@ impl ConnectorDaemonState {
 
             let is_front = fg_app == Some(id);
             if is_front {
-                st.foreground_secs = st.foreground_secs.saturating_add(elapsed_secs);
+                st.foreground_secs = st.foreground_secs.saturating_add(clamped_elapsed);
             } else {
                 st.foreground_secs = 0;
             }
@@ -651,6 +760,228 @@ impl ConnectorDaemonState {
     }
 }
 
+#[derive(Default)]
+struct WakeState {
+    stopped: bool,
+    refresh_requested: bool,
+}
+
+/// Condition-variable wakeup primitive for the background connector daemon so refresh requests
+/// and shutdown wake the daemon instantaneously with zero 250 ms polling loops.
+pub struct ConnectorWake {
+    state: Mutex<WakeState>,
+    cv: Condvar,
+}
+
+impl ConnectorWake {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(WakeState::default()),
+            cv: Condvar::new(),
+        })
+    }
+
+    pub fn request_refresh(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.refresh_requested = true;
+        self.cv.notify_all();
+    }
+
+    pub fn stop(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stopped = true;
+        self.cv.notify_all();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).stopped
+    }
+
+    pub fn take_refresh(&self) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut guard.refresh_requested)
+    }
+
+    /// Waits up to `timeout` until either `stop()` or `request_refresh()` is signalled.
+    /// Returns `(stopped, explicit_refresh)`.
+    fn wait_for_tick(&self, timeout: Duration) -> (bool, bool) {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if guard.stopped {
+                return (true, false);
+            }
+            if guard.refresh_requested {
+                guard.refresh_requested = false;
+                return (false, true);
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return (false, false);
+            };
+            if remaining.is_zero() {
+                return (false, false);
+            }
+            let (next_guard, wait_res) = self
+                .cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next_guard;
+            if wait_res.timed_out() {
+                if guard.stopped {
+                    return (true, false);
+                }
+                let refresh = std::mem::take(&mut guard.refresh_requested);
+                return (false, refresh);
+            }
+        }
+    }
+}
+
+/// Tracks elapsed whole seconds between daemon ticks without `.max(1)` inflation on rapid explicit
+/// refreshes and clamps laptop sleep/wake gaps to `MAX_FOREGROUND_TICK_SECS` (10 s).
+#[derive(Debug, Clone)]
+struct ForegroundElapsedClock {
+    last_tick: Instant,
+    subsec_accum: Duration,
+}
+
+impl ForegroundElapsedClock {
+    fn new(now: Instant) -> Self {
+        Self {
+            last_tick: now,
+            subsec_accum: Duration::ZERO,
+        }
+    }
+
+    fn advance(&mut self, now: Instant) -> u64 {
+        let delta = now.saturating_duration_since(self.last_tick);
+        self.last_tick = now;
+
+        if delta > Duration::from_secs(MAX_FOREGROUND_TICK_SECS) {
+            self.subsec_accum = Duration::ZERO;
+            return MAX_FOREGROUND_TICK_SECS;
+        }
+
+        let total = self.subsec_accum.saturating_add(delta);
+        let secs = total.as_secs();
+        if secs > MAX_FOREGROUND_TICK_SECS {
+            self.subsec_accum = Duration::ZERO;
+            MAX_FOREGROUND_TICK_SECS
+        } else {
+            self.subsec_accum = Duration::from_nanos(u64::from(total.subsec_nanos()));
+            secs
+        }
+    }
+}
+
+enum DaemonWaiter {
+    Legacy {
+        stop: Arc<AtomicBool>,
+        refresh_statuses: Arc<AtomicBool>,
+    },
+    Wake(Arc<ConnectorWake>),
+}
+
+impl DaemonWaiter {
+    fn is_stopped(&self) -> bool {
+        match self {
+            Self::Legacy { stop, .. } => stop.load(Ordering::Relaxed),
+            Self::Wake(wake) => wake.is_stopped(),
+        }
+    }
+
+    fn wait_for_tick(&self, poll_interval: Duration) -> (bool, bool) {
+        match self {
+            Self::Wake(wake) => wake.wait_for_tick(poll_interval),
+            Self::Legacy {
+                stop,
+                refresh_statuses,
+            } => {
+                let deadline = Instant::now() + poll_interval;
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return (true, false);
+                    }
+                    if refresh_statuses.swap(false, Ordering::AcqRel) {
+                        return (false, true);
+                    }
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        return (false, false);
+                    };
+                    if remaining.is_zero() {
+                        return (false, false);
+                    }
+                    thread::sleep(remaining.min(Duration::from_millis(250)));
+                }
+            }
+        }
+    }
+}
+
+fn spawn_connector_daemon_inner(
+    config: Arc<RwLock<ConnectionsConfig>>,
+    ticket_pattern: Option<Arc<RwLock<Option<String>>>>,
+    waiter: DaemonWaiter,
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Receiver<ConnectorUpdate> {
+    let (tx, rx) = mpsc::channel();
+
+    thread::spawn(move || {
+        if waiter.is_stopped() {
+            return;
+        }
+        let start = Instant::now();
+        let mut daemon = ConnectorDaemonState::new_default(start);
+        if let Some(ref tp) = ticket_pattern
+            && let Ok(g) = tp.read()
+        {
+            daemon.set_custom_ticket_pattern(g.clone());
+        }
+        // Initial seed + off-UI-thread status inspection ONLY for currently enabled providers
+        let init_cfg = config.read().map(|g| g.clone()).unwrap_or_default();
+        let init_updates = daemon.poll_tick(Instant::now(), &init_cfg, true, 0);
+        let init_any = !init_updates.is_empty();
+        for upd in init_updates {
+            if tx.send(upd).is_err() {
+                return;
+            }
+        }
+        if init_any && let Some(ref wake) = wakeup {
+            wake();
+        }
+
+        let mut fg_clock = ForegroundElapsedClock::new(Instant::now());
+        while !waiter.is_stopped() {
+            let (stopped, explicit_refresh) = waiter.wait_for_tick(Duration::from_secs(2));
+            if stopped {
+                return;
+            }
+
+            let now = Instant::now();
+            let elapsed_secs = fg_clock.advance(now);
+            let cfg_snap = config.read().map(|g| g.clone()).unwrap_or_default();
+            if let Some(ref tp) = ticket_pattern
+                && let Ok(g) = tp.read()
+            {
+                daemon.set_custom_ticket_pattern(g.clone());
+            }
+
+            let updates = daemon.poll_tick(now, &cfg_snap, explicit_refresh, elapsed_secs);
+            let any = !updates.is_empty();
+            for upd in updates {
+                if tx.send(upd).is_err() {
+                    return;
+                }
+            }
+            if any && let Some(ref wake) = wakeup {
+                wake();
+            }
+        }
+    });
+
+    rx
+}
+
 /// Spawns the unified cross-platform background daemon that monitors all enabled desktop & CLI
 /// AI apps (Antigravity, Codex, ChatGPT Desktop, Claude Code, Claude Desktop, Gemini CLI)
 /// and publishes cached `ConnectorStatus` snapshots off the UI thread.
@@ -680,69 +1011,26 @@ pub fn spawn_connector_daemon_with_options(
     refresh_statuses: Arc<AtomicBool>,
     wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Receiver<ConnectorUpdate> {
-    let (tx, rx) = mpsc::channel();
+    spawn_connector_daemon_inner(
+        config,
+        ticket_pattern,
+        DaemonWaiter::Legacy {
+            stop,
+            refresh_statuses,
+        },
+        wakeup,
+    )
+}
 
-    thread::spawn(move || {
-        let mut daemon = ConnectorDaemonState::new_default(Instant::now());
-        if let Some(ref tp) = ticket_pattern
-            && let Ok(g) = tp.read()
-        {
-            daemon.set_custom_ticket_pattern(g.clone());
-        }
-        // Initial seed + off-UI-thread status inspection ONLY for currently enabled providers
-        let init_cfg = config.read().map(|g| g.clone()).unwrap_or_default();
-        let init_updates = daemon.poll_tick(Instant::now(), &init_cfg, true, 0);
-        let init_any = !init_updates.is_empty();
-        for upd in init_updates {
-            if tx.send(upd).is_err() {
-                return;
-            }
-        }
-        if init_any && let Some(ref wake) = wakeup {
-            wake();
-        }
-
-        let mut last_tick = Instant::now();
-        while !stop.load(Ordering::Relaxed) {
-            // Wake promptly (<=250ms) when the UI requests an explicit status refresh after hook/toggle changes.
-            let mut waited_ms = 0u64;
-            let mut explicit_refresh = false;
-            while waited_ms < 2_000 {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                if refresh_statuses.swap(false, Ordering::AcqRel) {
-                    explicit_refresh = true;
-                    break;
-                }
-                thread::sleep(Duration::from_millis(250));
-                waited_ms += 250;
-            }
-
-            let now = Instant::now();
-            let elapsed_secs = now.duration_since(last_tick).as_secs().max(1);
-            last_tick = now;
-            let cfg_snap = config.read().map(|g| g.clone()).unwrap_or_default();
-            if let Some(ref tp) = ticket_pattern
-                && let Ok(g) = tp.read()
-            {
-                daemon.set_custom_ticket_pattern(g.clone());
-            }
-
-            let updates = daemon.poll_tick(now, &cfg_snap, explicit_refresh, elapsed_secs);
-            let any = !updates.is_empty();
-            for upd in updates {
-                if tx.send(upd).is_err() {
-                    return;
-                }
-            }
-            if any && let Some(ref wake) = wakeup {
-                wake();
-            }
-        }
-    });
-
-    rx
+/// Spawns the background connector daemon backed by a `Condvar` `ConnectorWake` for instant
+/// refresh/shutdown wakeups with zero 250 ms polling overhead.
+pub fn spawn_connector_daemon_with_wake(
+    config: Arc<RwLock<ConnectionsConfig>>,
+    ticket_pattern: Option<Arc<RwLock<Option<String>>>>,
+    wake: Arc<ConnectorWake>,
+    wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Receiver<ConnectorUpdate> {
+    spawn_connector_daemon_inner(config, ticket_pattern, DaemonWaiter::Wake(wake), wakeup)
 }
 
 fn adapter_provider_key(id: &str) -> &'static str {
@@ -831,5 +1119,246 @@ mod tests {
             "desktop burst after 45s cooldown must emit"
         );
         assert_eq!(daemon.desktop_tracks["claude_desktop"].last_award, Some(t3));
+    }
+
+    #[test]
+    fn h25_classify_foreground_exe_path_matches_exact_stems_and_rejects_browsers_and_editors() {
+        // Windows backslash paths (mixed case, MSIX WindowsApps, bare filenames)
+        assert_eq!(
+            classify_foreground_exe_path(r"C:\Users\Ash\AppData\Local\AnthropicClaude\Claude.exe"),
+            Some("claude_desktop")
+        );
+        assert_eq!(
+            classify_foreground_exe_path(
+                r"\\?\C:\Program Files\WindowsApps\OpenAI.ChatGPT_1.2.3\app\ChatGPT.EXE"
+            ),
+            Some("chatgpt_desktop")
+        );
+        assert_eq!(
+            classify_foreground_exe_path(r"C:\Program Files\OpenAI\Codex\codex.exe"),
+            Some("codex")
+        );
+        assert_eq!(
+            classify_foreground_exe_path(r"D:\Apps\Antigravity\Antigravity.exe"),
+            Some("antigravity")
+        );
+        assert_eq!(classify_foreground_exe_path("claude.exe"), Some("claude_desktop"));
+
+        // POSIX slash paths without `.exe`
+        assert_eq!(
+            classify_foreground_exe_path("/Applications/Claude.app/Contents/MacOS/Claude"),
+            Some("claude_desktop")
+        );
+        assert_eq!(
+            classify_foreground_exe_path("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"),
+            Some("chatgpt_desktop")
+        );
+
+        // Browsers, editors, terminals, and non-exact stems MUST be rejected!
+        for rejected in [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"C:\Users\Ash\AppData\Local\Arc\Arc.exe",
+            r"C:\Users\Ash\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+            r"C:\Users\Ash\AppData\Local\Programs\cursor\Cursor.exe",
+            r"C:\Program Files\ChatGPT\chatgpt-helper.exe",
+            r"C:\Program Files\Claude\claude-code.exe",
+            r"C:\Program Files\Claude\",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                classify_foreground_exe_path(rejected),
+                None,
+                "must reject non-desktop-AI executable path: {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn m30_foreground_elapsed_clock_avoids_refresh_inflation_and_caps_sleep_gaps() {
+        let t0 = Instant::now();
+        let mut clock = ForegroundElapsedClock::new(t0);
+
+        // 4 rapid explicit refreshes at 250 ms intervals across 1.0 s total must credit ONLY 1 s
+        // (never 4 s via `.max(1)`!).
+        let mut sum = 0u64;
+        for step in 1..=4u64 {
+            sum += clock.advance(t0 + Duration::from_millis(step * 250));
+        }
+        assert_eq!(sum, 1, "4 rapid 250ms refreshes over 1s must total 1s, not 4s");
+
+        // 10 rapid refreshes at 50 ms intervals (0.5 s total) must credit 0 s!
+        let t1 = t0 + Duration::from_secs(1);
+        let mut sub_sum = 0u64;
+        for step in 1..=10u64 {
+            sub_sum += clock.advance(t1 + Duration::from_millis(step * 50));
+        }
+        assert_eq!(sub_sum, 0, "500ms of rapid refreshes must credit 0 whole seconds");
+
+        // Advancing another 500 ms completes the accumulated 1.0 s.
+        assert_eq!(clock.advance(t1 + Duration::from_millis(1000)), 1);
+
+        // Normal 2 s daemon tick credits exactly 2 s.
+        let t2 = t1 + Duration::from_secs(1);
+        assert_eq!(clock.advance(t2 + Duration::from_secs(2)), 2);
+
+        // Laptop sleep gap (3 hours) MUST clamp to MAX_FOREGROUND_TICK_SECS (10 s) so waking up
+        // never crosses the 90 s presence threshold for fake XP.
+        let t3 = t2 + Duration::from_secs(2);
+        assert_eq!(
+            clock.advance(t3 + Duration::from_secs(10_800)),
+            MAX_FOREGROUND_TICK_SECS
+        );
+
+        // Defense-in-depth inside `ConnectorDaemonState::poll_tick`: even a direct caller passing
+        // a huge `elapsed_secs` is clamped to `MAX_FOREGROUND_TICK_SECS`.
+        let tmp = TempDir::new().unwrap();
+        let desktop_dir = tmp.path().join("claude_logs");
+        fs::create_dir_all(&desktop_dir).unwrap();
+        let mut desktop_roots = HashMap::new();
+        desktop_roots.insert("claude_desktop", vec![desktop_dir]);
+        let mut daemon = ConnectorDaemonState::new_with_roots(HashMap::new(), desktop_roots, t0);
+        // Simulate `claude_desktop` already detected as foreground app and poll with a 600 s sleep jump.
+        daemon.last_active_app = Some("claude_desktop");
+        daemon.last_fg_poll = Some(t0);
+        let cfg = ConnectionsConfig {
+            antigravity: false,
+            codex: false,
+            chatgpt_desktop: false,
+            claude_code: false,
+            claude_desktop: true,
+            gemini: false,
+            desktop_presence_fallback: true,
+            auto_launch_on_ai_session: false,
+        };
+        // Within FOREGROUND_POLL_INTERVAL (t0 + 2s), poll_tick uses cached `last_active_app`
+        // and adds clamped elapsed_secs (10s, NOT 600s -> no fake presence Signal!).
+        let updates = daemon.poll_tick(t0 + Duration::from_secs(2), &cfg, false, 600);
+        assert!(
+            !updates
+                .iter()
+                .any(|u| matches!(u, ConnectorUpdate::Signal(_))),
+            "sleep jump must not award fake desktop presence XP"
+        );
+        assert_eq!(
+            daemon.desktop_tracks["claude_desktop"].foreground_secs,
+            MAX_FOREGROUND_TICK_SECS
+        );
+    }
+
+    #[test]
+    fn p8_foreground_polling_skips_cli_only_connectors() {
+        let tmp = TempDir::new().unwrap();
+        let claude_root = tmp.path().join("claude_projects");
+        let gemini_root = tmp.path().join("gemini_tmp");
+        fs::create_dir_all(&claude_root).unwrap();
+        fs::create_dir_all(&gemini_root).unwrap();
+
+        let mut transcript_roots = HashMap::new();
+        transcript_roots.insert("claude_code", vec![claude_root]);
+        transcript_roots.insert("gemini", vec![gemini_root]);
+
+        let t0 = Instant::now();
+        let mut daemon = ConnectorDaemonState::new_with_roots(transcript_roots, HashMap::new(), t0);
+
+        // Only CLI connectors enabled + desktop_presence_fallback = true:
+        // Foreground OS app polling MUST NOT run!
+        let cli_only_cfg = ConnectionsConfig {
+            antigravity: false,
+            codex: false,
+            chatgpt_desktop: false,
+            claude_code: true,
+            claude_desktop: false,
+            gemini: true,
+            desktop_presence_fallback: true,
+            auto_launch_on_ai_session: false,
+        };
+
+        for step in 0..=3u64 {
+            let _ = daemon.poll_tick(t0 + Duration::from_secs(step * 10), &cli_only_cfg, false, 10);
+        }
+        assert!(
+            daemon.last_fg_poll.is_none(),
+            "foreground poll must never run when only CLI connectors are enabled"
+        );
+        assert_eq!(daemon.metrics().child_processes, 0);
+    }
+
+    #[test]
+    fn p8_connector_wake_wakes_immediately_on_refresh_and_stop() {
+        let wake = ConnectorWake::new();
+        assert!(!wake.is_stopped());
+        assert!(!wake.take_refresh());
+
+        wake.request_refresh();
+        assert!(wake.take_refresh());
+        assert!(!wake.take_refresh());
+
+        // Spawn a real daemon with all connectors disabled so poll_tick is pure in-memory + fast.
+        let cfg = Arc::new(RwLock::new(ConnectionsConfig {
+            antigravity: false,
+            codex: false,
+            chatgpt_desktop: false,
+            claude_code: false,
+            claude_desktop: false,
+            gemini: false,
+            desktop_presence_fallback: false,
+            auto_launch_on_ai_session: false,
+        }));
+        let rx = spawn_connector_daemon_with_wake(cfg, None, wake.clone(), None);
+
+        // Consume initial status snapshot emitted at startup.
+        let first = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial status snapshot must arrive");
+        assert!(matches!(first, ConnectorUpdate::Statuses(_)));
+
+        // Request an explicit refresh while daemon is sleeping on its 2 s Condvar timeout;
+        // it must wake and emit a fresh Statuses snapshot well under 500 ms!
+        let before = Instant::now();
+        wake.request_refresh();
+        let refreshed = rx
+            .recv_timeout(Duration::from_millis(800))
+            .expect("ConnectorWake::request_refresh must wake daemon immediately");
+        assert!(matches!(refreshed, ConnectorUpdate::Statuses(_)));
+        assert!(
+            before.elapsed() < Duration::from_millis(800),
+            "refresh wakeup took unexpectedly long: {:?}",
+            before.elapsed()
+        );
+
+        // Calling stop() must wake and terminate the daemon thread immediately (closing `rx`).
+        let stop_start = Instant::now();
+        wake.stop();
+        assert!(wake.is_stopped());
+        loop {
+            match rx.recv_timeout(Duration::from_millis(800)) {
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("daemon thread failed to exit promptly after ConnectorWake::stop()")
+                }
+            }
+        }
+        assert!(
+            stop_start.elapsed() < Duration::from_millis(800),
+            "stop wakeup took unexpectedly long: {:?}",
+            stop_start.elapsed()
+        );
+    }
+
+    #[cfg(all(target_os = "macos", feature = "desktop"))]
+    #[test]
+    fn p8_macos_desktop_foreground_detection_uses_nsworkspace_with_zero_subprocesses() {
+        let mut cache = ForegroundAppCache::default();
+        let mut child_processes = 0usize;
+        let _ = cache.detect(&mut child_processes);
+        assert_eq!(
+            child_processes, 0,
+            "macOS desktop NSWorkspace foreground detection must spawn 0 child processes"
+        );
     }
 }

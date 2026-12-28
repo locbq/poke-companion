@@ -1,7 +1,7 @@
 use crate::game::TaskSignalKind;
 use crate::signals::SignalEvent;
 use crate::signals::log_tail::{
-    ProviderLogTracker, SessionCooldownFilter, parse_gemini_json_counts,
+    ProviderLogTracker, SessionCooldownFilter, parse_gemini_json_counts, read_bounded_gemini_json,
 };
 use crate::signals::task_context::{
     TaskPhase, TaskUpdate, classify_snag, classify_tool_call, extract_ticket, extract_topic,
@@ -108,9 +108,9 @@ fn adapter_key_for_provider(provider: &str) -> Option<&'static str> {
 }
 
 /// Counts completed model turns and tool calls inside a rewritten Gemini CLI JSON chat log.
-/// Returns `(0, 0)` if the file is missing or incomplete JSON.
+/// Returns `(0, 0)` if the file is missing, exceeds `MAX_GEMINI_JSON_BYTES`, or is incomplete JSON.
 pub fn count_gemini_json_events(path: &Path) -> (usize, usize) {
-    let Ok(raw) = fs::read_to_string(path) else {
+    let Some(raw) = read_bounded_gemini_json(path, None) else {
         return (0, 0);
     };
     count_gemini_json_str(&raw)
@@ -141,6 +141,24 @@ pub fn classify_log_line(provider: &str, line: &str) -> Option<(TaskSignalKind, 
     parse_log_line_details(provider, provider, None, line, None).signal
 }
 
+/// Parses an already-deserialized JSONL object map into an EXP signal and/or ephemeral `TaskUpdate`,
+/// avoiding redundant `serde_json::from_str` re-parses on the log-tailing hot path.
+pub fn parse_log_line_from_map(
+    adapter_key: &str,
+    provider_id: &str,
+    session_key: Option<String>,
+    map: &serde_json::Map<String, Value>,
+    custom_ticket_pattern: Option<&str>,
+) -> LogLineParsed {
+    match adapter_key {
+        "claude" => parse_claude_json(map, provider_id, session_key, custom_ticket_pattern),
+        "codex" => parse_codex_json(map, provider_id, session_key, custom_ticket_pattern),
+        "agy" => parse_agy_json(map, provider_id, session_key, custom_ticket_pattern),
+        "gemini" => parse_gemini_jsonl(map, provider_id, session_key, custom_ticket_pattern),
+        _ => LogLineParsed::default(),
+    }
+}
+
 /// Rich single-pass transcript line parser extracting both EXP signals and ephemeral `TaskUpdate`s
 /// (`Starting`, `Doing`, `HitSnag`, `Finished`) across Claude Code, Codex, Antigravity, and Gemini.
 pub fn parse_log_line_details(
@@ -156,17 +174,13 @@ pub fn parse_log_line_details(
     }
 
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
-        return match adapter_key {
-            "claude" => {
-                parse_claude_json(&map, provider_id, session_key, custom_ticket_pattern)
-            }
-            "codex" => parse_codex_json(&map, provider_id, session_key, custom_ticket_pattern),
-            "agy" => parse_agy_json(&map, provider_id, session_key, custom_ticket_pattern),
-            "gemini" => {
-                parse_gemini_jsonl(&map, provider_id, session_key, custom_ticket_pattern)
-            }
-            _ => LogLineParsed::default(),
-        };
+        return parse_log_line_from_map(
+            adapter_key,
+            provider_id,
+            session_key,
+            &map,
+            custom_ticket_pattern,
+        );
     }
 
     // Legacy substring fallback for minimal or partial synthetic lines
@@ -1182,5 +1196,72 @@ mod tests {
                 false
             ));
         }
+    }
+
+    #[test]
+    fn p7_parse_log_line_from_map_matches_parse_log_line_details() {
+        let cases = [
+            (
+                "claude",
+                "claude_code",
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Edit","input":{"file_path":"/repo/src/lib.rs"}}]}}"#,
+            ),
+            (
+                "codex",
+                "codex",
+                r#"{"type":"function_call","name":"shell","arguments":"{\"command\":\"cargo test\",\"cwd\":\"/repo\"}"}"#,
+            ),
+            (
+                "agy",
+                "antigravity",
+                r#"{"type":"PLANNER_RESPONSE","content":"Finished refactoring!"}"#,
+            ),
+            (
+                "gemini",
+                "gemini",
+                r#"{"role":"model","toolCalls":[{"name":"read_file","args":{"path":"/repo/main.rs"}}]}"#,
+            ),
+        ];
+
+        for (adapter_key, provider_id, line) in cases {
+            let from_details = parse_log_line_details(
+                adapter_key,
+                provider_id,
+                Some("s1".into()),
+                line,
+                None,
+            );
+            let Value::Object(map) = serde_json::from_str::<Value>(line).unwrap() else {
+                panic!("expected json object");
+            };
+            let from_map = parse_log_line_from_map(
+                adapter_key,
+                provider_id,
+                Some("s1".into()),
+                &map,
+                None,
+            );
+            assert_eq!(from_map.signal, from_details.signal);
+            assert_eq!(from_map.task_update, from_details.task_update);
+        }
+    }
+
+    #[test]
+    fn p9_count_gemini_json_events_skips_files_exceeding_8_mib() {
+        use crate::signals::log_tail::MAX_GEMINI_JSON_BYTES;
+
+        let tmp = TempDir::new().unwrap();
+        let small = tmp.path().join("small.json");
+        fs::write(
+            &small,
+            r#"{"messages":[{"type":"gemini","toolCalls":[{"name":"read_file"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(count_gemini_json_events(&small), (1, 1));
+
+        let oversized = tmp.path().join("oversized.json");
+        let f = fs::File::create(&oversized).unwrap();
+        f.set_len(MAX_GEMINI_JSON_BYTES + 1).unwrap();
+        assert_eq!(count_gemini_json_events(&oversized), (0, 0));
     }
 }

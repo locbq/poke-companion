@@ -125,19 +125,189 @@ pub fn render_trainer_card_ansi(
     out
 }
 
-fn sanitize_user_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
+fn is_regional_indicator(c: char) -> bool {
+    ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
+}
+
+fn is_emoji_modifier(c: char) -> bool {
+    ('\u{1F3FB}'..='\u{1F3FF}').contains(&c)
+}
+
+fn is_cluster_extender(c: char) -> bool {
+    is_emoji_modifier(c)
+        || matches!(
+            c,
+            '\u{FE00}'..='\u{FE0F}'
+                | '\u{E0100}'..='\u{E01EF}'
+                | '\u{20E3}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
+        || unicode_width::UnicodeWidthChar::width(c) == Some(0)
+}
+
+/// Splits the next visual grapheme/emoji cluster from `s`, keeping combining marks,
+/// variation selectors (`\u{FE0E}`/`\u{FE0F}`), skin-tone modifiers (`\u{1F3FB}..=\u{1F3FF}`),
+/// regional-indicator flag pairs, keycaps, and ZWJ chains (`\u{200D}`) intact.
+pub(crate) fn next_display_cluster(s: &str) -> Option<(&str, &str)> {
+    let mut iter = s.char_indices().peekable();
+    let (_, first) = iter.next()?;
+    let mut end = first.len_utf8();
+
+    if is_regional_indicator(first)
+        && let Some(&(_, next_ch)) = iter.peek()
+        && is_regional_indicator(next_ch)
+    {
+        iter.next();
+        end += next_ch.len_utf8();
+    }
+
+    loop {
+        match iter.peek().copied() {
+            Some((_, '\u{200D}')) => {
+                iter.next();
+                end += '\u{200D}'.len_utf8();
+                if let Some((_, joined)) = iter.next() {
+                    end += joined.len_utf8();
+                    if is_regional_indicator(joined)
+                        && let Some(&(_, next_ch)) = iter.peek()
+                        && is_regional_indicator(next_ch)
+                    {
+                        iter.next();
+                        end += next_ch.len_utf8();
+                    }
+                }
+            }
+            Some((_, ch)) if is_cluster_extender(ch) => {
+                iter.next();
+                end += ch.len_utf8();
+            }
+            _ => break,
+        }
+    }
+
+    Some((&s[..end], &s[end..]))
+}
+
+fn is_escape_lead(c: char) -> bool {
+    matches!(
+        c,
+        '\x1b' | '\u{0090}' | '\u{0098}' | '\u{009B}' | '\u{009D}' | '\u{009E}' | '\u{009F}'
+    )
+}
+
+/// Consumes a complete terminal escape sequence (CSI, OSC, DCS/APC/PM/SOS, nF, or 2-byte ESC)
+/// starting at `lead`. Returns `(sequence, is_csi)`.
+fn consume_escape_sequence(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    lead: char,
+) -> (String, bool) {
+    let mut seq = String::new();
+    seq.push(lead);
+    if lead == '\x1b' {
+        match chars.peek().copied() {
+            // CSI: ESC [ ... final byte 0x40..=0x7E
+            Some('[') => {
+                if let Some(ch) = chars.next() {
+                    seq.push(ch);
+                }
                 for ch in chars.by_ref() {
+                    seq.push(ch);
                     if ('@'..='~').contains(&ch) {
                         break;
                     }
                 }
+                return (seq, true);
             }
+            // OSC: ESC ] ... BEL (\x07) or ST (ESC \)
+            Some(']') => {
+                if let Some(ch) = chars.next() {
+                    seq.push(ch);
+                }
+                while let Some(ch) = chars.next() {
+                    seq.push(ch);
+                    if ch == '\x07' {
+                        break;
+                    }
+                    if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                        if let Some(bs) = chars.next() {
+                            seq.push(bs);
+                        }
+                        break;
+                    }
+                }
+            }
+            // DCS (P), SOS (X), PM (^), APC (_): ESC <ch> ... ST (ESC \) or BEL
+            Some('P' | 'X' | '^' | '_') => {
+                if let Some(ch) = chars.next() {
+                    seq.push(ch);
+                }
+                while let Some(ch) = chars.next() {
+                    seq.push(ch);
+                    if ch == '\x07' {
+                        break;
+                    }
+                    if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                        if let Some(bs) = chars.next() {
+                            seq.push(bs);
+                        }
+                        break;
+                    }
+                }
+            }
+            // nF escape sequences: ESC <0x20..=0x2F>+ <0x30..=0x7E>
+            Some(ch) if (' '..='/').contains(&ch) => {
+                while let Some(&next_ch) = chars.peek() {
+                    if let Some(consumed) = chars.next() {
+                        seq.push(consumed);
+                    }
+                    if ('0'..='~').contains(&next_ch) {
+                        break;
+                    }
+                }
+            }
+            // 2-byte ESC sequences: ESC <0x30..=0x7E>
+            Some(ch) if ('0'..='~').contains(&ch) => {
+                if let Some(consumed) = chars.next() {
+                    seq.push(consumed);
+                }
+            }
+            _ => {}
+        }
+    } else if lead == '\u{009B}' {
+        // 8-bit CSI
+        for ch in chars.by_ref() {
+            seq.push(ch);
+            if ('@'..='~').contains(&ch) {
+                break;
+            }
+        }
+    } else if matches!(
+        lead,
+        '\u{0090}' | '\u{0098}' | '\u{009D}' | '\u{009E}' | '\u{009F}'
+    ) {
+        // 8-bit DCS / SOS / OSC / PM / APC
+        while let Some(ch) = chars.next() {
+            seq.push(ch);
+            if ch == '\u{009C}' || ch == '\x07' {
+                break;
+            }
+            if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                if let Some(bs) = chars.next() {
+                    seq.push(bs);
+                }
+                break;
+            }
+        }
+    }
+    (seq, false)
+}
+
+fn sanitize_user_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if is_escape_lead(c) {
+            let _ = consume_escape_sequence(&mut chars, c);
             continue;
         }
         if c.is_control() {
@@ -149,26 +319,39 @@ fn sanitize_user_text(s: &str) -> String {
 }
 
 fn visible_width(s: &str) -> usize {
-    let mut width = 0usize;
+    let plain = sanitize_user_text(s);
+    unicode_width::UnicodeWidthStr::width(plain.as_str())
+}
+
+enum AnsiPart {
+    Csi(String),
+    Text(String),
+}
+
+fn split_ansi_parts(s: &str) -> Vec<AnsiPart> {
+    let mut parts: Vec<AnsiPart> = Vec::new();
+    let mut cur_text = String::new();
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for ch in chars.by_ref() {
-                    if ('@'..='~').contains(&ch) {
-                        break;
-                    }
+        if is_escape_lead(c) {
+            let (seq, is_csi) = consume_escape_sequence(&mut chars, c);
+            if is_csi {
+                if !cur_text.is_empty() {
+                    parts.push(AnsiPart::Text(std::mem::take(&mut cur_text)));
                 }
+                parts.push(AnsiPart::Csi(seq));
             }
             continue;
         }
         if c.is_control() {
             continue;
         }
-        width += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+        cur_text.push(c);
     }
-    width
+    if !cur_text.is_empty() {
+        parts.push(AnsiPart::Text(cur_text));
+    }
+    parts
 }
 
 fn truncate_ansi_to_width(s: &str, max_width: usize) -> String {
@@ -178,46 +361,40 @@ fn truncate_ansi_to_width(s: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
-    let target = max_width.saturating_sub(1);
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let target = max_width - 1;
     let mut out = String::with_capacity(s.len());
-    let mut width = 0usize;
+    let mut plain_acc = String::with_capacity(s.len());
     let mut saw_ansi = false;
-    let mut chars = s.chars().peekable();
 
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
+    'outer: for part in split_ansi_parts(s) {
+        match part {
+            AnsiPart::Csi(seq) => {
                 saw_ansi = true;
-                out.push(c);
-                if let Some(bracket) = chars.next() {
-                    out.push(bracket);
-                }
-                for ch in chars.by_ref() {
-                    out.push(ch);
-                    if ('@'..='~').contains(&ch) {
-                        break;
+                out.push_str(&seq);
+            }
+            AnsiPart::Text(seg) => {
+                let mut rest = seg.as_str();
+                while let Some((cluster, next_rest)) = next_display_cluster(rest) {
+                    let prev_len = plain_acc.len();
+                    plain_acc.push_str(cluster);
+                    if unicode_width::UnicodeWidthStr::width(plain_acc.as_str()) > target {
+                        plain_acc.truncate(prev_len);
+                        break 'outer;
                     }
+                    out.push_str(cluster);
+                    rest = next_rest;
                 }
             }
-            continue;
         }
-        if c.is_control() {
-            continue;
-        }
-        let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-        if w == 0 {
-            if width <= target && !out.is_empty() {
-                out.push(c);
-            }
-            continue;
-        }
-        if width + w > target {
-            break;
-        }
-        out.push(c);
-        width += w;
     }
 
+    // Never leave a dangling ZWJ immediately before the ellipsis.
+    while out.ends_with('\u{200D}') {
+        out.pop();
+    }
     out.push('…');
     if saw_ansi {
         out.push_str("\x1b[0m");
@@ -297,5 +474,89 @@ mod tests {
         // Must have exact expected line count (no injected newlines) and aligned borders.
         assert_eq!(card.lines().count(), 14);
         assert_card_borders_aligned(&card);
+    }
+
+    #[test]
+    fn m9_trainer_card_aligns_zwj_vs16_emojis_and_strips_osc_dcs_apc_escapes() {
+        use unicode_width::UnicodeWidthStr;
+
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("save.db");
+        let dex = Pokedex::load(&[1]).unwrap();
+        let cfg = AppConfig::default();
+        let mut store = Store::open(&db, "Red").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
+
+        let assert_str_width_aligned = |card: &str| {
+            let lines: Vec<&str> = card.lines().collect();
+            assert_eq!(lines.len(), 14);
+            let expected = UnicodeWidthStr::width(sanitize_user_text(lines[0]).as_str());
+            for (idx, line) in lines.iter().enumerate() {
+                let plain = sanitize_user_text(line);
+                let w = UnicodeWidthStr::width(plain.as_str());
+                assert_eq!(
+                    w, expected,
+                    "row {idx} misaligned under UnicodeWidthStr::width ({w} != {expected}): {plain:?}"
+                );
+            }
+        };
+
+        // 1. Exact Challenger Shard 2 ZWJ & VS16 emoji reproducers.
+        for sample in [
+            "👨‍👩‍👧‍👦".to_string(),
+            "👩‍💻".to_string(),
+            "❤️❤️❤️❤️❤️".to_string(),
+            "👨‍👩‍👧‍👦".repeat(30),
+            "👨‍👩‍👧‍👦".repeat(60),
+            "❤️".repeat(60),
+        ] {
+            let mut snap = store.load_snapshot().unwrap();
+            snap.profile.name = sample.clone();
+            if let Some(ref mut partner) = snap.active_partner {
+                partner.nickname = Some(sample.clone());
+            }
+            let card = render_trainer_card_ansi(&snap, &dex, &cfg);
+            assert_str_width_aligned(&card);
+            assert!(
+                !card.contains("\u{200D}…"),
+                "truncation must never leave a dangling ZWJ before ellipsis: {card:?}"
+            );
+        }
+
+        // 2. OSC, DCS, APC, PM, SOS, and 2-byte ESC payloads must never leak into the card.
+        let mut snap = store.load_snapshot().unwrap();
+        snap.profile.name = concat!(
+            "\x1b]0;PWNED_BEL\x07",
+            "\x1b]2;PWNED_ST\x1b\\",
+            "\x1bPDCS_PAYLOAD\x1b\\",
+            "\x1b_APC_PAYLOAD\x1b\\",
+            "\x1b^PM_PAYLOAD\x1b\\",
+            "\x1bXSOS_PAYLOAD\x1b\\",
+            "\x1b(B",
+            "Ash"
+        )
+        .to_string();
+        if let Some(ref mut partner) = snap.active_partner {
+            partner.nickname = Some("\x1b]0;NICK_PWN\x07Sparky\x1b_G=1\x1b\\".to_string());
+        }
+        let card = render_trainer_card_ansi(&snap, &dex, &cfg);
+        assert_str_width_aligned(&card);
+        for forbidden in [
+            "PWNED_BEL",
+            "PWNED_ST",
+            "DCS_PAYLOAD",
+            "APC_PAYLOAD",
+            "PM_PAYLOAD",
+            "SOS_PAYLOAD",
+            "NICK_PWN",
+            "G=1",
+        ] {
+            assert!(
+                !card.contains(forbidden),
+                "escape payload {forbidden:?} leaked into Trainer Card: {card:?}"
+            );
+        }
+        assert!(card.contains("TRAINER : Ash"));
+        assert!(card.contains("Sparky"));
     }
 }

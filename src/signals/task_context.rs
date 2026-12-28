@@ -1,6 +1,7 @@
 use crate::signals::connectors::app_display_name;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -717,9 +718,7 @@ pub fn redact_secrets(input: &str) -> String {
     let mut redact_next = false;
 
     for (i, &raw_tok) in tokens.iter().enumerate() {
-        let stripped = raw_tok.trim_matches(|c: char| {
-            matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
-        });
+        let stripped = trim_token_wrappers(raw_tok);
         let stripped_lower = stripped.to_ascii_lowercase();
 
         if redact_next {
@@ -758,12 +757,8 @@ pub fn redact_secrets(input: &str) -> String {
             let lhs_raw = &raw_tok[..sep_idx];
             let lhs_norm = normalize_kv_key(lhs_raw);
             let rhs = &raw_tok[sep_idx + 1..];
-            if lhs_norm == "authorization" {
-                let rhs_lower = rhs
-                    .trim_matches(|c: char| {
-                        matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
-                    })
-                    .to_ascii_lowercase();
+            if is_authorization_key(&lhs_norm) {
+                let rhs_lower = trim_token_wrappers(rhs).to_ascii_lowercase();
                 if rhs.is_empty() || rhs_lower == "bearer" || rhs_lower == "basic" {
                     out.push(raw_tok.to_string());
                     redact_next = true;
@@ -783,6 +778,15 @@ pub fn redact_secrets(input: &str) -> String {
                 }
                 continue;
             }
+            // Even when `lhs` is non-sensitive (e.g. `env:eyJ...`, `foo=sk-...`, `bar:ghp_...`,
+            // or nested `cfg:prod:sk-...`), redact the `rhs` if it is itself a secret token!
+            if let Some((secret_sep_idx, sep)) = raw_tok
+                .match_indices(['=', ':'])
+                .find(|&(idx, _)| is_secret_token(trim_token_wrappers(&raw_tok[idx + 1..])))
+            {
+                out.push(format!("{}{sep}[redacted]", &raw_tok[..secret_sep_idx]));
+                continue;
+            }
         }
 
         // Check spaced `key = val` or `key : val` where the next token is standalone `=` or `:`
@@ -791,7 +795,7 @@ pub fn redact_secrets(input: &str) -> String {
             .is_some_and(|&next| next == "=" || next == ":")
         {
             let norm = normalize_kv_key(raw_tok);
-            if norm == "authorization" || is_sensitive_kv_key(raw_tok) {
+            if is_authorization_key(&norm) || is_sensitive_kv_key(raw_tok) {
                 out.push(raw_tok.to_string());
                 redact_next = true;
                 continue;
@@ -808,11 +812,21 @@ pub fn redact_secrets(input: &str) -> String {
     out.join(" ")
 }
 
+fn trim_token_wrappers(tok: &str) -> &str {
+    tok.trim_matches(|c: char| {
+        matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
+    })
+}
+
 fn normalize_kv_key(raw: &str) -> String {
     raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
         .chars()
         .map(|c| if c == '-' { '_' } else { c.to_ascii_lowercase() })
         .collect()
+}
+
+fn is_authorization_key(normalized: &str) -> bool {
+    normalized == "authorization" || normalized.ends_with("_authorization")
 }
 
 fn is_sensitive_kv_key(raw: &str) -> bool {
@@ -842,7 +856,7 @@ fn redact_url_token(raw_tok: &str) -> String {
         let lhs_raw = &raw_tok[..sep_idx];
         let sep = &raw_tok[sep_idx..=sep_idx];
         let rhs = &raw_tok[sep_idx + 1..];
-        if is_sensitive_kv_key(lhs_raw) || normalize_kv_key(lhs_raw) == "authorization" {
+        if is_sensitive_kv_key(lhs_raw) || is_authorization_key(&normalize_kv_key(lhs_raw)) {
             return format!("{lhs_raw}{sep}[redacted]");
         }
         return format!("{lhs_raw}{sep}{}", redact_url_core(rhs));
@@ -922,7 +936,11 @@ fn redact_query_params(query: &str) -> String {
             if let Some(eq_idx) = pair.find('=') {
                 let key = &pair[..eq_idx];
                 let val = &pair[eq_idx + 1..];
-                if !val.is_empty() && (is_sensitive_kv_key(key) || is_secret_token(val)) {
+                if !val.is_empty()
+                    && (is_sensitive_kv_key(key)
+                        || is_authorization_key(&normalize_kv_key(key))
+                        || is_secret_token(trim_token_wrappers(val)))
+                {
                     return format!("{key}=[redacted]");
                 }
             }
@@ -2049,6 +2067,21 @@ pub fn sanitize_commit_subject(raw: &str, ticket: Option<&str>) -> Option<String
 // Tool Call & Snag Classification
 // ============================================================================
 
+/// Decodes Codex-style stringified JSON tool arguments once into a `Cow<'_, Value>` so callers
+/// never re-parse the same JSON string across path, basename, and command extractors.
+fn decode_tool_args<'a>(args: Option<&'a Value>) -> Option<Cow<'a, Value>> {
+    let val = args?;
+    if let Value::String(s) = val {
+        let trimmed = s.trim();
+        if (trimmed.starts_with('{') || trimmed.starts_with('"'))
+            && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        {
+            return Some(Cow::Owned(parsed));
+        }
+    }
+    Some(Cow::Borrowed(val))
+}
+
 /// Categorizes an AI tool call and extracts a privacy-safe short target (filename basename or
 /// short command label) plus an optional `cwd_hint` for `.git/HEAD` resolution.
 pub fn classify_tool_call(
@@ -2057,8 +2090,9 @@ pub fn classify_tool_call(
     summary_hint: Option<&str>,
 ) -> (ToolAction, Option<PathBuf>) {
     let name_lower = tool_name.to_ascii_lowercase();
-    let cwd_hint = args.and_then(extract_path_hint_from_value);
-    let file_target = args.and_then(extract_file_basename_from_value);
+    let decoded_args = decode_tool_args(args);
+    let args_ref = decoded_args.as_deref();
+    let cwd_hint = args_ref.and_then(extract_path_hint_from_value);
 
     // 1. Editing / writing tools
     if matches!(
@@ -2082,7 +2116,7 @@ pub fn classify_tool_call(
         return (
             ToolAction {
                 category: ToolCategory::Editing,
-                target: file_target,
+                target: args_ref.and_then(extract_file_basename_from_value),
             },
             cwd_hint,
         );
@@ -2103,7 +2137,7 @@ pub fn classify_tool_call(
         return (
             ToolAction {
                 category: ToolCategory::Reading,
-                target: file_target,
+                target: args_ref.and_then(extract_file_basename_from_value),
             },
             cwd_hint,
         );
@@ -2129,7 +2163,7 @@ pub fn classify_tool_call(
         return (
             ToolAction {
                 category: ToolCategory::Searching,
-                target: file_target,
+                target: args_ref.and_then(extract_file_basename_from_value),
             },
             cwd_hint,
         );
@@ -2166,7 +2200,7 @@ pub fn classify_tool_call(
         || name_lower.contains("shell")
         || name_lower.contains("bash")
     {
-        let cmd_str = args.and_then(extract_command_from_value);
+        let cmd_str = args_ref.and_then(extract_command_from_value);
         let action = classify_shell_command(cmd_str.as_deref(), summary_hint);
         return (action, cwd_hint);
     }
@@ -2174,7 +2208,7 @@ pub fn classify_tool_call(
     (
         ToolAction {
             category: ToolCategory::Other,
-            target: file_target,
+            target: args_ref.and_then(extract_file_basename_from_value),
         },
         cwd_hint,
     )
@@ -2323,10 +2357,6 @@ pub fn classify_snag(output: &str) -> String {
 
 fn extract_command_from_value(val: &Value) -> Option<String> {
     if let Some(s) = val.as_str() {
-        // Codex sometimes serializes tool arguments as a JSON string
-        if let Ok(parsed) = serde_json::from_str::<Value>(s) {
-            return extract_command_from_value(&parsed);
-        }
         return Some(s.to_string());
     }
     let obj = val.as_object()?;
@@ -2339,11 +2369,6 @@ fn extract_command_from_value(val: &Value) -> Option<String> {
 }
 
 fn extract_path_hint_from_value(val: &Value) -> Option<PathBuf> {
-    if let Some(s) = val.as_str()
-        && let Ok(parsed) = serde_json::from_str::<Value>(s)
-    {
-        return extract_path_hint_from_value(&parsed);
-    }
     let obj = val.as_object()?;
     for key in [
         "cwd",
@@ -2369,11 +2394,6 @@ fn extract_path_hint_from_value(val: &Value) -> Option<PathBuf> {
 }
 
 fn extract_file_basename_from_value(val: &Value) -> Option<String> {
-    if let Some(s) = val.as_str()
-        && let Ok(parsed) = serde_json::from_str::<Value>(s)
-    {
-        return extract_file_basename_from_value(&parsed);
-    }
     let obj = val.as_object()?;
     for key in [
         "Path",
@@ -2493,11 +2513,45 @@ mod tests {
             redact_secrets("https://example.com/cb#access_token=oauthsecret&state=ok"),
             "https://example.com/cb#access_token=[redacted]&state=ok"
         );
+        assert_eq!(
+            redact_secrets("https://example.com/api?authorization=mysecret&page=1"),
+            "https://example.com/api?authorization=[redacted]&page=1"
+        );
+        assert_eq!(
+            redact_secrets("https://example.com/api?Proxy-Authorization=mysecret"),
+            "https://example.com/api?Proxy-Authorization=[redacted]"
+        );
+
+        // Non-sensitive `key=val` / `key:val` prefixes carrying a known secret token in `rhs`.
+        assert_eq!(
+            redact_secrets("env:eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig"),
+            "env:[redacted]"
+        );
+        assert_eq!(
+            redact_secrets("foo=sk-1234567890abcdef"),
+            "foo=[redacted]"
+        );
+        assert_eq!(
+            redact_secrets("bar:ghp_1234567890abcdef"),
+            "bar:[redacted]"
+        );
+        assert_eq!(
+            redact_secrets("cfg:prod:sk-1234567890abcdef"),
+            "cfg:prod:[redacted]"
+        );
+        assert_eq!(
+            redact_secrets("foo=\"sk-1234567890abcdef\","),
+            "foo=[redacted]"
+        );
 
         // Non-sensitive prose and normal URLs remain intact.
         assert_eq!(
             redact_secrets("fix OAuth token refresh"),
             "fix OAuth token refresh"
+        );
+        assert_eq!(
+            redact_secrets("fix authorization flow"),
+            "fix authorization flow"
         );
         assert_eq!(
             redact_secrets("https://example.com/docs?tab=overview#intro"),
@@ -2639,5 +2693,50 @@ mod tests {
                 .as_deref(),
             Some("Sửa lỗi hiển thị café")
         );
+    }
+
+    #[test]
+    fn p7_classify_tool_call_decodes_codex_stringified_args_once_into_cow() {
+        // Codex stringified JSON object -> decoded once into Cow::Owned(Object)
+        let stringified = Value::String(
+            r#"{"command":"cargo test --lib","cwd":"/repo/poke","file_path":"/repo/poke/src/lib.rs"}"#
+                .to_string(),
+        );
+        assert!(matches!(
+            decode_tool_args(Some(&stringified)),
+            Some(Cow::Owned(Value::Object(_)))
+        ));
+
+        let (shell_act, shell_cwd) = classify_tool_call("shell", Some(&stringified), None);
+        assert_eq!(shell_act.category, ToolCategory::Testing);
+        assert_eq!(shell_act.target.as_deref(), Some("cargo test"));
+        assert_eq!(shell_cwd, Some(PathBuf::from("/repo/poke")));
+
+        let (edit_act, edit_cwd) = classify_tool_call("edit_file", Some(&stringified), None);
+        assert_eq!(edit_act.category, ToolCategory::Editing);
+        assert_eq!(edit_act.target.as_deref(), Some("lib.rs"));
+        assert_eq!(edit_cwd, Some(PathBuf::from("/repo/poke")));
+
+        // Already-parsed JSON object -> zero-copy Cow::Borrowed
+        let parsed_obj = serde_json::json!({"path": "/repo/src/main.rs"});
+        assert!(matches!(
+            decode_tool_args(Some(&parsed_obj)),
+            Some(Cow::Borrowed(Value::Object(_)))
+        ));
+        let (read_act, read_cwd) = classify_tool_call("read_file", Some(&parsed_obj), None);
+        assert_eq!(read_act.category, ToolCategory::Reading);
+        assert_eq!(read_act.target.as_deref(), Some("main.rs"));
+        assert_eq!(read_cwd, Some(PathBuf::from("/repo/src/main.rs")));
+
+        // Plain non-JSON string command -> zero-copy Cow::Borrowed
+        let plain_cmd = Value::String("git status".to_string());
+        assert!(matches!(
+            decode_tool_args(Some(&plain_cmd)),
+            Some(Cow::Borrowed(Value::String(_)))
+        ));
+        let (git_act, git_cwd) = classify_tool_call("bash", Some(&plain_cmd), None);
+        assert_eq!(git_act.category, ToolCategory::Git);
+        assert_eq!(git_act.target.as_deref(), Some("git status"));
+        assert_eq!(git_cwd, None);
     }
 }

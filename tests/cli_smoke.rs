@@ -354,16 +354,36 @@ fn wave1_cli_h38_help_passthrough_and_m34_flags_and_json_ack() {
         )
     };
 
+    let claude_stub_str = claude_stub.display().to_string();
+    let run_stub_str = run_stub.display().to_string();
+
     let mut cfg = AppConfig::default();
     cfg.hud.use_floating_pet = false;
+    #[cfg(unix)]
+    cfg.cli_bins.insert("claude".to_string(), claude_stub_str);
+    #[cfg(windows)]
     cfg.cli_bins
-        .insert("claude".to_string(), claude_stub.display().to_string());
+        .insert("claude".to_string(), "cmd.exe".to_string());
     cfg.save(&paths).unwrap();
 
     // 5. H38: `poke claude --help --cli --tui` passes flags verbatim to wrapped stub
+    // On Windows, `portable-pty` invokes `CreateProcessW` directly, so `.cmd` stubs run via `cmd.exe /D /C call`.
+    #[cfg(unix)]
+    let claude_argv = ["claude", "--help", "--cli", "--tui"];
+    #[cfg(windows)]
+    let claude_argv = [
+        "claude",
+        "/D",
+        "/C",
+        "call",
+        claude_stub_str.as_str(),
+        "--help",
+        "--cli",
+        "--tui",
+    ];
     let (claude_code, claude_pty_out) = spawn_poke_in_pty(
         poke_bin,
-        &["claude", "--help", "--cli", "--tui"],
+        &claude_argv,
         &cfg_dir,
         &data_dir,
         tmp.path(),
@@ -384,10 +404,24 @@ fn wave1_cli_h38_help_passthrough_and_m34_flags_and_json_ack() {
     );
 
     // 6. H38: `poke run -- <stub> --help --cli --tui` passes flags verbatim to wrapped command
-    let run_stub_str = run_stub.display().to_string();
+    #[cfg(unix)]
+    let run_argv = ["run", "--", run_stub_str.as_str(), "--help", "--cli", "--tui"];
+    #[cfg(windows)]
+    let run_argv = [
+        "run",
+        "--",
+        "cmd.exe",
+        "/D",
+        "/C",
+        "call",
+        run_stub_str.as_str(),
+        "--help",
+        "--cli",
+        "--tui",
+    ];
     let (run_code, run_pty_out) = spawn_poke_in_pty(
         poke_bin,
-        &["run", "--", &run_stub_str, "--help", "--cli", "--tui"],
+        &run_argv,
         &cfg_dir,
         &data_dir,
         tmp.path(),

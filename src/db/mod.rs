@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
+const CURRENT_SCHEMA_VERSION: &str = "3";
 
 pub struct Store {
     conn: Connection,
@@ -33,9 +34,16 @@ impl Store {
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite database at {}", path.display()))?;
         conn.busy_timeout(busy_timeout)?;
+        // Check journal_mode read-only first so already-WAL databases do not execute a
+        // mode-change pragma on every `Store::open`.
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap_or_default();
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        }
         conn.execute_batch(
             "
-            PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
             ",
@@ -46,7 +54,45 @@ impl Store {
         Ok(store)
     }
 
+    fn is_schema_current(&self) -> Result<bool> {
+        let mut stmt = match self.conn.prepare(
+            "SELECT key, value FROM meta WHERE key IN ('schema_version', 'economy_v2_scaled')",
+        ) {
+            Ok(stmt) => stmt,
+            Err(rusqlite::Error::SqliteFailure(err, msg))
+                if err.extended_code == rusqlite::ffi::SQLITE_ERROR
+                    && msg
+                        .as_deref()
+                        .is_some_and(|m| m.contains("no such table")) =>
+            {
+                return Ok(false);
+            }
+            Err(err) => return Err(err.into()),
+        };
+
+        let mut schema_version: Option<String> = None;
+        let mut economy_v2_scaled: Option<String> = None;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            match k.as_str() {
+                "schema_version" => schema_version = Some(v),
+                "economy_v2_scaled" => economy_v2_scaled = Some(v),
+                _ => {}
+            }
+        }
+
+        Ok(schema_version.as_deref() == Some(CURRENT_SCHEMA_VERSION)
+            && economy_v2_scaled.as_deref() == Some("1"))
+    }
+
     fn migrate(&mut self, default_trainer_name: &str) -> Result<()> {
+        if self.is_schema_current()? {
+            return Ok(());
+        }
+
         self.conn.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS meta (
@@ -113,6 +159,9 @@ impl Store {
 
             CREATE INDEX IF NOT EXISTS idx_signal_dedup_lookup
                 ON signal_dedup (provider, kind, created_at_ms);
+
+            CREATE INDEX IF NOT EXISTS idx_signal_dedup_created_at
+                ON signal_dedup (created_at_ms);
             ",
         )?;
 
@@ -135,7 +184,6 @@ impl Store {
             )?;
         }
 
-        set_meta_if_absent(&tx, "schema_version", "2")?;
         set_meta_if_absent(&tx, "revision", "1")?;
         set_meta_if_absent(&tx, "trainer_name", default_trainer_name)?;
         set_meta_if_absent(&tx, "next_encounter_id", "2")?;
@@ -164,6 +212,7 @@ impl Store {
         set_meta_if_absent(&tx, "total_commits", "0")?;
         set_meta_if_absent(&tx, "total_exp_earned", "0")?;
         set_meta_if_absent(&tx, "milestone_counter", "0")?;
+        set_meta(&tx, "schema_version", CURRENT_SCHEMA_VERSION)?;
         tx.commit()?;
         Ok(())
     }
@@ -189,9 +238,37 @@ impl Store {
         Ok(res)
     }
 
+    /// Fast O(1) lookup of the active partner's National Dex species ID without loading
+    /// the PC box or full trainer snapshot (PK lookup on `active_pokemon_id` with
+    /// `ORDER BY id ASC LIMIT 1` fallback matching `load_snapshot`).
+    pub fn active_partner_species_id(&self) -> Result<Option<u16>> {
+        self.read_tx(|tx| {
+            if let Some(aid) =
+                get_meta(tx, "active_pokemon_id")?.and_then(|s| s.parse::<i64>().ok())
+                && let Some(species_id) = tx
+                    .query_row(
+                        "SELECT species_id FROM pokemon WHERE id = ?1",
+                        params![aid],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+            {
+                return Ok(Some(species_id as u16));
+            }
+            let fallback = tx
+                .query_row(
+                    "SELECT species_id FROM pokemon ORDER BY id ASC LIMIT 1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?;
+            Ok(fallback.map(|id| id as u16))
+        })
+    }
+
     /// Fast O(1) check whether any active partner/Pokemon exists without loading the PC box.
     pub fn has_active_partner(&self) -> Result<bool> {
-        self.read_tx(|tx| Ok(load_active_partner_tx(tx)?.is_some()))
+        Ok(self.active_partner_species_id()?.is_some())
     }
 
     /// Lightweight projection for `poke status`: reads only profile meta, the single active
@@ -624,4 +701,209 @@ fn parse_u64(map: &BTreeMap<String, String>, key: &str, default: u64) -> u64 {
     map.get(key)
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn p4_fast_path_skips_write_lock_on_current_v3_db_and_upgrades_v2_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("save.db");
+
+        // 1. Fresh DB migrates cleanly to schema_version = "3" + economy_v2_scaled = "1"
+        {
+            let store = Store::open(&db_path, "Red").unwrap();
+            let ver = store.read_tx(|tx| get_meta(tx, "schema_version")).unwrap();
+            let scaled = store
+                .read_tx(|tx| get_meta(tx, "economy_v2_scaled"))
+                .unwrap();
+            assert_eq!(ver.as_deref(), Some("3"));
+            assert_eq!(scaled.as_deref(), Some("1"));
+        }
+
+        // 2. Observer connection records `PRAGMA data_version` before reopening.
+        let observer = Connection::open(&db_path).unwrap();
+        let dv_before: i64 = observer
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+
+        // 3. Hold an exclusive `BEGIN IMMEDIATE` write lock on another connection while calling
+        //    `Store::open_with_busy_timeout(..., Duration::ZERO)`. If `Store::open` attempted
+        //    any DDL or `BEGIN IMMEDIATE`, it would immediately fail with SQLITE_BUSY!
+        let mut locker = Connection::open(&db_path).unwrap();
+        let lock_tx = locker
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+
+        let fast_store = Store::open_with_busy_timeout(&db_path, "Red", Duration::ZERO)
+            .expect("P4 fast-path Store::open must not acquire a write lock on current v3 DB");
+        assert_eq!(fast_store.revision().unwrap(), 1);
+        drop(fast_store);
+
+        lock_tx.rollback().unwrap();
+        drop(locker);
+
+        let dv_after: i64 = observer
+            .query_row("PRAGMA data_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            dv_before, dv_after,
+            "P4 fast-path must not write to the database on already-current v3 DB"
+        );
+        drop(observer);
+
+        // 4. Simulate an existing v2 DB (schema_version = "2", missing idx_signal_dedup_created_at)
+        //    and verify `Store::open` upgrades it cleanly to v3 without re-scaling pokecoins.
+        {
+            let raw = Connection::open(&db_path).unwrap();
+            raw.execute_batch(
+                "
+                DROP INDEX IF EXISTS idx_signal_dedup_created_at;
+                UPDATE meta SET value = '2' WHERE key = 'schema_version';
+                UPDATE meta SET value = '3500' WHERE key = 'pokecoins';
+                ",
+            )
+            .unwrap();
+        }
+        let upgraded = Store::open(&db_path, "Red").unwrap();
+        let ver = upgraded
+            .read_tx(|tx| get_meta(tx, "schema_version"))
+            .unwrap();
+        let coins = upgraded.load_profile().unwrap().pokecoins;
+        assert_eq!(ver.as_deref(), Some("3"));
+        assert_eq!(
+            coins, 3500,
+            "v2 -> v3 upgrade must preserve already-scaled pokecoins"
+        );
+        let plan = upgraded
+            .explain_query_plan("DELETE FROM signal_dedup WHERE created_at_ms < 100")
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("idx_signal_dedup_created_at")),
+            "expected upgraded v2 DB to use idx_signal_dedup_created_at, got plan: {plan:?}"
+        );
+    }
+
+    #[test]
+    fn p5_signal_dedup_prune_query_uses_created_at_index() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("dedup.db");
+        let store = Store::open(&db_path, "Red").unwrap();
+
+        let delete_plan = store
+            .explain_query_plan("DELETE FROM signal_dedup WHERE created_at_ms < 100")
+            .unwrap();
+        assert!(
+            delete_plan
+                .iter()
+                .any(|line| line.contains("idx_signal_dedup_created_at")),
+            "expected DELETE prune to use idx_signal_dedup_created_at, got: {delete_plan:?}"
+        );
+
+        let lookup_plan = store
+            .explain_query_plan(
+                "SELECT session_key FROM signal_dedup
+                 WHERE provider = 'claude' AND kind = 'turn' AND created_at_ms >= 100",
+            )
+            .unwrap();
+        assert!(
+            lookup_plan
+                .iter()
+                .any(|line| line.contains("idx_signal_dedup_lookup")),
+            "expected provider+kind+created_at_ms lookup to keep using idx_signal_dedup_lookup, got: {lookup_plan:?}"
+        );
+    }
+
+    #[test]
+    fn p6_active_partner_species_id_matches_load_snapshot_across_states() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("partner.db");
+        let mut store = Store::open(&db_path, "Red").unwrap();
+
+        // Empty box -> None
+        assert_eq!(store.active_partner_species_id().unwrap(), None);
+        assert!(!store.has_active_partner().unwrap());
+
+        // Insert two Pokemon without setting active_pokemon_id -> falls back to first row
+        let (first_id, second_id) = store
+            .transact(|tx| {
+                tx.execute(
+                    "INSERT INTO pokemon (species_id, nickname, level, exp, is_shiny, friendship, everstone, caught_at, caught_via)
+                     VALUES (4, NULL, 5, 125, 0, 20, 0, '2026-01-01T00:00:00Z', 'starter')",
+                    [],
+                )?;
+                let id1 = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO pokemon (species_id, nickname, level, exp, is_shiny, friendship, everstone, caught_at, caught_via)
+                     VALUES (25, NULL, 8, 512, 0, 30, 0, '2026-01-02T00:00:00Z', 'wild')",
+                    [],
+                )?;
+                let id2 = tx.last_insert_rowid();
+                Ok((id1, id2))
+            })
+            .unwrap();
+
+        assert_eq!(store.active_partner_species_id().unwrap(), Some(4));
+        assert_eq!(
+            store
+                .load_snapshot()
+                .unwrap()
+                .active_partner
+                .map(|p| p.species_id),
+            Some(4)
+        );
+        assert!(store.has_active_partner().unwrap());
+
+        // Explicit active_pokemon_id -> PK lookup returns second Pokemon's species_id
+        store
+            .transact(|tx| set_meta(tx, "active_pokemon_id", &second_id.to_string()))
+            .unwrap();
+        assert_eq!(store.active_partner_species_id().unwrap(), Some(25));
+        assert_eq!(
+            store
+                .load_snapshot()
+                .unwrap()
+                .active_partner
+                .map(|p| p.species_id),
+            Some(25)
+        );
+
+        // Stale / nonexistent active_pokemon_id -> falls back to first row (matching load_snapshot)
+        store
+            .transact(|tx| set_meta(tx, "active_pokemon_id", &(second_id + 999).to_string()))
+            .unwrap();
+        assert_eq!(store.active_partner_species_id().unwrap(), Some(4));
+        assert_eq!(
+            store
+                .load_snapshot()
+                .unwrap()
+                .active_partner
+                .map(|p| p.species_id),
+            Some(4)
+        );
+
+        // Malformed active_pokemon_id -> falls back to first row (matching load_snapshot)
+        store
+            .transact(|tx| set_meta(tx, "active_pokemon_id", "not-a-number"))
+            .unwrap();
+        assert_eq!(store.active_partner_species_id().unwrap(), Some(4));
+        assert_eq!(
+            store
+                .load_snapshot()
+                .unwrap()
+                .active_partner
+                .map(|p| p.species_id),
+            Some(4)
+        );
+
+        // Explicitly pointing back to first_id returns 4
+        store
+            .transact(|tx| set_meta(tx, "active_pokemon_id", &first_id.to_string()))
+            .unwrap();
+        assert_eq!(store.active_partner_species_id().unwrap(), Some(4));
+    }
 }

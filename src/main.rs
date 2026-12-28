@@ -172,10 +172,16 @@ fn run() -> Result<i32> {
         _ => {}
     }
 
-    let mut pokedex = Pokedex::load(&config.gameplay.enabled_generations)?;
     let mut store = Store::open(&paths.db_file, &config.trainer_name)?;
 
+    // Activity log inspection does not require loading the 1,025-species Pokedex.
+    if let Some(Command::Log { limit }) = &cli.command {
+        print_activity_log(&store, *limit)?;
+        return Ok(0);
+    }
+
     // Reset Everything (`poke reset [--all] [--yes] [--cli]`)
+    // Avoids loading Pokedex when resetting without `--cli`.
     if let Some(Command::Reset {
         all,
         yes,
@@ -212,14 +218,12 @@ fn run() -> Result<i32> {
         return Ok(0);
     }
 
+    let mut pokedex = Pokedex::load(&config.gameplay.enabled_generations)?;
+
     // Non-interactive inspection commands
     match &cli.command {
         Some(Command::Status) => {
             print_status(&mut store, &pokedex, &paths)?;
-            return Ok(0);
-        }
-        Some(Command::Log { limit }) => {
-            print_activity_log(&store, *limit)?;
             return Ok(0);
         }
         Some(Command::Card) => {
@@ -363,6 +367,19 @@ fn run() -> Result<i32> {
     Ok(0)
 }
 
+fn active_partner_primary_type(
+    paths: &AppPaths,
+    config: &AppConfig,
+) -> Option<poke_core::data::species::PokemonType> {
+    if !paths.db_file.exists() {
+        return None;
+    }
+    let species_id = Store::open(&paths.db_file, &config.trainer_name)
+        .ok()
+        .and_then(|s| s.active_partner_species_id().ok().flatten())?;
+    Pokedex::primary_type_for_species(species_id)
+}
+
 fn handle_hook_emit(
     provider: &str,
     event: &str,
@@ -372,32 +389,53 @@ fn handle_hook_emit(
 ) -> Result<()> {
     let paths = AppPaths::resolve()?;
     let config = AppConfig::load_or_create(&paths)?;
+    let stdin_payload = if event != "session-start" && payload.is_none() {
+        read_optional_hook_stdin()
+    } else {
+        None
+    };
+    handle_hook_emit_with_paths(
+        &paths,
+        &config,
+        provider,
+        event,
+        detail,
+        auto_launch,
+        payload,
+        stdin_payload.as_deref(),
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn handle_hook_emit_with_paths(
+    paths: &AppPaths,
+    config: &AppConfig,
+    provider: &str,
+    event: &str,
+    detail: Option<&str>,
+    auto_launch: bool,
+    payload: Option<&str>,
+    stdin_payload: Option<&str>,
+) -> Result<()> {
     if event == "session-start" {
         if auto_launch
             && config.connections.auto_launch_on_ai_session
             && !auto_launch_disabled_by_env()
         {
-            let _ = pet::launch_gui_detached_if_not_running(&paths);
+            let _ = pet::launch_gui_detached_if_not_running(paths);
         }
         return Ok(());
     }
 
-    let pokedex = Pokedex::load(&config.gameplay.enabled_generations)?;
-    let mut store = Store::open(&paths.db_file, &config.trainer_name)?;
-
-    let stdin_payload = if payload.is_none() {
-        read_optional_hook_stdin()
-    } else {
-        None
-    };
+    // Parse & resolve hook payload BEFORE opening SQLite or parsing the 1,025-species Pokedex
+    // so irrelevant/malformed hooks exit immediately with zero DB or JSON work.
     let cwd = std::env::current_dir().ok();
     let Some(sig) = poke_core::signals::hooks::resolve_hook_emit_with_context(
         provider,
         event,
         detail,
         payload,
-        stdin_payload.as_deref(),
+        stdin_payload,
         cwd.as_deref(),
         config.hud.custom_ticket_pattern.as_deref(),
     ) else {
@@ -413,19 +451,20 @@ fn handle_hook_emit(
         let should_launch = sig
             .session_key
             .as_deref()
-            .map(|sk| pet::record_auto_launch_session_if_new(&paths, sk))
+            .map(|sk| pet::record_auto_launch_session_if_new(paths, sk))
             .unwrap_or(true);
         if should_launch {
-            let _ = pet::launch_gui_detached_if_not_running(&paths);
+            let _ = pet::launch_gui_detached_if_not_running(paths);
         }
     }
 
     let now = Instant::now();
     let mut tracker = SessionTaskTracker::new(config.hud.custom_ticket_pattern.clone());
-    tracker.set_pinned_task(pet::load_pinned_task(&paths));
+    tracker.set_pinned_task(pet::load_pinned_task(paths));
 
     // Non-EXP prompt/snag hook events (including failed tool hooks whose resolved phase is
-    // `TaskPhase::HitSnag`) update ephemeral speech without inflating EXP.
+    // `TaskPhase::HitSnag`) update ephemeral speech without inflating EXP, using lightweight
+    // `active_partner_species_id` + single-species type lookup instead of full snapshot/Pokedex.
     if is_non_exp_hook_speech_event(event, &sig) {
         if config.hud.pet_speech
             && config.hud.task_aware_speech
@@ -433,12 +472,7 @@ fn handle_hook_emit(
         {
             let (task_ctx, should_speak) = tracker.observe(upd, now);
             if should_speak {
-                let ptype = store
-                    .load_snapshot()
-                    .ok()
-                    .and_then(|s| s.active_partner)
-                    .and_then(|p| pokedex.get(p.species_id))
-                    .map(|sp| sp.primary_type());
+                let ptype = active_partner_primary_type(paths, config);
                 let speech_ev = if upd.phase == TaskPhase::HitSnag {
                     TaskSpeechEvent::HitSnag { ctx: &task_ctx }
                 } else {
@@ -447,7 +481,7 @@ fn handle_hook_emit(
                 let (line, tone) = random_task_speech(speech_ev, ptype);
                 let display = tracker.active_display(now);
                 let _ = pet::write_cli_mood_with_task(
-                    &paths,
+                    paths,
                     provider,
                     CompanionMood::Thinking,
                     Some(line),
@@ -460,7 +494,9 @@ fn handle_hook_emit(
         return Ok(());
     }
 
-    let res = GameEngine::award_signal_event(&mut store, &pokedex, &config, &sig)?;
+    let mut store = Store::open(&paths.db_file, &config.trainer_name)?;
+    let pokedex = Pokedex::load(&config.gameplay.enabled_generations)?;
+    let res = GameEngine::award_signal_event(&mut store, &pokedex, config, &sig)?;
     if res.exp_gained > 0 {
         let ptype = res
             .partner_species_id
@@ -473,11 +509,11 @@ fn handle_hook_emit(
             task_ctx.as_ref(),
             ptype,
             &pokedex,
-            &config,
+            config,
         );
         let display = tracker.active_display(now);
         let _ = pet::write_cli_mood_with_task(
-            &paths,
+            paths,
             provider,
             mood,
             toast,
@@ -674,13 +710,7 @@ fn handle_task_command(
 
     // Notify running floating pet immediately if available
     if config.hud.pet_speech && config.hud.task_aware_speech {
-        let pokedex = Pokedex::load(&config.gameplay.enabled_generations).ok();
-        let ptype = Store::open(&paths.db_file, &config.trainer_name)
-            .ok()
-            .and_then(|s| s.load_snapshot().ok())
-            .and_then(|snap| snap.active_partner)
-            .and_then(|p| pokedex.as_ref().and_then(|dex| dex.get(p.species_id)))
-            .map(|sp| sp.primary_type());
+        let ptype = active_partner_primary_type(paths, config);
         let now = Instant::now();
         let mut tracker = SessionTaskTracker::new(config.hud.custom_ticket_pattern.clone());
         tracker.set_pinned_task(Some(pin.clone()));
@@ -859,5 +889,87 @@ mod tests {
             Some(TaskPhase::Doing)
         );
         assert!(!is_non_exp_hook_speech_event("tool", &ok_sig));
+    }
+
+    #[test]
+    fn p6_irrelevant_hook_payload_exits_before_opening_db() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let paths = AppPaths {
+            config_dir: root.join("cfg"),
+            config_file: root.join("cfg").join("config.toml"),
+            data_dir: root.join("data"),
+            db_file: root.join("data").join("save.db"),
+            packs_dir: root.join("data").join("packs"),
+            runtime_dir: root.join("data").join("runtime"),
+        };
+        let cfg = AppConfig::default();
+
+        // Irrelevant Codex notify payload returns Ok(()) without touching or creating save.db.
+        handle_hook_emit_with_paths(
+            &paths,
+            &cfg,
+            "codex",
+            "turn",
+            None,
+            false,
+            Some(r#"{"type":"approval-requested"}"#),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !paths.db_file.exists(),
+            "irrelevant hook payload must return before opening SQLite"
+        );
+
+        // Malformed Codex JSON payload also exits before opening SQLite.
+        handle_hook_emit_with_paths(
+            &paths,
+            &cfg,
+            "codex",
+            "turn",
+            None,
+            false,
+            Some("{not-valid-json"),
+            None,
+        )
+        .unwrap();
+        assert!(
+            !paths.db_file.exists(),
+            "malformed hook payload must return before opening SQLite"
+        );
+    }
+
+    #[test]
+    fn p6_active_partner_primary_type_skips_missing_db_and_reads_existing_partner() {
+        use poke_core::data::species::PokemonType;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let paths = AppPaths {
+            config_dir: root.join("cfg"),
+            config_file: root.join("cfg").join("config.toml"),
+            data_dir: root.join("data"),
+            db_file: root.join("data").join("save.db"),
+            packs_dir: root.join("data").join("packs"),
+            runtime_dir: root.join("data").join("runtime"),
+        };
+        let cfg = AppConfig::default();
+
+        // Missing DB file -> returns None without creating save.db
+        assert_eq!(active_partner_primary_type(&paths, &cfg), None);
+        assert!(!paths.db_file.exists());
+
+        // Populated DB with Charmander (#4) -> returns Some(Fire) via active_partner_species_id
+        paths.ensure_dirs().unwrap();
+        let dex = Pokedex::load(&[1]).unwrap();
+        let mut store = Store::open(&paths.db_file, &cfg.trainer_name).unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 4, None, 99999).unwrap();
+        drop(store);
+
+        assert_eq!(
+            active_partner_primary_type(&paths, &cfg),
+            Some(PokemonType::Fire)
+        );
     }
 }

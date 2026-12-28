@@ -24,6 +24,27 @@ pub enum HubTab {
     Settings,
 }
 
+type FilteredSpeciesCache = (String, Option<u8>, Vec<u8>, Vec<u16>);
+
+fn species_matches_hub_query(s: &crate::data::species::Species, q: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    if s.name.to_ascii_lowercase().contains(q)
+        || s.types
+            .iter()
+            .any(|t| t.label().to_ascii_lowercase().contains(q))
+    {
+        return true;
+    }
+    if q.bytes().any(|b| b.is_ascii_digit() || b == b'#') {
+        return format!("#{:04}", s.id).contains(q)
+            || format!("#{:03}", s.id).contains(q)
+            || s.id.to_string() == q;
+    }
+    false
+}
+
 pub struct HubState {
     pub active_tab: HubTab,
     pub starter_query: String,
@@ -42,6 +63,13 @@ pub struct HubState {
     pub reset_modal_open: bool,
     pub reset_full_factory: bool,
     pub status_banner: Option<String>,
+    starter_filtered_cache: FilteredSpeciesCache,
+    dex_filtered_cache: FilteredSpeciesCache,
+    dex_counts_cache: Option<(i64, usize, (usize, usize, usize))>,
+    #[cfg(test)]
+    starter_filter_recomputes: usize,
+    #[cfg(test)]
+    dex_filter_recomputes: usize,
 }
 
 impl HubState {
@@ -73,6 +101,13 @@ impl HubState {
             reset_modal_open: false,
             reset_full_factory: false,
             status_banner: None,
+            starter_filtered_cache: (String::new(), None, Vec::new(), Vec::new()),
+            dex_filtered_cache: (String::new(), None, Vec::new(), Vec::new()),
+            dex_counts_cache: None,
+            #[cfg(test)]
+            starter_filter_recomputes: 0,
+            #[cfg(test)]
+            dex_filter_recomputes: 0,
         }
     }
 }
@@ -110,6 +145,103 @@ impl HubState {
         {
             self.dex_gen_filter = None;
         }
+    }
+
+    pub fn sync_dex_counts(
+        &mut self,
+        revision: i64,
+        pokedex_len: usize,
+        counts: (usize, usize, usize),
+    ) {
+        self.dex_counts_cache = Some((revision, pokedex_len, counts));
+    }
+
+    pub fn dex_counts(&mut self, snapshot: &TrainerSnapshot) -> (usize, usize, usize) {
+        let rev = snapshot.profile.revision;
+        let len = snapshot.pokedex.len();
+        if let Some((c_rev, c_len, counts)) = self.dex_counts_cache
+            && c_rev == rev
+            && c_len == len
+        {
+            return counts;
+        }
+        let counts = (
+            snapshot.caught_species_count(),
+            snapshot.seen_species_count(),
+            snapshot.shiny_species_count(),
+        );
+        self.dex_counts_cache = Some((rev, len, counts));
+        counts
+    }
+
+    pub fn starter_filtered_ids(
+        &mut self,
+        pokedex: &Pokedex,
+        enabled_generations: &[u8],
+    ) -> &[u16] {
+        let q_norm = self.starter_query.trim();
+        let cache_hit = !self.starter_filtered_cache.2.is_empty()
+            && self.starter_filtered_cache.0 == q_norm
+            && self.starter_filtered_cache.1 == self.starter_gen_filter
+            && self.starter_filtered_cache.2.as_slice() == enabled_generations;
+        if !cache_hit {
+            let q = q_norm.to_ascii_lowercase();
+            let gen_filter = self.starter_gen_filter;
+            let ids: Vec<u16> = pokedex
+                .starter_choices()
+                .into_iter()
+                .filter(|s| {
+                    gen_filter.is_none_or(|g| s.generation == g) && species_matches_hub_query(s, &q)
+                })
+                .map(|s| s.id)
+                .collect();
+            self.starter_filtered_cache.0.clear();
+            self.starter_filtered_cache.0.push_str(q_norm);
+            self.starter_filtered_cache.1 = gen_filter;
+            self.starter_filtered_cache.2.clear();
+            self.starter_filtered_cache
+                .2
+                .extend_from_slice(enabled_generations);
+            self.starter_filtered_cache.3 = ids;
+            #[cfg(test)]
+            {
+                self.starter_filter_recomputes += 1;
+            }
+        }
+        &self.starter_filtered_cache.3
+    }
+
+    pub fn dex_filtered_ids(&mut self, pokedex: &Pokedex, enabled_generations: &[u8]) -> &[u16] {
+        let q_norm = self.dex_query.trim();
+        let cache_hit = !self.dex_filtered_cache.2.is_empty()
+            && self.dex_filtered_cache.0 == q_norm
+            && self.dex_filtered_cache.1 == self.dex_gen_filter
+            && self.dex_filtered_cache.2.as_slice() == enabled_generations;
+        if !cache_hit {
+            let q = q_norm.to_ascii_lowercase();
+            let gen_filter = self.dex_gen_filter;
+            let ids: Vec<u16> = pokedex
+                .all()
+                .into_iter()
+                .filter(|s| {
+                    gen_filter.is_none_or(|g| s.generation == g) && species_matches_hub_query(s, &q)
+                })
+                .map(|s| s.id)
+                .collect();
+            self.dex_filtered_cache.0.clear();
+            self.dex_filtered_cache.0.push_str(q_norm);
+            self.dex_filtered_cache.1 = gen_filter;
+            self.dex_filtered_cache.2.clear();
+            self.dex_filtered_cache
+                .2
+                .extend_from_slice(enabled_generations);
+            self.dex_filtered_cache.3 = ids;
+            #[cfg(test)]
+            {
+                self.dex_filter_recomputes += 1;
+            }
+        }
+        &self.dex_filtered_cache.3
     }
 }
 
@@ -174,6 +306,7 @@ pub fn render_trainer_hub_viewport(
                         );
                         ui.separator();
                         let p = &snapshot.profile;
+                        let (caught_count, _, _) = hub.dex_counts(snapshot);
                         ui.label(
                             RichText::new(format!(
                                 "Trainer {}   •   {}   •   Streak {}d ({:.2}x)   •   Dex {}/{}",
@@ -181,7 +314,7 @@ pub fn render_trainer_hub_viewport(
                                 format_price(p.pokecoins),
                                 p.streak_days,
                                 streak_multiplier(p.streak_days),
-                                snapshot.caught_species_count(),
+                                caught_count,
                                 pokedex.count()
                             ))
                             .size(12.5)
@@ -434,29 +567,17 @@ fn render_starter_tab(
 ) {
     hub.sanitize_gen_filters(&config.gameplay.enabled_generations);
 
-    let starters = pokedex.starter_choices();
-    let q = hub.starter_query.trim().to_ascii_lowercase();
-    let filtered: Vec<_> = starters
-        .iter()
-        .filter(|s| {
-            hub.starter_gen_filter.is_none_or(|g| s.generation == g)
-                && (q.is_empty()
-                    || s.name.to_ascii_lowercase().contains(&q)
-                    || format!("#{:04}", s.id).contains(&q)
-                    || format!("#{:03}", s.id).contains(&q)
-                    || s.id.to_string() == q
-                    || s.types
-                        .iter()
-                        .any(|t| t.label().to_ascii_lowercase().contains(&q)))
-        })
-        .copied()
-        .collect();
-
-    if !filtered.iter().any(|s| s.id == hub.starter_selected_id)
-        && let Some(first) = filtered.first()
-    {
-        hub.starter_selected_id = first.id;
-    }
+    let filtered_len = {
+        let cur_selected = hub.starter_selected_id;
+        let ids = hub.starter_filtered_ids(pokedex, &config.gameplay.enabled_generations);
+        let first_id = ids.first().copied();
+        let has_selected = ids.contains(&cur_selected);
+        let len = ids.len();
+        if !has_selected && let Some(first) = first_id {
+            hub.starter_selected_id = first;
+        }
+        len
+    };
 
     let has_partner = snapshot.active_partner.is_some();
 
@@ -492,7 +613,7 @@ fn render_starter_tab(
         }
         ui.add_space(6.0);
         ui.label(
-            RichText::new(format!("{} available", filtered.len()))
+            RichText::new(format!("{filtered_len} available"))
                 .size(11.5)
                 .color(Color32::from_rgb(160, 176, 206)),
         );
@@ -510,9 +631,20 @@ fn render_starter_tab(
         });
         cols[0].add_space(8.0);
 
+        // Refresh cache after inline filter edits (O(1) hit when unchanged)
+        let _ = hub.starter_filtered_ids(pokedex, &config.gameplay.enabled_generations);
+        if !hub.starter_filtered_cache.3.contains(&hub.starter_selected_id)
+            && let Some(&first) = hub.starter_filtered_cache.3.first()
+        {
+            hub.starter_selected_id = first;
+        }
+
+        let cached_ids = &hub.starter_filtered_cache.3;
+        let selected_id = &mut hub.starter_selected_id;
+
         let gap = 8.0;
         let (cols_n, cell_w) = responsive_grid_metrics(cols[0].available_width(), 96.0, gap, 2, 5);
-        let num_rows = filtered.len().div_ceil(cols_n);
+        let num_rows = cached_ids.len().div_ceil(cols_n);
         let row_h = 104.0;
         let row_w = cols_n as f32 * cell_w + (cols_n.saturating_sub(1) as f32) * gap;
 
@@ -525,14 +657,17 @@ fn render_starter_tab(
             |ui, row_range| {
                 for row_idx in row_range {
                     let start = row_idx * cols_n;
-                    let end = (start + cols_n).min(filtered.len());
+                    let end = (start + cols_n).min(cached_ids.len());
                     ui.allocate_ui_with_layout(
                         Vec2::new(row_w, row_h),
                         egui::Layout::left_to_right(egui::Align::Min),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = gap;
-                            for sp in &filtered[start..end] {
-                                let selected = sp.id == hub.starter_selected_id;
+                            for &sp_id in &cached_ids[start..end] {
+                                let Some(sp) = pokedex.get(sp_id) else {
+                                    continue;
+                                };
+                                let selected = sp.id == *selected_id;
                                 let is_featured = sp.is_featured_starter();
                                 let fill = if selected {
                                     Color32::from_rgb(46, 56, 84)
@@ -568,7 +703,7 @@ fn render_starter_tab(
                                 )
                                 .clicked()
                                 {
-                                    hub.starter_selected_id = sp.id;
+                                    *selected_id = sp.id;
                                 }
                             }
                         },
@@ -1016,6 +1151,7 @@ fn render_pokedex_tab(
     elapsed_ms: u64,
 ) {
     hub.sanitize_gen_filters(&config.gameplay.enabled_generations);
+    let (caught_count, seen_count, shiny_count) = hub.dex_counts(snapshot);
 
     ui.horizontal_wrapped(|ui| {
         ui.label("Search:");
@@ -1041,11 +1177,8 @@ fn render_pokedex_tab(
         ui.add_space(8.0);
         ui.label(
             RichText::new(format!(
-                "Caught {}/{}  •  Seen {}  •  ★ Shiny {}",
-                snapshot.caught_species_count(),
+                "Caught {caught_count}/{}  •  Seen {seen_count}  •  ★ Shiny {shiny_count}",
                 pokedex.count(),
-                snapshot.seen_species_count(),
-                snapshot.shiny_species_count()
             ))
             .size(12.0)
             .color(Color32::from_rgb(200, 214, 236)),
@@ -1053,33 +1186,20 @@ fn render_pokedex_tab(
     });
     ui.add_space(8.0);
 
-    let q = hub.dex_query.trim().to_ascii_lowercase();
-    let filtered: Vec<_> = pokedex
-        .all()
-        .into_iter()
-        .filter(|s| {
-            hub.dex_gen_filter.is_none_or(|g| s.generation == g)
-                && (q.is_empty()
-                    || s.name.to_ascii_lowercase().contains(&q)
-                    || format!("#{:04}", s.id).contains(&q)
-                    || format!("#{:03}", s.id).contains(&q)
-                    || s.id.to_string() == q
-                    || s.types
-                        .iter()
-                        .any(|t| t.label().to_ascii_lowercase().contains(&q)))
-        })
-        .collect();
-
-    if !filtered.iter().any(|s| s.id == hub.dex_selected_id)
-        && let Some(first) = filtered.first()
+    let _ = hub.dex_filtered_ids(pokedex, &config.gameplay.enabled_generations);
+    if !hub.dex_filtered_cache.3.contains(&hub.dex_selected_id)
+        && let Some(&first) = hub.dex_filtered_cache.3.first()
     {
-        hub.dex_selected_id = first.id;
+        hub.dex_selected_id = first;
     }
 
     ui.columns(2, |cols| {
+        let cached_ids = &hub.dex_filtered_cache.3;
+        let selected_id = &mut hub.dex_selected_id;
+
         let gap = 8.0;
         let (cols_n, cell_w) = responsive_grid_metrics(cols[0].available_width(), 92.0, gap, 2, 5);
-        let num_rows = filtered.len().div_ceil(cols_n);
+        let num_rows = cached_ids.len().div_ceil(cols_n);
         let row_h = 104.0;
         let row_w = cols_n as f32 * cell_w + (cols_n.saturating_sub(1) as f32) * gap;
 
@@ -1092,18 +1212,21 @@ fn render_pokedex_tab(
             |ui, row_range| {
                 for row_idx in row_range {
                     let start = row_idx * cols_n;
-                    let end = (start + cols_n).min(filtered.len());
+                    let end = (start + cols_n).min(cached_ids.len());
                     ui.allocate_ui_with_layout(
                         Vec2::new(row_w, row_h),
                         egui::Layout::left_to_right(egui::Align::Min),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = gap;
-                            for sp in &filtered[start..end] {
+                            for &sp_id in &cached_ids[start..end] {
+                                let Some(sp) = pokedex.get(sp_id) else {
+                                    continue;
+                                };
                                 let entry = snapshot.pokedex.get(&sp.id);
                                 let seen = entry.is_some_and(|e| e.seen);
                                 let caught = entry.is_some_and(|e| e.caught);
                                 let shiny = entry.is_some_and(|e| e.shiny_caught);
-                                let sel = sp.id == hub.dex_selected_id;
+                                let sel = sp.id == *selected_id;
 
                                 let fill = if sel {
                                     Color32::from_rgb(46, 56, 84)
@@ -1152,7 +1275,7 @@ fn render_pokedex_tab(
                                 )
                                 .clicked()
                                 {
-                                    hub.dex_selected_id = sp.id;
+                                    *selected_id = sp.id;
                                 }
                             }
                         },
@@ -2417,5 +2540,69 @@ mod tests {
         assert!(ensure_hub_visuals(&ctx));
         assert_eq!(ctx.style().visuals.panel_fill, HUB_PANEL_FILL);
         assert!(!ensure_hub_visuals(&ctx));
+    }
+
+    #[test]
+    fn hub_filtered_species_caches_hit_when_unchanged_and_invalidate_on_changes() {
+        let mut dex = Pokedex::load(&[1, 2]).unwrap();
+        let mut hub = HubState::new("Ash", false, None, None);
+
+        // Starter cache: first call computes once, repeat call hits cache
+        let s1_len = hub.starter_filtered_ids(&dex, &[1, 2]).len();
+        let s1_ptr = hub.starter_filtered_cache.3.as_ptr();
+        assert!(s1_len > 0);
+        assert_eq!(hub.starter_filter_recomputes, 1);
+
+        let s2_len = hub.starter_filtered_ids(&dex, &[1, 2]).len();
+        assert_eq!(s2_len, s1_len);
+        assert_eq!(hub.starter_filtered_cache.3.as_ptr(), s1_ptr);
+        assert_eq!(hub.starter_filter_recomputes, 1);
+
+        // Query change invalidates starter cache
+        hub.starter_query = "fire".to_string();
+        let s_fire = hub.starter_filtered_ids(&dex, &[1, 2]).len();
+        assert!(s_fire > 0 && s_fire < s1_len);
+        assert_eq!(hub.starter_filter_recomputes, 2);
+
+        // Gen filter change invalidates starter cache
+        hub.starter_gen_filter = Some(1);
+        let s_fire_g1 = hub.starter_filtered_ids(&dex, &[1, 2]).len();
+        assert!(s_fire_g1 > 0 && s_fire_g1 < s_fire);
+        assert_eq!(hub.starter_filter_recomputes, 3);
+
+        // Enabled generations change invalidates starter cache (note: disabling Gen 2
+        // restores Gen 1 Magmar as a first-stage starter since Gen 2 pre-evo Magby is disabled)
+        hub.starter_gen_filter = None;
+        dex.set_enabled_generations(&[1]);
+        let s_fire_only_g1 = hub.starter_filtered_ids(&dex, &[1]).len();
+        assert!(s_fire_only_g1 >= s_fire_g1);
+        assert_eq!(hub.starter_filter_recomputes, 4);
+
+        // Dex cache: first call computes once, repeat call hits cache
+        dex.set_enabled_generations(&[1, 2]);
+        let d1_len = hub.dex_filtered_ids(&dex, &[1, 2]).len();
+        let d1_ptr = hub.dex_filtered_cache.3.as_ptr();
+        assert_eq!(d1_len, dex.count());
+        assert_eq!(hub.dex_filter_recomputes, 1);
+
+        assert_eq!(hub.dex_filtered_ids(&dex, &[1, 2]).len(), d1_len);
+        assert_eq!(hub.dex_filtered_cache.3.as_ptr(), d1_ptr);
+        assert_eq!(hub.dex_filter_recomputes, 1);
+
+        // Query, gen_filter, and enabled_generations each invalidate dex cache
+        hub.dex_query = "#0025".to_string();
+        assert_eq!(hub.dex_filtered_ids(&dex, &[1, 2]), &[25]);
+        assert_eq!(hub.dex_filter_recomputes, 2);
+
+        hub.dex_query.clear();
+        hub.dex_gen_filter = Some(2);
+        let d_g2 = hub.dex_filtered_ids(&dex, &[1, 2]).len();
+        assert!(d_g2 > 0 && d_g2 < d1_len);
+        assert_eq!(hub.dex_filter_recomputes, 3);
+
+        hub.dex_gen_filter = None;
+        dex.set_enabled_generations(&[1]);
+        assert_eq!(hub.dex_filtered_ids(&dex, &[1]).len(), dex.count());
+        assert_eq!(hub.dex_filter_recomputes, 4);
     }
 }

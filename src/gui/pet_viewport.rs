@@ -5,7 +5,7 @@ use crate::db::models::TrainerSnapshot;
 use crate::game::encounter::{
     CatchOutcome, format_countdown, wild_remaining_secs,
 };
-use crate::game::evolution::all_ready_evolutions;
+use crate::game::evolution::PendingEvolution;
 use crate::game::shop::{QUICK_BUY_KEYS, find_shop_item, format_price};
 use crate::game::{exp_progress_in_level, streak_multiplier};
 use crate::gui::ceremony::draw_sparkle_star;
@@ -422,6 +422,8 @@ pub struct PetRenderCtx<'a> {
     pub sprites: &'a SpriteBank,
     pub config: &'a AppConfig,
     pub paths: &'a AppPaths,
+    pub ready_evos: &'a [PendingEvolution],
+    pub caught_species_count: usize,
     pub mood: CompanionMood,
     pub active_app: Option<&'a str>,
     pub active_task: Option<&'a ActiveTaskDisplay>,
@@ -502,8 +504,7 @@ pub fn render_floating_pet(
                 return;
             };
 
-            let ready_evos =
-                all_ready_evolutions(partner, rctx.pokedex, &rctx.snapshot.inventory);
+            let ready_evos = rctx.ready_evos;
 
             // 1. Legends Z-A glowing `↑ Evolve` pill at top (speech bubbles float in dedicated viewport above)
             let top_y = full.top() + 18.0;
@@ -812,9 +813,7 @@ pub fn render_context_menu_viewport(
     }
 
     let partner = rctx.snapshot.active_partner.as_ref();
-    let ready_evos = partner
-        .map(|p| all_ready_evolutions(p, rctx.pokedex, &rctx.snapshot.inventory))
-        .unwrap_or_default();
+    let ready_evos = rctx.ready_evos;
 
     let mut extra_rows = 0usize;
     if !ready_evos.is_empty() {
@@ -1176,7 +1175,7 @@ pub fn render_hover_card(
         return (false, actions);
     };
 
-    let ready_evos = all_ready_evolutions(partner, rctx.pokedex, &rctx.snapshot.inventory);
+    let ready_evos = rctx.ready_evos;
     let has_wild = rctx.snapshot.wild_encounter.is_some();
     let has_task = rctx.active_task.is_some();
 
@@ -1437,7 +1436,7 @@ pub fn render_hover_card(
                             ui.label(
                                 RichText::new(format!(
                                     "• Dex {}/{}",
-                                    rctx.snapshot.caught_species_count(),
+                                    rctx.caught_species_count,
                                     rctx.pokedex.count()
                                 ))
                                 .size(11.5)

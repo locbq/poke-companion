@@ -17,34 +17,122 @@ use std::time::{Duration, Instant};
 
 const STANDALONE_REV_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+fn species_matches_dex_query(s: &Species, q: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    if s.name.to_lowercase().contains(q)
+        || s.types.iter().any(|t| t.label().to_lowercase().contains(q))
+    {
+        return true;
+    }
+    if q.bytes().any(|b| b.is_ascii_digit() || b == b'#') {
+        return format!("#{:04}", s.id).contains(q)
+            || format!("#{:03}", s.id).contains(q)
+            || s.id.to_string().contains(q);
+    }
+    false
+}
+
+/// Computes the visible slice `(window_start, window_end, relative_selected)` for a scrollable
+/// TUI list so only rows inside the viewport height are materialized into `ListItem`s.
+fn compute_visible_window(
+    total: usize,
+    selected: usize,
+    prev_offset: usize,
+    visible_rows: usize,
+) -> (usize, usize, usize) {
+    if total == 0 {
+        return (0, 0, 0);
+    }
+    let sel = selected.min(total - 1);
+    let vis = visible_rows.max(1);
+    let max_offset = total.saturating_sub(vis);
+    let mut offset = prev_offset.min(max_offset);
+    if sel < offset {
+        offset = sel;
+    } else if sel >= offset + vis {
+        offset = sel + 1 - vis;
+    }
+    let end = (offset + vis).min(total);
+    (offset, end, sel - offset)
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct DexFilterCache {
+    valid: bool,
+    query: String,
+    gen_filter: Option<u8>,
+    enabled_generations: Vec<u8>,
+    ids: Vec<u16>,
+    scroll_offset: usize,
+    #[cfg(test)]
+    recomputes: usize,
+}
+
 #[derive(Default)]
 pub struct DexViewState {
     pub query: String,
     pub searching: bool,
     pub gen_filter: Option<u8>,
     pub selected: usize,
+    #[doc(hidden)]
+    pub filter_cache: DexFilterCache,
 }
 
 impl DexViewState {
+    fn ensure_filtered_ids(&mut self, pokedex: &Pokedex) -> &[u16] {
+        let enabled = pokedex.enabled_generations();
+        let cache_hit = self.filter_cache.valid
+            && self.filter_cache.query == self.query
+            && self.filter_cache.gen_filter == self.gen_filter
+            && self.filter_cache.enabled_generations == enabled;
+        if !cache_hit {
+            let q = self.query.to_lowercase();
+            let gen_filter = self.gen_filter;
+            let ids: Vec<u16> = pokedex
+                .all()
+                .into_iter()
+                .filter(|s| {
+                    gen_filter.is_none_or(|g| s.generation == g) && species_matches_dex_query(s, &q)
+                })
+                .map(|s| s.id)
+                .collect();
+            self.filter_cache.query.clear();
+            self.filter_cache.query.push_str(&self.query);
+            self.filter_cache.gen_filter = gen_filter;
+            self.filter_cache.enabled_generations = enabled;
+            self.filter_cache.ids = ids;
+            self.filter_cache.scroll_offset = 0;
+            self.filter_cache.valid = true;
+            #[cfg(test)]
+            {
+                self.filter_cache.recomputes += 1;
+            }
+        }
+        &self.filter_cache.ids
+    }
+
     pub fn filtered_species<'a>(&self, pokedex: &'a Pokedex) -> Vec<&'a Species> {
+        if self.filter_cache.valid
+            && self.filter_cache.query == self.query
+            && self.filter_cache.gen_filter == self.gen_filter
+            && self.filter_cache.enabled_generations == pokedex.enabled_generations()
+        {
+            return self
+                .filter_cache
+                .ids
+                .iter()
+                .filter_map(|&id| pokedex.get(id))
+                .collect();
+        }
+        let q = self.query.to_lowercase();
         pokedex
             .all()
             .into_iter()
             .filter(|s| {
-                if let Some(g) = self.gen_filter
-                    && s.generation != g
-                {
-                    return false;
-                }
-                if self.query.is_empty() {
-                    return true;
-                }
-                let q = self.query.to_lowercase();
-                s.name.to_lowercase().contains(&q)
-                    || format!("#{:04}", s.id).contains(&q)
-                    || format!("#{:03}", s.id).contains(&q)
-                    || s.id.to_string().contains(&q)
-                    || s.types.iter().any(|t| t.label().to_lowercase().contains(&q))
+                self.gen_filter.is_none_or(|g| s.generation == g)
+                    && species_matches_dex_query(s, &q)
             })
             .collect()
     }
@@ -79,11 +167,11 @@ impl DexViewState {
             frame.render_widget(Clear, area);
         }
 
-        let filtered = self.filtered_species(pokedex);
-        if filtered.is_empty() {
+        let total_len = self.ensure_filtered_ids(pokedex).len();
+        if total_len == 0 {
             self.selected = 0;
-        } else if self.selected >= filtered.len() {
-            self.selected = filtered.len() - 1;
+        } else if self.selected >= total_len {
+            self.selected = total_len - 1;
         }
 
         let gen_tag = match self.gen_filter {
@@ -141,8 +229,18 @@ impl DexViewState {
         );
         frame.render_widget(search_para, left_chunks[0]);
 
-        let items: Vec<ListItem> = filtered
+        let visible_h = left_chunks[1].height.saturating_sub(2) as usize;
+        let (win_start, win_end, rel_sel) = compute_visible_window(
+            total_len,
+            self.selected,
+            self.filter_cache.scroll_offset,
+            visible_h,
+        );
+        self.filter_cache.scroll_offset = win_start;
+
+        let items: Vec<ListItem> = self.filter_cache.ids[win_start..win_end]
             .iter()
+            .filter_map(|&id| pokedex.get(id))
             .map(|sp| {
                 let entry = snap.pokedex.get(&sp.id);
                 let caught = entry.map(|e| e.caught).unwrap_or(false);
@@ -169,8 +267,8 @@ impl DexViewState {
             .collect();
 
         let mut list_state = ListState::default();
-        if !filtered.is_empty() {
-            list_state.select(Some(self.selected));
+        if !items.is_empty() {
+            list_state.select(Some(rel_sel));
         }
         let list = List::new(items)
             .block(Block::default().borders(Borders::ALL).title(" Species "))
@@ -191,7 +289,12 @@ impl DexViewState {
         let right_inner = right_block.inner(cols[1]);
         frame.render_widget(right_block, cols[1]);
 
-        if let Some(sp) = filtered.get(self.selected) {
+        if let Some(sp) = self
+            .filter_cache
+            .ids
+            .get(self.selected)
+            .and_then(|&id| pokedex.get(id))
+        {
             let entry = snap.pokedex.get(&sp.id);
             let seen = entry.map(|e| e.seen).unwrap_or(false);
             let caught = entry.map(|e| e.caught).unwrap_or(false);
@@ -307,7 +410,7 @@ impl DexViewState {
             return true;
         }
 
-        let total_len = self.filtered_species(pokedex).len();
+        let total_len = self.ensure_filtered_ids(pokedex).len();
         if self.searching {
             match key.code {
                 KeyCode::Esc | KeyCode::Enter => {
@@ -353,6 +456,12 @@ impl DexViewState {
             }
             KeyCode::PageDown if total_len > 0 => {
                 self.selected = (self.selected + 12).min(total_len - 1);
+            }
+            KeyCode::Home => {
+                self.selected = 0;
+            }
+            KeyCode::End if total_len > 0 => {
+                self.selected = total_len - 1;
             }
             _ => {}
         }
@@ -506,5 +615,96 @@ mod tests {
         // Ctrl+C closes cleanly even while searching without inserting 'c'
         assert!(state.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), &dex));
         assert!(state.query.is_empty());
+    }
+
+    #[test]
+    fn dex_filtered_cache_hits_on_scroll_invalidates_on_filters_and_windows_render() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("save.db");
+        let mut store = Store::open(&db_path, "Red").unwrap();
+        let mut dex = Pokedex::load(&[1, 2]).unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
+        let snap = store.load_snapshot().unwrap();
+
+        let mut state = DexViewState::default();
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+
+        // First render computes cache once
+        terminal
+            .draw(|f| state.render(f, f.area(), &snap, &dex, false))
+            .unwrap();
+        assert_eq!(state.filter_cache.recomputes, 1);
+        let initial_count = state.filter_cache.ids.len();
+        assert_eq!(initial_count, dex.count());
+
+        // Repeated browsing (Down, PageDown, End, Home) + renders hit cache with 0 recomputes
+        for code in [
+            KeyCode::Down,
+            KeyCode::Down,
+            KeyCode::PageDown,
+            KeyCode::End,
+        ] {
+            state.handle_key(KeyEvent::new(code, KeyModifiers::NONE), &dex);
+            terminal
+                .draw(|f| state.render(f, f.area(), &snap, &dex, false))
+                .unwrap();
+        }
+        assert_eq!(state.filter_cache.recomputes, 1);
+        assert_eq!(state.selected, initial_count - 1);
+        assert!(
+            state.filter_cache.scroll_offset > 0,
+            "scrolling to End must advance visible window offset"
+        );
+        let last_id = *state.filter_cache.ids.last().unwrap();
+        let buf = terminal.backend().buffer();
+        let screen: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains(&format!("#{last_id:04}")),
+            "windowed render at End must display last species #{last_id:04}"
+        );
+
+        // Home returns to index 0 without recomputing
+        state.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), &dex);
+        terminal
+            .draw(|f| state.render(f, f.area(), &snap, &dex, false))
+            .unwrap();
+        assert_eq!(state.selected, 0);
+        assert_eq!(state.filter_cache.scroll_offset, 0);
+        assert_eq!(state.filter_cache.recomputes, 1);
+
+        // Query change invalidates cache once
+        state.query = "fire".to_string();
+        terminal
+            .draw(|f| state.render(f, f.area(), &snap, &dex, false))
+            .unwrap();
+        assert_eq!(state.filter_cache.recomputes, 2);
+        let fire_g12 = state.filter_cache.ids.len();
+
+        // Gen filter change invalidates cache once
+        state.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &dex);
+        terminal
+            .draw(|f| state.render(f, f.area(), &snap, &dex, false))
+            .unwrap();
+        assert_eq!(state.filter_cache.recomputes, 3);
+        assert!(state.filter_cache.ids.len() < fire_g12);
+
+        // Enabled generations change invalidates cache once
+        state.gen_filter = None;
+        dex.set_enabled_generations(&[1]);
+        terminal
+            .draw(|f| state.render(f, f.area(), &snap, &dex, false))
+            .unwrap();
+        assert_eq!(state.filter_cache.recomputes, 4);
+        assert!(state.filter_cache.ids.len() < fire_g12);
     }
 }

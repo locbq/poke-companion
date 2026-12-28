@@ -580,27 +580,88 @@ fn spawn_child_reaper(mut child: Child) {
         });
 }
 
+#[cfg(any(target_os = "windows", test))]
+const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(any(target_os = "windows", test))]
+const WIN_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+#[cfg(any(target_os = "windows", test))]
+const WIN_GUI_CREATION_FLAGS: u32 = WIN_CREATE_NO_WINDOW | WIN_CREATE_NEW_PROCESS_GROUP;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GuiLaunchSpec {
+    program: PathBuf,
+    args: Vec<&'static str>,
+}
+
+fn resolve_gui_launch_spec(
+    is_windows: bool,
+    has_desktop_feature: bool,
+    floating_supported: bool,
+    cur_exe: Option<&Path>,
+    distinct_sibling: Option<PathBuf>,
+) -> Result<Option<GuiLaunchSpec>> {
+    // On Windows desktop builds, launch `poke.exe gui-internal` directly with
+    // `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP` instead of double-wrapping
+    // through the tiny `poke-gui.exe` launcher stub.
+    if is_windows && has_desktop_feature {
+        if !floating_supported {
+            return Ok(None);
+        }
+        let program = cur_exe
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("poke.exe"));
+        return Ok(Some(GuiLaunchSpec {
+            program,
+            args: vec!["gui-internal"],
+        }));
+    }
+
+    if let Some(gui_bin) = distinct_sibling {
+        return Ok(Some(GuiLaunchSpec {
+            program: gui_bin,
+            args: Vec::new(),
+        }));
+    }
+
+    if has_desktop_feature {
+        if !floating_supported {
+            return Ok(None);
+        }
+        let fallback = if is_windows { "poke.exe" } else { "poke" };
+        let program = cur_exe
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(fallback));
+        return Ok(Some(GuiLaunchSpec {
+            program,
+            args: vec!["gui-internal"],
+        }));
+    }
+
+    anyhow::bail!(
+        "Desktop GUI is unavailable: this `poke` binary was built without the `desktop` feature and no separate `poke-gui` sibling executable was found."
+    );
+}
+
 fn spawn_default_gui_child(_paths: &AppPaths) -> Result<Option<Child>> {
-    let mut cmd = if let Some(gui_bin) = find_distinct_gui_sibling() {
-        Command::new(gui_bin)
+    let cur_exe = std::env::current_exe().ok();
+    let distinct_sibling = if cfg!(all(target_os = "windows", feature = "desktop")) {
+        None
     } else {
-        #[cfg(feature = "desktop")]
-        {
-            if !is_floating_supported() {
-                return Ok(None);
-            }
-            let cur_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("poke"));
-            let mut c = Command::new(&cur_exe);
-            c.arg("gui-internal");
-            c
-        }
-        #[cfg(not(feature = "desktop"))]
-        {
-            anyhow::bail!(
-                "Desktop GUI is unavailable: this `poke` binary was built without the `desktop` feature and no separate `poke-gui` sibling executable was found."
-            );
-        }
+        find_distinct_gui_sibling()
     };
+    let Some(spec) = resolve_gui_launch_spec(
+        cfg!(target_os = "windows"),
+        cfg!(feature = "desktop"),
+        is_floating_supported(),
+        cur_exe.as_deref(),
+        distinct_sibling,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args);
 
     #[cfg(unix)]
     {
@@ -612,9 +673,7 @@ fn spawn_default_gui_child(_paths: &AppPaths) -> Result<Option<Child>> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        cmd.creation_flags(WIN_GUI_CREATION_FLAGS);
     }
 
     let child = cmd
@@ -1537,10 +1596,22 @@ fn replace_file_from_tmp(tmp: &Path, dst: &Path) -> Result<()> {
         Err(first_err) => {
             #[cfg(target_os = "windows")]
             {
-                if dst.exists() {
-                    let _ = fs::remove_file(dst);
-                    if fs::rename(tmp, dst).is_ok() {
-                        return Ok(());
+                if dst.is_file() {
+                    let fname = dst
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("state");
+                    let backup_seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let backup_path = dst.with_file_name(format!(
+                        ".{fname}.{}.{backup_seq}.bak",
+                        std::process::id()
+                    ));
+                    if fs::rename(dst, &backup_path).is_ok() {
+                        if fs::rename(tmp, dst).is_ok() {
+                            let _ = fs::remove_file(&backup_path);
+                            return Ok(());
+                        }
+                        let _ = fs::rename(&backup_path, dst);
                     }
                 }
             }
@@ -1922,24 +1993,90 @@ mod tests {
             assert_eq!(mode2, 0o600);
         }
 
-        // When rename fails (destination is a directory), temp file must be cleaned up.
+        // When rename fails (destination is a directory), directory stays intact and no
+        // temporary or backup files leak.
         let dir_target = tmp.path().join("blocked_dir");
         fs::create_dir(&dir_target).unwrap();
         assert!(write_json_atomic_private(&dir_target, &state).is_err());
+        assert!(dir_target.is_dir());
 
-        let leftover_tmps: Vec<PathBuf> = fs::read_dir(tmp.path())
+        let leftover_files: Vec<PathBuf> = fs::read_dir(tmp.path())
             .unwrap()
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".tmp"))
+                    .is_some_and(|n| n.ends_with(".tmp") || n.ends_with(".bak"))
             })
             .collect();
         assert!(
-            leftover_tmps.is_empty(),
-            "no stale .tmp files should remain after error: {leftover_tmps:?}"
+            leftover_files.is_empty(),
+            "no stale .tmp/.bak files should remain after error: {leftover_files:?}"
         );
+    }
+
+    #[test]
+    fn p3_windows_gui_launch_spec_and_creation_flags() {
+        let win_poke = Path::new(r"C:\Program Files\PokeCompanion\poke.exe");
+        let win_gui_stub = PathBuf::from(r"C:\Program Files\PokeCompanion\poke-gui.exe");
+
+        // Windows + desktop: launch `poke.exe gui-internal` directly instead of double-wrapping
+        // through the `poke-gui.exe` stub, even if a sibling stub exists.
+        let win_desktop = resolve_gui_launch_spec(
+            true,
+            true,
+            true,
+            Some(win_poke),
+            Some(win_gui_stub.clone()),
+        )
+        .unwrap()
+        .expect("windows desktop launch spec");
+        assert_eq!(win_desktop.program, win_poke);
+        assert_eq!(win_desktop.args, vec!["gui-internal"]);
+
+        // Windows + CLI-only (not desktop) + sibling `poke-gui.exe`: launch sibling stub.
+        let win_cli_sibling = resolve_gui_launch_spec(
+            true,
+            false,
+            true,
+            Some(win_poke),
+            Some(win_gui_stub.clone()),
+        )
+        .unwrap()
+        .expect("windows cli-only sibling launch spec");
+        assert_eq!(win_cli_sibling.program, win_gui_stub);
+        assert!(win_cli_sibling.args.is_empty());
+
+        // Windows + CLI-only + no sibling: returns clear error.
+        assert!(resolve_gui_launch_spec(true, false, false, Some(win_poke), None).is_err());
+
+        // Non-Windows + desktop + distinct sibling: preserves sibling launch.
+        let unix_poke = Path::new("/usr/local/bin/poke");
+        let unix_gui = PathBuf::from("/usr/local/bin/poke-gui");
+        let unix_sibling = resolve_gui_launch_spec(
+            false,
+            true,
+            true,
+            Some(unix_poke),
+            Some(unix_gui.clone()),
+        )
+        .unwrap()
+        .expect("unix sibling launch spec");
+        assert_eq!(unix_sibling.program, unix_gui);
+        assert!(unix_sibling.args.is_empty());
+
+        // Non-Windows + desktop + no distinct sibling (e.g., symlinked .app bundle): launches cur_exe gui-internal.
+        let unix_self = resolve_gui_launch_spec(false, true, true, Some(unix_poke), None)
+            .unwrap()
+            .expect("unix self launch spec");
+        assert_eq!(unix_self.program, unix_poke);
+        assert_eq!(unix_self.args, vec!["gui-internal"]);
+
+        // Creation flags combine CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (no DETACHED_PROCESS).
+        assert_eq!(WIN_CREATE_NO_WINDOW, 0x0800_0000);
+        assert_eq!(WIN_CREATE_NEW_PROCESS_GROUP, 0x0000_0200);
+        assert_eq!(WIN_GUI_CREATION_FLAGS, 0x0800_0200);
+        assert_eq!(WIN_GUI_CREATION_FLAGS & 0x0000_0008, 0);
     }
 }

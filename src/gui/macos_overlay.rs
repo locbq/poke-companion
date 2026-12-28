@@ -11,6 +11,32 @@
 
 use eframe::egui::{Pos2, Rect, Vec2};
 
+/// Visibility signature across all 6 GUI viewports:
+/// `(pet_visible, show_hover, show_speech, context_menu_open, has_ceremony, hub_open)`.
+pub type OverlayVisibilitySig = (bool, bool, bool, bool, bool, bool);
+
+/// Updates `last_sig` and `countdown` on viewport visibility transitions or Hub-focus requests,
+/// returning `true` iff `OverlaySync::sync` should enumerate/restyle OS windows on this frame.
+pub fn should_sync_overlay(
+    last_sig: &mut OverlayVisibilitySig,
+    countdown: &mut u8,
+    sig: OverlayVisibilitySig,
+    bring_hub: bool,
+) -> bool {
+    if sig != *last_sig {
+        *last_sig = sig;
+        *countdown = 2;
+    } else if bring_hub {
+        *countdown = (*countdown).max(2);
+    }
+    if *countdown > 0 || bring_hub {
+        *countdown = countdown.saturating_sub(1);
+        true
+    } else {
+        false
+    }
+}
+
 /// Returns `true` for borderless floating overlay viewports that require OS-level
 /// per-pixel alpha compositing (excluding the decorated opaque Trainer Hub window).
 pub fn is_transparent_overlay_title(title: &str) -> bool {
@@ -602,5 +628,37 @@ mod tests {
         );
         let fallback_rect = win_physical_rect_to_logical(0, 0, 1920, 1080, f32::INFINITY);
         assert_eq!(fallback_rect.max, Pos2::new(1920.0, 1080.0));
+    }
+
+    #[test]
+    fn should_sync_overlay_gates_steady_state_and_rearms_on_transitions_or_hub_focus() {
+        let initial: OverlayVisibilitySig = (true, false, false, false, false, false);
+        let mut last_sig = initial;
+        let mut countdown: u8 = 2;
+
+        // Initial 2 frames sync newly created root window
+        assert!(should_sync_overlay(&mut last_sig, &mut countdown, initial, false));
+        assert_eq!(countdown, 1);
+        assert!(should_sync_overlay(&mut last_sig, &mut countdown, initial, false));
+        assert_eq!(countdown, 0);
+
+        // Steady-state frames skip OS window enumeration completely
+        assert!(!should_sync_overlay(&mut last_sig, &mut countdown, initial, false));
+        assert!(!should_sync_overlay(&mut last_sig, &mut countdown, initial, false));
+
+        // Transition (e.g. speech bubble appears) re-arms for 2 frames then goes quiet
+        let with_speech: OverlayVisibilitySig = (true, false, true, false, false, false);
+        assert!(should_sync_overlay(&mut last_sig, &mut countdown, with_speech, false));
+        assert_eq!(countdown, 1);
+        assert!(should_sync_overlay(&mut last_sig, &mut countdown, with_speech, false));
+        assert_eq!(countdown, 0);
+        assert!(!should_sync_overlay(&mut last_sig, &mut countdown, with_speech, false));
+
+        // Explicit bring_hub request triggers sync even when visibility signature is unchanged
+        assert!(should_sync_overlay(&mut last_sig, &mut countdown, with_speech, true));
+        assert_eq!(countdown, 1);
+        assert!(should_sync_overlay(&mut last_sig, &mut countdown, with_speech, false));
+        assert_eq!(countdown, 0);
+        assert!(!should_sync_overlay(&mut last_sig, &mut countdown, with_speech, false));
     }
 }

@@ -130,8 +130,10 @@ impl GitWatcherState {
     /// - `cur_ref != prev_ref` (branch switch / checkout, except an initial root commit from an
     ///   unseeded `prev_head == None && prev_ref == None`), OR
     /// - `seen_heads.contains(&head)` (switch back or reset to a previously observed SHA), OR
-    /// - `prev_head.is_some() && !cur_parents.is_empty() && !cur_parents.iter().any(|p| Some(p.as_str()) == prev_head.as_deref())`
-    ///   (reset / jump to a commit whose parents do not include `prev_head`).
+    /// - `prev_head.is_some() && !cur_parents.iter().any(|p| Some(p.as_str()) == prev_head.as_deref())`
+    ///   (reset / jump to any commit — including an unseen 0-parent root commit or transient
+    ///   `git log` failure — whose parents do not include `prev_head`; genuine initial root
+    ///   commits have `prev_head == None` and remain allowed).
     pub fn observe_with_ref<F>(
         &mut self,
         now: Instant,
@@ -155,7 +157,6 @@ impl GitWatcherState {
                 };
                 let already_seen = self.seen_heads.contains(&head);
                 let parent_mismatch = prev_head.is_some()
-                    && !cur_parents.is_empty()
                     && !cur_parents
                         .iter()
                         .any(|p| Some(p.as_str()) == prev_head.as_deref());
@@ -1012,5 +1013,51 @@ mod tests {
             assert!(root_gw.seen_heads.len() <= MAX_SEEN_HEADS);
         }
         assert_eq!(root_gw.seen_heads.len(), MAX_SEEN_HEADS);
+    }
+
+    #[test]
+    fn m25_reset_to_unseen_root_commit_suppressed_while_initial_root_allowed() {
+        let t0 = Instant::now();
+
+        // 1. Resetting from an existing HEAD (`Some("abc")`) back to an unseen 0-parent root
+        // commit (or encountering a transient `git log` failure returning `cur_parents == []`)
+        // MUST be suppressed and award zero `GitCommit` EXP, while updating tracked HEAD.
+        let mut reset_gw = GitWatcherState::new(
+            "claude".to_string(),
+            Some("abc".to_string()),
+            Some(String::new()),
+            t0,
+        )
+        .with_initial_ref(Some("refs/heads/main".to_string()));
+        let ev_reset_root = reset_gw.observe_with_ref(
+            t0 + Duration::from_secs(4),
+            Some("refs/heads/main".to_string()),
+            Some("unseen_root".to_string()),
+            vec![],
+            Some(String::new()),
+            || Some("Initial commit".to_string()),
+        );
+        assert!(
+            ev_reset_root.is_none(),
+            "reset to unseen 0-parent root commit must be suppressed"
+        );
+        assert_eq!(reset_gw.last_head(), Some("unseen_root"));
+        assert!(reset_gw.seen_heads.contains("unseen_root"));
+
+        // 2. Genuine initial root commit (`prev_head == None`, `cur_parents == []`) is ALLOWED.
+        let mut init_gw = GitWatcherState::new("claude".to_string(), None, Some(String::new()), t0)
+            .with_initial_ref(Some("refs/heads/main".to_string()));
+        let ev_init_root = init_gw
+            .observe_with_ref(
+                t0 + Duration::from_secs(4),
+                Some("refs/heads/main".to_string()),
+                Some("root".to_string()),
+                vec![],
+                Some(String::new()),
+                || Some("Initial commit".to_string()),
+            )
+            .expect("genuine initial root commit must be allowed");
+        assert_eq!(ev_init_root.kind, TaskSignalKind::GitCommit);
+        assert_eq!(ev_init_root.event_key.as_deref(), Some("git:commit:root"));
     }
 }

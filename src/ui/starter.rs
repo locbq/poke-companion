@@ -17,6 +17,45 @@ use std::time::Duration;
 
 const MAX_NICKNAME_CHARS: usize = 16;
 
+fn species_matches_starter_query(s: &Species, q: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    if s.name.to_lowercase().contains(q)
+        || s.types.iter().any(|t| t.label().to_lowercase().contains(q))
+    {
+        return true;
+    }
+    if q.bytes().any(|b| b.is_ascii_digit() || b == b'#') {
+        return format!("#{:04}", s.id).contains(q)
+            || format!("#{:03}", s.id).contains(q)
+            || s.id.to_string().contains(q);
+    }
+    false
+}
+
+fn compute_visible_window(
+    total: usize,
+    selected: usize,
+    prev_offset: usize,
+    visible_rows: usize,
+) -> (usize, usize, usize) {
+    if total == 0 {
+        return (0, 0, 0);
+    }
+    let sel = selected.min(total - 1);
+    let vis = visible_rows.max(1);
+    let max_offset = total.saturating_sub(vis);
+    let mut offset = prev_offset.min(max_offset);
+    if sel < offset {
+        offset = sel;
+    } else if sel >= offset + vis {
+        offset = sel + 1 - vis;
+    }
+    let end = (offset + vis).min(total);
+    (offset, end, sel - offset)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum StarterOutcome {
     Continue,
@@ -36,6 +75,13 @@ struct StarterPickerState {
     naming_mode: bool,
     nickname: String,
     dirty: bool,
+    filtered_indices: Vec<usize>,
+    cache_valid: bool,
+    cached_query: String,
+    cached_gen_filter: Option<u8>,
+    scroll_offset: usize,
+    #[cfg(test)]
+    filter_recomputes: usize,
 }
 
 impl StarterPickerState {
@@ -43,6 +89,7 @@ impl StarterPickerState {
         let mut available_gens: Vec<u8> = all_starters.iter().map(|s| s.generation).collect();
         available_gens.sort_unstable();
         available_gens.dedup();
+        let filtered_indices: Vec<usize> = (0..all_starters.len()).collect();
         Self {
             all_starters,
             available_gens,
@@ -52,33 +99,67 @@ impl StarterPickerState {
             naming_mode: false,
             nickname: String::new(),
             dirty: true,
+            filtered_indices,
+            cache_valid: true,
+            cached_query: String::new(),
+            cached_gen_filter: None,
+            scroll_offset: 0,
+            #[cfg(test)]
+            filter_recomputes: 0,
         }
     }
 
-    fn filtered(&self) -> Vec<&Species> {
-        self.all_starters
-            .iter()
-            .filter(|s| {
-                if let Some(g) = self.gen_filter
-                    && s.generation != g
+    fn ensure_filtered_indices(&mut self) -> &[usize] {
+        if !self.cache_valid
+            || self.cached_query != self.query
+            || self.cached_gen_filter != self.gen_filter
+        {
+            let q = self.query.to_lowercase();
+            let gen_filter = self.gen_filter;
+            self.filtered_indices.clear();
+            for (idx, s) in self.all_starters.iter().enumerate() {
+                if gen_filter.is_none_or(|g| s.generation == g)
+                    && species_matches_starter_query(s, &q)
                 {
-                    return false;
+                    self.filtered_indices.push(idx);
                 }
-                if self.query.is_empty() {
-                    return true;
-                }
-                let q = self.query.to_lowercase();
-                s.name.to_lowercase().contains(&q)
-                    || format!("#{:04}", s.id).contains(&q)
-                    || format!("#{:03}", s.id).contains(&q)
-                    || s.id.to_string().contains(&q)
-                    || s.types.iter().any(|t| t.label().to_lowercase().contains(&q))
-            })
-            .collect()
+            }
+            self.cached_query.clear();
+            self.cached_query.push_str(&self.query);
+            self.cached_gen_filter = gen_filter;
+            self.scroll_offset = 0;
+            self.cache_valid = true;
+            #[cfg(test)]
+            {
+                self.filter_recomputes += 1;
+            }
+        }
+        &self.filtered_indices
     }
 
     fn current(&self) -> Option<&Species> {
-        let filtered = self.filtered();
+        if self.cache_valid
+            && self.cached_query == self.query
+            && self.cached_gen_filter == self.gen_filter
+        {
+            if self.filtered_indices.is_empty() {
+                return None;
+            }
+            let idx = self.selected_idx.min(self.filtered_indices.len() - 1);
+            return self
+                .filtered_indices
+                .get(idx)
+                .and_then(|&sp_idx| self.all_starters.get(sp_idx));
+        }
+        let q = self.query.to_lowercase();
+        let filtered: Vec<&Species> = self
+            .all_starters
+            .iter()
+            .filter(|s| {
+                self.gen_filter.is_none_or(|g| s.generation == g)
+                    && species_matches_starter_query(s, &q)
+            })
+            .collect();
         if filtered.is_empty() {
             return None;
         }
@@ -96,6 +177,7 @@ impl StarterPickerState {
             self.query.extend(text.chars().filter(|c| !c.is_control()));
             if self.query.len() != prev_len {
                 self.selected_idx = 0;
+                self.ensure_filtered_indices();
             }
         }
     }
@@ -126,7 +208,7 @@ impl StarterPickerState {
             return StarterOutcome::Cancel;
         }
 
-        let filtered_len = self.filtered().len();
+        let filtered_len = self.ensure_filtered_indices().len();
         if self.selected_idx >= filtered_len && filtered_len > 0 {
             self.selected_idx = filtered_len - 1;
         }
@@ -183,6 +265,14 @@ impl StarterPickerState {
                         self.selected_idx = (self.selected_idx + 10).min(filtered_len - 1);
                     }
                 }
+                KeyCode::Home => {
+                    self.selected_idx = 0;
+                }
+                KeyCode::End => {
+                    if filtered_len > 0 {
+                        self.selected_idx = filtered_len - 1;
+                    }
+                }
                 KeyCode::Enter => {
                     if self.current().is_some() {
                         self.naming_mode = true;
@@ -199,20 +289,24 @@ impl StarterPickerState {
                             .and_then(|idx| self.available_gens.get(idx + 1).copied()),
                     };
                     self.selected_idx = 0;
+                    self.ensure_filtered_indices();
                 }
                 KeyCode::Backspace => {
                     self.query.pop();
                     self.selected_idx = 0;
+                    self.ensure_filtered_indices();
                 }
                 KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.query.clear();
                     self.selected_idx = 0;
+                    self.ensure_filtered_indices();
                 }
                 KeyCode::Char(c)
                     if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
                     self.query.push(c);
                     self.selected_idx = 0;
+                    self.ensure_filtered_indices();
                 }
                 _ => {}
             }
@@ -221,12 +315,12 @@ impl StarterPickerState {
     }
 
     fn render(&mut self, frame: &mut Frame, pokedex: &Pokedex) {
-        let filtered_len = self.filtered().len();
-        if self.selected_idx >= filtered_len && filtered_len > 0 {
+        let filtered_len = self.ensure_filtered_indices().len();
+        if filtered_len == 0 {
+            self.selected_idx = 0;
+        } else if self.selected_idx >= filtered_len {
             self.selected_idx = filtered_len - 1;
         }
-        let filtered = self.filtered();
-        let current = filtered.get(self.selected_idx).copied();
 
         let area = frame.area();
         let root = Layout::default()
@@ -293,8 +387,18 @@ impl StarterPickerState {
         );
         frame.render_widget(search_box, left_chunks[0]);
 
-        let items: Vec<ListItem> = filtered
+        let visible_h = left_chunks[1].height.saturating_sub(2) as usize;
+        let (win_start, win_end, rel_sel) = compute_visible_window(
+            filtered_len,
+            self.selected_idx,
+            self.scroll_offset,
+            visible_h,
+        );
+        self.scroll_offset = win_start;
+
+        let items: Vec<ListItem> = self.filtered_indices[win_start..win_end]
             .iter()
+            .filter_map(|&sp_idx| self.all_starters.get(sp_idx))
             .map(|sp| {
                 let star = if sp.is_featured_starter() { "★ " } else { "  " };
                 ListItem::new(Line::from(vec![
@@ -306,8 +410,8 @@ impl StarterPickerState {
             .collect();
 
         let mut list_state = ListState::default();
-        if !filtered.is_empty() {
-            list_state.select(Some(self.selected_idx));
+        if !items.is_empty() {
+            list_state.select(Some(rel_sel));
         }
         let gen_tag = match self.gen_filter {
             Some(g) => format!("Gen {g}"),
@@ -318,7 +422,7 @@ impl StarterPickerState {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(POKE_RED))
-                    .title(format!(" First-Stage Pokemon [{gen_tag}] ({}) ", filtered.len())),
+                    .title(format!(" First-Stage Pokemon [{gen_tag}] ({filtered_len}) ")),
             )
             .highlight_style(
                 Style::default()
@@ -337,6 +441,10 @@ impl StarterPickerState {
         let right_inner = right_block.inner(body[1]);
         frame.render_widget(right_block, body[1]);
 
+        let current = self
+            .filtered_indices
+            .get(self.selected_idx)
+            .and_then(|&sp_idx| self.all_starters.get(sp_idx));
         if let Some(sp) = current {
             let evo_text = if sp.evolutions.is_empty() {
                 "Single-stage Pokemon".to_string()
@@ -635,5 +743,67 @@ mod tests {
             StarterOutcome::Cancel
         );
         assert!(state.nickname.is_empty());
+    }
+
+    #[test]
+    fn starter_picker_filtered_cache_reuses_entries_and_windows_rendered_list() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let dex = Pokedex::load(&[1, 2, 3]).unwrap();
+        let starters: Vec<Species> = dex.starter_choices().into_iter().cloned().collect();
+        assert!(starters.len() > 100);
+        let mut state = StarterPickerState::new(starters);
+
+        // Initial construction seeds all_starters indices without needing a filter scan
+        assert_eq!(state.filter_recomputes, 0);
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+
+        // Repeated browsing & renders hit cache with 0 recomputes
+        for _ in 0..5 {
+            state.handle_event(press(KeyCode::Down));
+            terminal
+                .draw(|f| state.render(f, &dex))
+                .expect("windowed starter render succeeds");
+        }
+        assert_eq!(state.filter_recomputes, 0);
+
+        // Jumping to End scrolls the visible window to the last starter without recomputing filter
+        state.handle_event(press(KeyCode::End));
+        let last_name = state.current().unwrap().name.clone();
+        terminal
+            .draw(|f| state.render(f, &dex))
+            .expect("windowed starter End render succeeds");
+        assert_eq!(state.filter_recomputes, 0);
+        assert!(state.scroll_offset > 0);
+        let buf = terminal.backend().buffer();
+        let rendered_text: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered_text.contains(&last_name),
+            "expected windowed list at End to render '{last_name}'"
+        );
+
+        // Typing a search query invalidates and recomputes once
+        state.handle_event(press(KeyCode::Char('f')));
+        assert_eq!(state.filter_recomputes, 1);
+        assert_eq!(state.scroll_offset, 0);
+
+        // Subsequent renders/scrolls with same query hit cache
+        terminal.draw(|f| state.render(f, &dex)).unwrap();
+        state.handle_event(press(KeyCode::Down));
+        terminal.draw(|f| state.render(f, &dex)).unwrap();
+        assert_eq!(state.filter_recomputes, 1);
+
+        // Switching gen filter via Tab invalidates and recomputes once
+        state.handle_event(press(KeyCode::Tab));
+        assert_eq!(state.filter_recomputes, 2);
     }
 }

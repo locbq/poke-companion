@@ -10,7 +10,7 @@ Sprite sources:
                            falling back to PokeAPI sprites -> HOME -> official artwork
 
 Usage:
-  python3 scripts/build_all_assets.py [--skip-sprites] [--cache-dir /tmp/poke_asset_cache]
+  python3 scripts/build_all_assets.py [--skip-sprites] [--cache-dir ~/.cache/poke_all_assets_cache]
 """
 
 import argparse
@@ -23,7 +23,9 @@ import re
 import struct
 import subprocess
 import sys
+import threading
 import unicodedata
+import uuid
 import zlib
 from pathlib import Path
 
@@ -279,6 +281,20 @@ def extract_id_from_url(url: str | None) -> int | None:
     return None
 
 
+def _write_bytes_atomic(dest: Path, data: bytes) -> None:
+    suffix = f".{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex[:8]}.tmp"
+    tmp = dest.with_name(dest.name + suffix)
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def curl_cached(url: str, cache_dir: Path, ext: str = ".dat", allow_404: bool = False) -> bytes | None:
     key = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24]
     cache_path = cache_dir / f"{key}{ext}"
@@ -308,7 +324,7 @@ def curl_cached(url: str, cache_dir: Path, ext: str = ".dat", allow_404: bool = 
 
     if code == 404:
         if allow_404:
-            miss_path.write_bytes(b"404")
+            _write_bytes_atomic(miss_path, b"404")
             return None
         raise RuntimeError(f"HTTP 404 for {url}")
     if code != 200:
@@ -316,9 +332,7 @@ def curl_cached(url: str, cache_dir: Path, ext: str = ".dat", allow_404: bool = 
             return None
         raise RuntimeError(f"HTTP {code} for {url}")
 
-    tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_bytes(body)
-    os.replace(tmp, cache_path)
+    _write_bytes_atomic(cache_path, body)
     return body
 
 
@@ -631,9 +645,12 @@ def fetch_one_item_sprite(item_id: int, shop_key: str, api_slug: str, cache_dir:
     for url in urls:
         raw = curl_cached(url, cache_dir, ext=".png", allow_404=True)
         if raw:
-            w, h, palette, indexed = process_png_bytes(raw, max_w=48, max_h=48)
-            if w > 0 and h > 0 and len(palette) > 0:
-                return item_id, shop_key, w, h, palette, indexed
+            try:
+                w, h, palette, indexed = process_png_bytes(raw, max_w=48, max_h=48)
+                if w > 0 and h > 0 and len(palette) > 0:
+                    return item_id, shop_key, w, h, palette, indexed
+            except Exception:
+                continue
     raise RuntimeError(f"Failed to fetch official item sprite for {shop_key} ({api_slug})")
 
 
@@ -673,12 +690,14 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--skip-sprites", action="store_true")
     parser.add_argument("--items-only", action="store_true")
-    parser.add_argument("--cache-dir", default="/tmp/poke_all_assets_cache")
+    parser.add_argument("--cache-dir", default=str(Path.home() / ".cache" / "poke_all_assets_cache"))
     parser.add_argument("--workers", type=int, default=16)
     args = parser.parse_args()
 
     cache_dir = Path(args.cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
+    if os.name == "posix":
+        os.chmod(cache_dir, 0o700)
     ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 
     if args.items_only:

@@ -423,7 +423,7 @@ fn write_atomic(dest: &Path, data: &[u8]) -> Result<()> {
     if let Err(rename_err) = fs::rename(&tmp_path, dest) {
         #[cfg(target_os = "windows")]
         {
-            if dest.exists() {
+            if dest.is_file() {
                 let backup_seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let backup_path = parent.join(format!(".{fname}.{pid}.{backup_seq}.bak"));
                 if fs::rename(dest, &backup_path).is_ok() {
