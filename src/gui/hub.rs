@@ -310,6 +310,77 @@ fn draw_centered_sprite_slot(ui: &mut egui::Ui, tex: &egui::TextureHandle, slot_
     );
 }
 
+/// Renders a fixed-size `(cell_w, card_h)` species card inside a virtualized `show_rows` row so
+/// cards never stretch, overlap, or overflow into adjacent columns.
+#[allow(clippy::too_many_arguments)]
+fn draw_virtual_species_card(
+    ui: &mut egui::Ui,
+    cell_w: f32,
+    card_h: f32,
+    fill: Color32,
+    stroke: Stroke,
+    tex: &egui::TextureHandle,
+    title: &str,
+    title_size: f32,
+    title_strong: bool,
+    title_color: Color32,
+    id_text: &str,
+    id_size: f32,
+    id_color: Color32,
+) -> egui::Response {
+    let (card_rect, resp) =
+        ui.allocate_exact_size(Vec2::new(cell_w, card_h), egui::Sense::click());
+    let painter = ui.painter();
+    painter.rect_filled(card_rect, CornerRadius::same(10), fill);
+    painter.rect_stroke(
+        card_rect,
+        CornerRadius::same(10),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let inner_rect = card_rect.shrink(6.0);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner_rect)
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+    );
+    child.set_clip_rect(inner_rect.intersect(ui.clip_rect()));
+    child.spacing_mut().item_spacing.y = 2.0;
+
+    draw_centered_sprite_slot(&mut child, tex, 56.0);
+    let mut title_rt = RichText::new(title).size(title_size).color(title_color);
+    if title_strong {
+        title_rt = title_rt.strong();
+    }
+    child.add(egui::Label::new(title_rt).truncate().selectable(false));
+    child.add(
+        egui::Label::new(RichText::new(id_text).size(id_size).color(id_color))
+            .truncate()
+            .selectable(false),
+    );
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Renders a virtualized vertical `ScrollArea::show_rows` inside a scoped `Ui` whose
+/// `item_spacing.y` is set to `gap` before `show_rows` computes `row_height_with_spacing`.
+fn show_virtual_species_rows<R>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    row_h: f32,
+    gap: f32,
+    num_rows: usize,
+    add_rows: impl FnOnce(&mut egui::Ui, std::ops::Range<usize>) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = gap;
+        egui::ScrollArea::vertical()
+            .id_salt(id_salt)
+            .show_rows(ui, row_h, num_rows, add_rows)
+    })
+    .inner
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_starter_tab(
     ctx: &egui::Context,
@@ -408,73 +479,70 @@ fn render_starter_tab(
 
         let gap = 8.0;
         let (cols_n, cell_w) = responsive_grid_metrics(cols[0].available_width(), 96.0, gap, 2, 5);
-        let inner_w = (cell_w - 14.0).max(66.0);
         let num_rows = filtered.len().div_ceil(cols_n);
         let row_h = 104.0;
+        let row_w = cols_n as f32 * cell_w + (cols_n.saturating_sub(1) as f32) * gap;
 
-        egui::ScrollArea::vertical()
-            .id_salt("starter_grid_scroll")
-            .show_rows(&mut cols[0], row_h, num_rows, |ui, row_range| {
-                ui.spacing_mut().item_spacing.y = gap;
+        show_virtual_species_rows(
+            &mut cols[0],
+            "starter_grid_scroll",
+            row_h,
+            gap,
+            num_rows,
+            |ui, row_range| {
                 for row_idx in row_range {
                     let start = row_idx * cols_n;
                     let end = (start + cols_n).min(filtered.len());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for sp in &filtered[start..end] {
-                            let selected = sp.id == hub.starter_selected_id;
-                            let is_featured = sp.is_featured_starter();
-                            let frame = egui::Frame::NONE
-                                .fill(if selected {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(row_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for sp in &filtered[start..end] {
+                                let selected = sp.id == hub.starter_selected_id;
+                                let is_featured = sp.is_featured_starter();
+                                let fill = if selected {
                                     Color32::from_rgb(46, 56, 84)
                                 } else {
                                     Color32::from_rgb(24, 30, 46)
-                                })
-                                .stroke(Stroke::new(
+                                };
+                                let stroke = Stroke::new(
                                     if selected { 2.0_f32 } else { 1.0_f32 },
                                     if selected {
                                         Color32::from_rgb(255, 214, 74)
                                     } else {
                                         Color32::from_rgb(46, 56, 78)
                                     },
-                                ))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(egui::Margin::same(6));
-
-                            let resp = frame
-                                .show(ui, |ui| {
-                                    ui.vertical_centered(|ui| {
-                                        ui.set_width(inner_w);
-                                        ui.set_max_width(inner_w);
-                                        ui.set_min_height(92.0);
-                                        let tex = textures.get_static(ctx, sprites, sp.id, false);
-                                        draw_centered_sprite_slot(ui, &tex, 56.0);
-                                        let star = if is_featured { "★ " } else { "" };
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!("{star}{}", sp.name))
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(Color32::from_rgb(240, 245, 255)),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("#{:04}", sp.id))
-                                                .size(10.0)
-                                                .color(Color32::from_rgb(138, 152, 178)),
-                                        );
-                                    });
-                                })
-                                .response
-                                .interact(egui::Sense::click());
-                            if resp.clicked() {
-                                hub.starter_selected_id = sp.id;
+                                );
+                                let tex = textures.get_static(ctx, sprites, sp.id, false);
+                                let star = if is_featured { "★ " } else { "" };
+                                let title = format!("{star}{}", sp.name);
+                                let id_text = format!("#{:04}", sp.id);
+                                if draw_virtual_species_card(
+                                    ui,
+                                    cell_w,
+                                    row_h,
+                                    fill,
+                                    stroke,
+                                    &tex,
+                                    &title,
+                                    11.0,
+                                    true,
+                                    Color32::from_rgb(240, 245, 255),
+                                    &id_text,
+                                    10.0,
+                                    Color32::from_rgb(138, 152, 178),
+                                )
+                                .clicked()
+                                {
+                                    hub.starter_selected_id = sp.id;
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
                 }
-            });
+            },
+        );
 
         // Right: Live Animated Preview (scrollable so buttons are never cut off)
         egui::ScrollArea::vertical()
@@ -966,33 +1034,38 @@ fn render_pokedex_tab(
     ui.columns(2, |cols| {
         let gap = 8.0;
         let (cols_n, cell_w) = responsive_grid_metrics(cols[0].available_width(), 92.0, gap, 2, 5);
-        let inner_w = (cell_w - 12.0).max(64.0);
         let num_rows = filtered.len().div_ceil(cols_n);
-        let row_h = 102.0;
+        let row_h = 104.0;
+        let row_w = cols_n as f32 * cell_w + (cols_n.saturating_sub(1) as f32) * gap;
 
-        egui::ScrollArea::vertical()
-            .id_salt("dex_grid_scroll")
-            .show_rows(&mut cols[0], row_h, num_rows, |ui, row_range| {
-                ui.spacing_mut().item_spacing.y = gap;
+        show_virtual_species_rows(
+            &mut cols[0],
+            "dex_grid_scroll",
+            row_h,
+            gap,
+            num_rows,
+            |ui, row_range| {
                 for row_idx in row_range {
                     let start = row_idx * cols_n;
                     let end = (start + cols_n).min(filtered.len());
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for sp in &filtered[start..end] {
-                            let entry = snapshot.pokedex.get(&sp.id);
-                            let seen = entry.is_some_and(|e| e.seen);
-                            let caught = entry.is_some_and(|e| e.caught);
-                            let shiny = entry.is_some_and(|e| e.shiny_caught);
-                            let sel = sp.id == hub.dex_selected_id;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(row_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for sp in &filtered[start..end] {
+                                let entry = snapshot.pokedex.get(&sp.id);
+                                let seen = entry.is_some_and(|e| e.seen);
+                                let caught = entry.is_some_and(|e| e.caught);
+                                let shiny = entry.is_some_and(|e| e.shiny_caught);
+                                let sel = sp.id == hub.dex_selected_id;
 
-                            let frame = egui::Frame::NONE
-                                .fill(if sel {
+                                let fill = if sel {
                                     Color32::from_rgb(46, 56, 84)
                                 } else {
                                     Color32::from_rgb(24, 30, 46)
-                                })
-                                .stroke(Stroke::new(
+                                };
+                                let stroke = Stroke::new(
                                     if sel { 2.0_f32 } else { 1.0_f32 },
                                     if sel {
                                         Color32::from_rgb(255, 214, 74)
@@ -1001,58 +1074,47 @@ fn render_pokedex_tab(
                                     } else {
                                         Color32::from_rgb(42, 50, 72)
                                     },
-                                ))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(egui::Margin::same(5));
-
-                            let resp = frame
-                                .show(ui, |ui| {
-                                    ui.vertical_centered(|ui| {
-                                        ui.set_width(inner_w);
-                                        ui.set_max_width(inner_w);
-                                        ui.set_min_height(92.0);
-                                        let tex = if seen {
-                                            textures.get_static(ctx, sprites, sp.id, shiny)
-                                        } else {
-                                            textures.get_silhouette(
-                                                ctx,
-                                                sprites,
-                                                sp.id,
-                                                [34, 42, 62, 235],
-                                            )
-                                        };
-                                        draw_centered_sprite_slot(ui, &tex, 56.0);
-                                        let label = if seen {
-                                            format!("{}{}", sp.name, if shiny { " ★" } else { "" })
-                                        } else {
-                                            "???".to_string()
-                                        };
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(label).size(10.5).color(if caught {
-                                                    Color32::from_rgb(240, 246, 255)
-                                                } else {
-                                                    Color32::from_rgb(138, 150, 176)
-                                                }),
-                                            )
-                                            .truncate(),
-                                        );
-                                        ui.label(
-                                            RichText::new(format!("#{:04}", sp.id))
-                                                .size(9.5)
-                                                .color(Color32::from_rgb(112, 126, 152)),
-                                        );
-                                    });
-                                })
-                                .response
-                                .interact(egui::Sense::click());
-                            if resp.clicked() {
-                                hub.dex_selected_id = sp.id;
+                                );
+                                let tex = if seen {
+                                    textures.get_static(ctx, sprites, sp.id, shiny)
+                                } else {
+                                    textures.get_silhouette(ctx, sprites, sp.id, [34, 42, 62, 235])
+                                };
+                                let label = if seen {
+                                    format!("{}{}", sp.name, if shiny { " ★" } else { "" })
+                                } else {
+                                    "???".to_string()
+                                };
+                                let id_text = format!("#{:04}", sp.id);
+                                if draw_virtual_species_card(
+                                    ui,
+                                    cell_w,
+                                    row_h,
+                                    fill,
+                                    stroke,
+                                    &tex,
+                                    &label,
+                                    10.5,
+                                    false,
+                                    if caught {
+                                        Color32::from_rgb(240, 246, 255)
+                                    } else {
+                                        Color32::from_rgb(138, 150, 176)
+                                    },
+                                    &id_text,
+                                    9.5,
+                                    Color32::from_rgb(112, 126, 152),
+                                )
+                                .clicked()
+                                {
+                                    hub.dex_selected_id = sp.id;
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
                 }
-            });
+            },
+        );
 
         // Right: Selected Pokedex Entry (scrollable)
         egui::ScrollArea::vertical()
@@ -1950,5 +2012,226 @@ fn render_settings_tab(
                     });
                 });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_sprite_texture(ctx: &egui::Context) -> egui::TextureHandle {
+        let image = egui::ColorImage::new([16, 16], Color32::from_rgb(255, 214, 74));
+        ctx.load_texture("test_species_sprite", image, egui::TextureOptions::NEAREST)
+    }
+
+    fn find_text_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Rect> {
+        shapes.iter().find_map(|clipped| {
+            if let egui::Shape::Text(text_shape) = &clipped.shape
+                && text_shape.galley.text() == needle
+            {
+                return Some(text_shape.visual_bounding_rect());
+            }
+            None
+        })
+    }
+
+    #[test]
+    fn virtual_species_card_clicks_pass_through_labels_and_sprite() {
+        let ctx = egui::Context::default();
+        let tex = test_sprite_texture(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(320.0, 240.0));
+
+        let run_card_frame = |events: Vec<egui::Event>| -> (egui::FullOutput, egui::Rect, bool) {
+            let mut card_rect = egui::Rect::NOTHING;
+            let mut clicked = false;
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let resp = draw_virtual_species_card(
+                        ui,
+                        96.0,
+                        104.0,
+                        Color32::from_rgb(24, 30, 46),
+                        Stroke::new(1.0_f32, Color32::from_rgb(46, 56, 78)),
+                        &tex,
+                        "Pikachu",
+                        11.0,
+                        true,
+                        Color32::from_rgb(240, 245, 255),
+                        "#0025",
+                        10.0,
+                        Color32::from_rgb(138, 152, 178),
+                    );
+                    card_rect = resp.rect;
+                    clicked = resp.clicked();
+                });
+            });
+            (output, card_rect, clicked)
+        };
+
+        // Initial layout pass to capture the exact rendered text glyph rects.
+        let (layout_out, card_rect, _) = run_card_frame(Vec::new());
+        let title_rect = find_text_rect(&layout_out.shapes, "Pikachu")
+            .expect("Pokemon name label should render a text shape");
+        let id_rect = find_text_rect(&layout_out.shapes, "#0025")
+            .expect("Pokemon #ID label should render a text shape");
+        assert!(card_rect.contains_rect(title_rect));
+        assert!(card_rect.contains_rect(id_rect));
+
+        let sprite_center = egui::pos2(card_rect.center().x, card_rect.min.y + 6.0 + 28.0);
+        let targets = [
+            ("title_label", title_rect.center()),
+            ("id_label", id_rect.center()),
+            ("sprite_slot", sprite_center),
+        ];
+
+        for (name, pos) in targets {
+            let (hover_out, _, _) = run_card_frame(vec![egui::Event::PointerMoved(pos)]);
+            assert_eq!(
+                hover_out.platform_output.cursor_icon,
+                egui::CursorIcon::PointingHand,
+                "hovering {name} at {pos:?} should show PointingHand cursor"
+            );
+
+            let _ = run_card_frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            let (_, _, clicked) = run_card_frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            assert!(
+                clicked,
+                "clicking directly on {name} at {pos:?} must click the species card"
+            );
+        }
+    }
+
+    #[test]
+    fn virtual_species_rows_scroll_area_measures_exact_row_stride_without_clipping() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(400.0, 360.0));
+        let row_h = 104.0;
+        let gap = 8.0;
+        let num_rows = 12_usize;
+        let expected_content_h = num_rows as f32 * row_h + (num_rows - 1) as f32 * gap;
+
+        let run_scroll_frame = |events: Vec<egui::Event>| {
+            let mut outer_spacing_before = 0.0_f32;
+            let mut outer_spacing_after = 0.0_f32;
+            let mut inner_spacing_y = 0.0_f32;
+            let mut content_h = 0.0_f32;
+            let mut inner_rect = egui::Rect::NOTHING;
+            let mut rendered_rows: Vec<(usize, egui::Rect)> = Vec::new();
+
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    outer_spacing_before = ui.spacing().item_spacing.y;
+                    let scroll_out = show_virtual_species_rows(
+                        ui,
+                        "test_virtual_rows_scroll",
+                        row_h,
+                        gap,
+                        num_rows,
+                        |ui, row_range| {
+                            inner_spacing_y = ui.spacing().item_spacing.y;
+                            for row_idx in row_range {
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(320.0, row_h),
+                                    egui::Sense::hover(),
+                                );
+                                rendered_rows.push((row_idx, rect));
+                            }
+                        },
+                    );
+                    outer_spacing_after = ui.spacing().item_spacing.y;
+                    content_h = scroll_out.content_size.y;
+                    inner_rect = scroll_out.inner_rect;
+                });
+            });
+            (
+                outer_spacing_before,
+                outer_spacing_after,
+                inner_spacing_y,
+                content_h,
+                inner_rect,
+                rendered_rows,
+            )
+        };
+
+        let (before, after, inner_y, content_h, inner_rect, rows) = run_scroll_frame(Vec::new());
+        assert_eq!(
+            before, after,
+            "scope must not leak item_spacing.y to parent Ui"
+        );
+        assert!(
+            (before - gap).abs() > 1.0,
+            "test relies on parent default spacing differing from gap ({before} vs {gap})"
+        );
+        assert!(
+            (inner_y - gap).abs() < 0.01,
+            "show_rows closure should inherit item_spacing.y == {gap}, got {inner_y}"
+        );
+        assert!(
+            (content_h - expected_content_h).abs() < 0.01,
+            "ScrollArea content height should equal num_rows*row_h + (num_rows-1)*gap ({expected_content_h}), got {content_h}"
+        );
+        assert!(rows.len() >= 2, "at least two rows should be visible");
+        for pair in rows.windows(2) {
+            let stride = pair[1].1.min.y - pair[0].1.min.y;
+            assert!(
+                (stride - (row_h + gap)).abs() < 0.01,
+                "row stride should equal row_h + gap ({}), got {stride}",
+                row_h + gap
+            );
+        }
+
+        // Scroll all the way to the bottom and confirm the final row is fully visible (no clipping).
+        let center = inner_rect.center();
+        let _ = run_scroll_frame(vec![
+            egui::Event::PointerMoved(center),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, -5000.0),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let (_, _, _, bottom_content_h, bottom_inner_rect, bottom_rows) =
+            run_scroll_frame(vec![egui::Event::PointerMoved(center)]);
+        assert!(
+            (bottom_content_h - expected_content_h).abs() < 0.01,
+            "bottom-scrolled content height must remain {expected_content_h}, got {bottom_content_h}"
+        );
+        let (last_idx, last_rect) = bottom_rows
+            .last()
+            .copied()
+            .expect("last row should be rendered at bottom of scroll area");
+        assert_eq!(last_idx, num_rows - 1, "final row should be rendered");
+        assert!(
+            last_rect.max.y <= bottom_inner_rect.max.y + 0.5,
+            "final row bottom ({}) must not clip past scroll viewport bottom ({})",
+            last_rect.max.y,
+            bottom_inner_rect.max.y
+        );
     }
 }
