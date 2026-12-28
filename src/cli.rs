@@ -242,18 +242,18 @@ pub enum HooksAction {
 
 #[derive(Debug, Subcommand)]
 pub enum PacksAction {
-    /// List bundled & toggleable generation packs (Gen 1-9)
+    /// List all 9 bundled offline generations (Gen 1-9)
     List,
-    /// Enable and fetch/cache a generation pack (2..=9)
+    /// Enable a bundled offline generation (1..=9)
     Enable {
-        /// Generation number (2 to 9)
+        /// Generation number (1 to 9)
         gen_num: u8,
     },
-    /// Disable a generation pack (keeps cached files)
+    /// Disable a bundled offline generation (1..=9; at least 1 must remain enabled)
     Disable {
-        /// Generation number (2 to 9)
+        /// Generation number (1 to 9)
         gen_num: u8,
     },
-    /// Verify enabled Gen 2-9 packs and re-fetch any missing sprites
-    Repair,
+    /// Enable all 9 bundled offline generations (#0001-#1025)
+    EnableAll,
 }

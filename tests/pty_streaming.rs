@@ -565,7 +565,7 @@ fn issue_8_streaming_input_resize_cancel_early_sink_close_split_mode_and_off_hot
         };
         paths.ensure_dirs().unwrap();
         let cfg = AppConfig::default();
-        let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+        let dex = Pokedex::load(&[1]).unwrap();
         let mut store = Store::open(&paths.db_file, &cfg.trainer_name).unwrap();
         GameEngine::choose_starter(&mut store, &dex, 25, None, cfg.gameplay.shiny_odds_denom)
             .unwrap();

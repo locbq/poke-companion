@@ -20,11 +20,13 @@ pub type WakeupCallback = Arc<dyn Fn() + Send + Sync>;
 pub const DEFAULT_GIF_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_GIF_MAX_WIDTH: u32 = 256;
 pub const DEFAULT_GIF_MAX_HEIGHT: u32 = 256;
-pub const DEFAULT_GIF_MAX_FRAMES: usize = 120;
-pub const DEFAULT_GIF_MAX_TOTAL_PIXELS: u64 = 120 * 128 * 128;
+pub const DEFAULT_GIF_MAX_FRAMES: usize = 200;
+pub const DEFAULT_GIF_MAX_TOTAL_PIXELS: u64 = 200 * 160 * 160;
 
 pub const DEFAULT_ANIM_GPU_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_UPLOAD_FRAMES_PER_TICK: usize = 16;
+pub const DEFAULT_STATIC_CACHE_MAX_ENTRIES: usize = 256;
+pub const DEFAULT_SILHOUETTE_CACHE_MAX_ENTRIES: usize = 256;
 
 static GIF_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -75,7 +77,14 @@ pub enum GifKeyState {
 #[derive(Debug, Clone)]
 pub struct GifPoolConfig {
     pub animated_dir: PathBuf,
+    /// PokeAPI Gen 5 official 2D animated GIF base URLs (used for #0001-#0649).
     pub base_urls: Vec<String>,
+    /// Showdown 2D Gen 5-style animated pixel GIF base URLs (primary for #0650-#1025).
+    pub showdown_2d_base_urls: Vec<String>,
+    /// Showdown 3D animated GIF base URLs (fallback for #0650-#1025 when 2D GIF is unavailable).
+    pub showdown_3d_base_urls: Vec<String>,
+    /// National Dex ID -> Pokémon Showdown lowercase alphanumeric sprite slug.
+    pub species_slugs: Arc<HashMap<u16, String>>,
     pub worker_count: usize,
     pub max_pending_requests: usize,
     pub max_result_entries: usize,
@@ -94,6 +103,13 @@ impl GifPoolConfig {
                 "https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/pokemon/versions/generation-v/black-white/animated".to_string(),
                 "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-v/black-white/animated".to_string(),
             ],
+            showdown_2d_base_urls: vec![
+                "https://play.pokemonshowdown.com/sprites/gen5ani".to_string(),
+            ],
+            showdown_3d_base_urls: vec![
+                "https://play.pokemonshowdown.com/sprites/ani".to_string(),
+            ],
+            species_slugs: Arc::new(HashMap::new()),
             worker_count: 2,
             max_pending_requests: 32,
             max_result_entries: 16,
@@ -104,6 +120,39 @@ impl GifPoolConfig {
             decode_limits: GifDecodeLimits::default(),
         }
     }
+}
+
+/// Builds the ordered on-demand animated GIF candidate URLs for `(species_id, shiny)`:
+/// - `#0001-#0649` (Gen 1–5): official PokeAPI Gen 5 2D pixel GIFs (`{base}/{shiny/}{id}.gif`).
+/// - `#0650-#1025` (Gen 6–9): Showdown `gen5ani` 2D pixel GIFs, falling back to Showdown `ani` 3D GIFs
+///   (`{base}{-shiny}/{slug}.gif`).
+pub fn animated_gif_candidate_urls(
+    species_id: u16,
+    shiny: bool,
+    config: &GifPoolConfig,
+) -> Vec<String> {
+    let mut urls = Vec::new();
+    if (1..=649).contains(&species_id) {
+        let sub = if shiny { "shiny/" } else { "" };
+        for base in &config.base_urls {
+            let trimmed = base.trim_end_matches('/');
+            urls.push(format!("{trimmed}/{sub}{species_id}.gif"));
+        }
+    } else if (650..=1025).contains(&species_id)
+        && let Some(slug) = config.species_slugs.get(&species_id)
+        && !slug.is_empty()
+    {
+        let shiny_sfx = if shiny { "-shiny" } else { "" };
+        for base in &config.showdown_2d_base_urls {
+            let trimmed = base.trim_end_matches('/');
+            urls.push(format!("{trimmed}{shiny_sfx}/{slug}.gif"));
+        }
+        for base in &config.showdown_3d_base_urls {
+            let trimmed = base.trim_end_matches('/');
+            urls.push(format!("{trimmed}{shiny_sfx}/{slug}.gif"));
+        }
+    }
+    urls
 }
 
 #[derive(Debug, Clone, Default)]
@@ -197,7 +246,7 @@ impl AnimatedGifPool {
     /// backoff on repeated failures, and re-queues keys that were previously evicted or deleted.
     pub fn request(&self, key: SpriteKey) -> bool {
         let (species_id, _) = key;
-        if species_id == 0 || species_id > 649 {
+        if species_id == 0 || species_id > 1025 {
             return false;
         }
         let (lock, cvar) = &*self.shared;
@@ -559,20 +608,18 @@ where
         return Ok((decoded, false));
     }
 
-    // 2. Network fetch across configured base URLs with strict response byte cap & validation.
+    // 2. Network fetch across configured candidate URLs with strict response byte cap & validation.
     let (species_id, shiny) = key;
-    let sub = if shiny { "shiny/" } else { "" };
+    let urls = animated_gif_candidate_urls(species_id, shiny, config);
     let max_read = config.decode_limits.max_file_bytes.saturating_add(1) as u64;
 
     let mut last_err = anyhow::anyhow!("No animated GIF URLs configured");
-    for base in &config.base_urls {
+    for url in &urls {
         if is_cancelled() {
             bail!("cancelled");
         }
-        let trimmed = base.trim_end_matches('/');
-        let url = format!("{trimmed}/{sub}{species_id}.gif");
-        let resp = match ureq::get(&url)
-            .set("User-Agent", "poke-cli-wrapper/0.2")
+        let resp = match ureq::get(url)
+            .set("User-Agent", "poke-cli-wrapper/0.3")
             .timeout(config.request_timeout)
             .call()
         {
@@ -922,15 +969,90 @@ impl<T> AnimatedTextureCache<T> {
     }
 }
 
-/// GPU texture cache ensuring every Pokemon pixel sprite and official Gen 5 animated GIF
+/// Bounded LRU texture cache preventing unbounded GPU VRAM growth when scrolling across
+/// all 1,025 Pokédex entries or ~480 starters.
+pub struct BoundedTextureCache<K, V> {
+    entries: HashMap<K, (V, u64)>,
+    max_entries: usize,
+    clock: u64,
+    evictions: u64,
+}
+
+impl<K: Eq + std::hash::Hash + Copy, V> BoundedTextureCache<K, V> {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: max_entries.max(1),
+            clock: 0,
+            evictions: 0,
+        }
+    }
+
+    pub fn get_touch(&mut self, key: &K) -> Option<&V> {
+        if self.entries.contains_key(key) {
+            self.clock = self.clock.wrapping_add(1);
+            let tick = self.clock;
+            if let Some((_, t)) = self.entries.get_mut(key) {
+                *t = tick;
+            }
+        }
+        self.entries.get(key).map(|(v, _)| v)
+    }
+
+    pub fn insert(&mut self, key: K, val: V) {
+        self.clock = self.clock.wrapping_add(1);
+        let tick = self.clock;
+        self.entries.insert(key, (val, tick));
+        while self.entries.len() > self.max_entries {
+            let victim = self
+                .entries
+                .iter()
+                .filter(|&(&k, _)| k != key)
+                .min_by_key(|(_, (_, t))| *t)
+                .map(|(&k, _)| k);
+            let Some(vk) = victim else {
+                break;
+            };
+            if self.entries.remove(&vk).is_some() {
+                self.evictions += 1;
+            }
+        }
+    }
+
+    pub fn retain<F>(&mut self, mut f: F)
+    where
+        F: FnMut(&K) -> bool,
+    {
+        self.entries.retain(|k, _| f(k));
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.evictions
+    }
+}
+
+/// GPU texture cache ensuring every Pokemon pixel sprite and on-demand animated GIF
 /// renders razor-sharp with `TextureOptions::NEAREST` on HiDPI/Retina displays, while
 /// keeping GIF I/O, downloads, and decoding off the UI thread and GPU memory strictly bounded.
 pub struct TextureBank {
-    static_cache: HashMap<SpriteKey, TextureHandle>,
-    silhouette_cache: HashMap<(u16, [u8; 4]), TextureHandle>,
+    static_cache: BoundedTextureCache<SpriteKey, TextureHandle>,
+    silhouette_cache: BoundedTextureCache<(u16, [u8; 4]), TextureHandle>,
     ball_cache: HashMap<String, TextureHandle>,
     anim_cache: AnimatedTextureCache<TextureHandle>,
     pool: Option<AnimatedGifPool>,
+    species_slugs: Arc<HashMap<u16, String>>,
     wakeup: Option<WakeupCallback>,
     pack_epoch: u64,
     frame_min_anim_delay_ms: Option<u32>,
@@ -939,14 +1061,15 @@ pub struct TextureBank {
 impl Default for TextureBank {
     fn default() -> Self {
         Self {
-            static_cache: HashMap::new(),
-            silhouette_cache: HashMap::new(),
+            static_cache: BoundedTextureCache::new(DEFAULT_STATIC_CACHE_MAX_ENTRIES),
+            silhouette_cache: BoundedTextureCache::new(DEFAULT_SILHOUETTE_CACHE_MAX_ENTRIES),
             ball_cache: HashMap::new(),
             anim_cache: AnimatedTextureCache::new(
                 DEFAULT_ANIM_GPU_BUDGET_BYTES,
                 DEFAULT_UPLOAD_FRAMES_PER_TICK,
             ),
             pool: None,
+            species_slugs: Arc::new(HashMap::new()),
             wakeup: None,
             pack_epoch: 1,
             frame_min_anim_delay_ms: None,
@@ -962,9 +1085,15 @@ impl TextureBank {
         }
     }
 
+    /// Registers National Dex ID -> Showdown sprite slug mappings used for Gen 6–9 animated GIFs.
+    pub fn set_species_slugs(&mut self, slugs: HashMap<u16, String>) {
+        self.species_slugs = Arc::new(slugs);
+    }
+
     fn ensure_pool(&mut self, paths: &AppPaths) -> &AnimatedGifPool {
         if self.pool.is_none() {
-            let cfg = GifPoolConfig::default_for_dir(pet::animated_gif_cache_dir(paths));
+            let mut cfg = GifPoolConfig::default_for_dir(pet::animated_gif_cache_dir(paths));
+            cfg.species_slugs = Arc::clone(&self.species_slugs);
             let pool = AnimatedGifPool::new(cfg, self.wakeup.clone());
             if self.pack_epoch > 1 {
                 pool.bump_epoch(self.pack_epoch);
@@ -1038,9 +1167,9 @@ impl TextureBank {
     /// Invalidates only textures whose species ID falls within `start_id..=end_id`.
     pub fn invalidate_species_range(&mut self, start_id: u16, end_id: u16) {
         self.static_cache
-            .retain(|&(id, _), _| id < start_id || id > end_id);
+            .retain(|&(id, _)| id < start_id || id > end_id);
         self.silhouette_cache
-            .retain(|&(id, _), _| id < start_id || id > end_id);
+            .retain(|&(id, _)| id < start_id || id > end_id);
         self.anim_cache.invalidate_species_range(start_id, end_id);
         if let Some(ref pool) = self.pool {
             pool.invalidate_species_range(start_id, end_id);
@@ -1056,7 +1185,7 @@ impl TextureBank {
         shiny: bool,
     ) -> TextureHandle {
         let key = (species_id, shiny);
-        if let Some(tex) = self.static_cache.get(&key) {
+        if let Some(tex) = self.static_cache.get_touch(&key) {
             return tex.clone();
         }
         let asset = sprites.get(species_id, shiny);
@@ -1079,7 +1208,7 @@ impl TextureBank {
         rgba: [u8; 4],
     ) -> TextureHandle {
         let key = (species_id, rgba);
-        if let Some(tex) = self.silhouette_cache.get(&key) {
+        if let Some(tex) = self.silhouette_cache.get_touch(&key) {
             return tex.clone();
         }
         let asset = sprites.get(species_id, false);
@@ -1096,7 +1225,7 @@ impl TextureBank {
         handle
     }
 
-    /// Returns the current official Gen 5 animated GIF frame if already uploaded to GPU,
+    /// Returns the current animated GIF frame if already uploaded to GPU,
     /// queueing background fetch/decode on the worker pool without blocking the UI thread,
     /// and falling back cleanly to the bundled crisp static pixel sprite.
     pub fn get_animated_or_static(
@@ -1119,7 +1248,7 @@ impl TextureBank {
             return anim.frame_at(elapsed_ms).clone();
         }
 
-        if (1..=649).contains(&species_id) && !self.anim_cache.is_pending_upload(key) {
+        if (1..=1025).contains(&species_id) && !self.anim_cache.is_pending_upload(key) {
             let pool = self.ensure_pool(paths);
             pool.request(key);
         }
@@ -1127,15 +1256,36 @@ impl TextureBank {
         self.get_static(ctx, sprites, species_id, shiny)
     }
 
-    /// Returns a crisp `NEAREST` pixel-art Poké Ball / Great Ball / Ultra Ball texture.
+    /// Returns a crisp `NEAREST` official PokéAPI item sprite texture for any PokéMart item key.
+    pub fn get_item(
+        &mut self,
+        ctx: &egui::Context,
+        sprites: &SpriteBank,
+        item_key: &str,
+    ) -> Option<TextureHandle> {
+        if let Some(tex) = self.ball_cache.get(item_key) {
+            return Some(tex.clone());
+        }
+        let asset = sprites.item_sprite(item_key)?;
+        let img = sprite_to_color_image(asset, None);
+        let handle = ctx.load_texture(
+            format!("poke_item_{item_key}"),
+            img,
+            TextureOptions::NEAREST,
+        );
+        self.ball_cache.insert(item_key.to_string(), handle.clone());
+        Some(handle)
+    }
+
+    /// Returns a crisp `NEAREST` official PokéAPI Poké Ball / Great Ball / Ultra Ball texture.
     pub fn get_ball(
         &mut self,
         ctx: &egui::Context,
         sprites: &SpriteBank,
         ball_key: &str,
     ) -> TextureHandle {
-        if let Some(tex) = self.ball_cache.get(ball_key) {
-            return tex.clone();
+        if let Some(tex) = self.get_item(ctx, sprites, ball_key) {
+            return tex;
         }
         let asset = sprites.pokeball_for(ball_key);
         let img = sprite_to_color_image(&asset, None);

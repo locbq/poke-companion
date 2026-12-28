@@ -112,7 +112,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>)
 
     let header = Paragraph::new(vec![
         Line::from(Span::styled(
-            format!("#{:03} {sp_name}", partner.species_id),
+            format!("#{:04} {sp_name}", partner.species_id),
             Style::default().fg(MUTED),
         )),
         Line::from(name_spans),

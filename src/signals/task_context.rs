@@ -131,10 +131,10 @@ impl TaskContext {
     pub fn subject_label(&self, include_topic_with_ticket: bool) -> String {
         match (self.ticket.as_deref(), self.topic.as_deref()) {
             (Some(tk), Some(tp)) if include_topic_with_ticket => {
-                format!("{tk}: {}", truncate_words(tp, 28))
+                format!("{tk}: {}", truncate_words(tp, 72))
             }
             (Some(tk), _) => tk.to_string(),
-            (None, Some(tp)) => truncate_words(tp, 34),
+            (None, Some(tp)) => truncate_words(tp, 96),
             (None, None) => self
                 .repo_name
                 .clone()

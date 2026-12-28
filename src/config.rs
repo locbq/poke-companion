@@ -167,25 +167,38 @@ impl Default for ConnectionsConfig {
     }
 }
 
+fn default_enabled_generations() -> Vec<u8> {
+    vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+}
+
+fn default_starter_shiny_odds_denom() -> u32 {
+    32
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GameplayConfig {
     pub pacing: PacingPreset,
-    /// Enabled Pokemon generations (Gen 1 is bundled offline; Gen 2-9 use cached packs).
+    /// Enabled Pokemon generations (all 9 generations are bundled offline).
+    #[serde(default = "default_enabled_generations")]
     pub enabled_generations: Vec<u8>,
     /// Minimum seconds between PTY turn EXP awards to prevent spam cheesing.
     pub turn_cooldown_secs: u64,
-    /// Shiny odds denominator (default 128 => 1/128 chance).
+    /// Wild encounter shiny odds denominator (default 128 => 1/128 chance).
     pub shiny_odds_denom: u32,
+    /// Starter selection shiny odds denominator (default 32 => 1/32 ~3.1% chance, revealed after pick).
+    #[serde(default = "default_starter_shiny_odds_denom")]
+    pub starter_shiny_odds_denom: u32,
 }
 
 impl Default for GameplayConfig {
     fn default() -> Self {
         Self {
             pacing: PacingPreset::Normal,
-            enabled_generations: vec![1],
+            enabled_generations: default_enabled_generations(),
             turn_cooldown_secs: 15,
             shiny_odds_denom: 128,
+            starter_shiny_odds_denom: default_starter_shiny_odds_denom(),
         }
     }
 }
@@ -322,9 +335,8 @@ impl AppConfig {
             .with_context(|| format!("Failed to read {}", paths.config_file.display()))?;
         let mut cfg: Self = toml::from_str(&raw)
             .with_context(|| format!("Failed to parse {}", paths.config_file.display()))?;
-        if !cfg.gameplay.enabled_generations.contains(&1) {
-            cfg.gameplay.enabled_generations.insert(0, 1);
-        }
+        cfg.gameplay.enabled_generations =
+            crate::data::packs::normalize_enabled_generations(&cfg.gameplay.enabled_generations);
         Ok(cfg)
     }
 

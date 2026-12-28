@@ -27,19 +27,31 @@ pub fn run_starter_picker(
 
     let mut guard = TerminalGuard::enter()?;
     let mut query = String::new();
+    let mut gen_filter: Option<u8> = None;
     let mut selected_idx = 0usize;
     let mut naming_mode = false;
     let mut nickname = String::new();
+
+    let mut available_gens: Vec<u8> = all_starters.iter().map(|s| s.generation).collect();
+    available_gens.sort_unstable();
+    available_gens.dedup();
 
     loop {
         let filtered: Vec<&Species> = all_starters
             .iter()
             .filter(|s| {
+                if let Some(g) = gen_filter
+                    && s.generation != g
+                {
+                    return false;
+                }
                 if query.is_empty() {
                     return true;
                 }
                 let q = query.to_lowercase();
                 s.name.to_lowercase().contains(&q)
+                    || format!("#{:04}", s.id).contains(&q)
+                    || format!("#{:03}", s.id).contains(&q)
                     || s.id.to_string().contains(&q)
                     || s.types.iter().any(|t| t.label().to_lowercase().contains(&q))
             })
@@ -122,7 +134,7 @@ pub fn run_starter_picker(
                     let star = if sp.is_featured_starter() { "★ " } else { "  " };
                     ListItem::new(Line::from(vec![
                         Span::styled(star, Style::default().fg(GB_GOLD)),
-                        Span::styled(format!("#{:03} ", sp.id), Style::default().fg(MUTED)),
+                        Span::styled(format!("#{:04} ", sp.id), Style::default().fg(MUTED)),
                         Span::styled(sp.name.clone(), Style::default().fg(SOFT_WHITE)),
                     ]))
                 })
@@ -132,12 +144,16 @@ pub fn run_starter_picker(
             if !filtered.is_empty() {
                 list_state.select(Some(selected_idx));
             }
+            let gen_tag = match gen_filter {
+                Some(g) => format!("Gen {g}"),
+                None => "All Gens".to_string(),
+            };
             let list = List::new(items)
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
                         .border_style(Style::default().fg(POKE_RED))
-                        .title(format!(" First-Stage Pokemon ({}) ", filtered.len())),
+                        .title(format!(" First-Stage Pokemon [{gen_tag}] ({}) ", filtered.len())),
                 )
                 .highlight_style(
                     Style::default()
@@ -177,7 +193,7 @@ pub fn run_starter_picker(
                     Line::raw(""),
                     Line::from(vec![
                         Span::styled(
-                            format!("#{:03} {}  ", sp.id, sp.name),
+                            format!("#{:04} {}  ", sp.id, sp.name),
                             Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled("Lv.5 Starter", Style::default().fg(HP_GREEN)),
@@ -222,7 +238,7 @@ pub fn run_starter_picker(
             let footer_text = if naming_mode {
                 "[Type] Nickname  •  [Enter] Begin Adventure!  •  [Esc] Back"
             } else {
-                "[↑/↓] Browse  •  [Type] Search  •  [Backspace] Clear  •  [Enter] Choose Starter  •  [Esc] Quit"
+                "[↑/↓] Browse  •  [Type] Search  •  [Tab] Gen Filter  •  [Enter] Choose Starter  •  [Esc] Quit"
             };
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(footer_text, Style::default().fg(MUTED))))
@@ -256,10 +272,20 @@ pub fn run_starter_picker(
                                 pokedex,
                                 sp.id,
                                 nick,
-                                config.gameplay.shiny_odds_denom,
+                                config.gameplay.starter_shiny_odds_denom,
                             )?;
                             return Ok(true);
                         }
+                    }
+                    KeyCode::Tab if available_gens.len() > 1 => {
+                        gen_filter = match gen_filter {
+                            None => available_gens.first().copied(),
+                            Some(cur) => available_gens
+                                .iter()
+                                .position(|&g| g == cur)
+                                .and_then(|idx| available_gens.get(idx + 1).copied()),
+                        };
+                        selected_idx = 0;
                     }
                     KeyCode::Backspace => {
                         nickname.pop();
@@ -293,6 +319,16 @@ pub fn run_starter_picker(
                             naming_mode = true;
                             nickname.clear();
                         }
+                    }
+                    KeyCode::Tab if available_gens.len() > 1 => {
+                        gen_filter = match gen_filter {
+                            None => available_gens.first().copied(),
+                            Some(cur) => available_gens
+                                .iter()
+                                .position(|&g| g == cur)
+                                .and_then(|idx| available_gens.get(idx + 1).copied()),
+                        };
+                        selected_idx = 0;
                     }
                     KeyCode::Backspace => {
                         query.pop();

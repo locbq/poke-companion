@@ -37,7 +37,7 @@ Hatch and raise a floating pixel-art Pokémon partner that chats along as you wo
 ## <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/poke-ball.png" width="24" align="absmiddle" alt="Poké Ball" /> Why Poke Companion?
 
 - **Built for both non-developers & developers:** Non-developers can double-click `PokeCompanion.app` (macOS) or `Poke Companion` (Windows Start Menu) and never touch a terminal. Developers get a fast, sprite-free CLI wrapper (`poke claude`, `poke codex`, `poke agy`, `poke gemini`) sharing the exact same SQLite save live.
-- **100% Pure Native Rust — Zero Electron, Zero WebViews:** Crisp Retina/HiDPI nearest-neighbor pixel sprites and official Gen 5 animated GIFs in a ~11 MB native binary with tiny idle memory and CPU usage.
+- **100% Pure Native Rust — Zero Electron, Zero WebViews:** Crisp Retina/HiDPI nearest-neighbor pixel sprites for **all 1,025 Pokémon across Generations 1–9 bundled offline** plus on-demand animated GIFs in a ~15 MB native binary with tiny idle memory and CPU usage.
 - **Privacy-First by Design:** 100% local. Zero API keys, zero cloud telemetry, zero keystroke logging, and zero macOS Accessibility / Screen Recording permission prompts.
 
 ---
@@ -46,8 +46,8 @@ Hatch and raise a floating pixel-art Pokémon partner that chats along as you wo
 
 ### <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/soothe-bell.png" width="22" align="absmiddle" alt="Soothe Bell" /> Floating Desktop Pet, Speech Bubbles & Hover Card
 - **Always-On-Top & Full-Screen Ready:** Borderless, transparent, draggable companion that floats above normal desktops **and** native macOS Full-Screen apps (Antigravity, VS Code, Chrome, Terminal), with full multi-monitor and portrait-display support.
-- **Razor-Sharp Pixel Art:** Bundled offline full-native cropped sprites for all 151 Gen 1 Pokémon (normal + shiny), automatically upgrading to official **Gen 5 animated pixel-art GIFs** when cached.
-- **Floating Comic Speech Bubbles:** Event-driven, click-through speech bubbles above your partner mixing playful dev-buddy reactions with **all 18 Pokémon type personalities** (working on tasks, task finished, Git commits, wild encounters, level-ups, petting, and napping)—toggleable anytime via **Pet Speech**.
+- **Razor-Sharp Pixel Art (All 9 Generations Offline):** Bundled 100% offline full-native cropped 2D pixel sprites for **all 1,025 Pokémon across Generations 1–9** (normal + shiny, 2,050 sprites total), automatically upgrading to on-demand **official Gen 5 2D animated GIFs** (`#0001`–`#0649`) and **Showdown 2D pixel → 3D animated GIFs** (`#0650`–`#1025`) when online.
+- **Floating Comic Speech Bubbles:** Event-driven, click-through speech bubbles above your partner supporting **up to 4 wrapped lines** of playful dev-buddy & task-aware context (tickets, topics, tool steps, Git commits) across **all 18 Pokémon type personalities**—toggleable anytime via **Pet Speech** and **Task-Aware Speech**.
 - **Clean by Default, Rich on Hover:** Hover over your partner for a frosted stats card showing Level, Type badges, Mood, Friendship hearts, EXP bar, Next Evolution hint, Daily Streak, PokéCoins, Pokédex progress, clickable **Wild Encounter catching** with live flee countdown, and one-click **Evolution** buttons.
 - **Interactive:** Click to pet (`♥ ♥ ♥`), drag anywhere across screens (position is saved), right-click for quick actions (Switch Partner, Quick-Buy Balls, Pet Size `Small`/`Medium`/`Large`, EXP Pacing, Pet Speech, Gentle Roam, 8-bit Chimes), or control from the Menu Bar / System Tray Poké Ball icon.
 
@@ -77,17 +77,17 @@ Connect to desktop AI apps and terminal CLIs without changing your workflow—to
 
 ### <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/fire-stone.png" width="22" align="absmiddle" alt="Fire Stone" /> Legends-Style Manual Evolutions & Center Ceremony
 - **Never interrupts your work:** Level-up evolutions never auto-trigger. When a level threshold is met—or when a matching Evolution Stone or Link Cable is in your Bag—a glowing clickable **Evolve** pill with an upward arrow appears above your floating pet (cleanly suppressed if holding an <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/everstone.png" width="18" align="absmiddle" alt="Everstone" /> **Everstone**).
-- **Centered Frosted Ceremony:** Clicking **Evolve** (or choosing a branch for Eevee) opens a centered frosted Evolution Ceremony with pulsing elemental aura, orbiting 4-point sparkles, 3×–4× pixel silhouette flash with a mid-flash **Cancel** button, golden burst ring, and animated reveal.
+- **Centered Frosted Ceremony & Cross-Gen Evolutions:** Supports **full cross-generation & branched evolutions** across all 9 generations (all 8 Eeveelutions, Golbat → Crobat, Scyther → Scizor/Kleavor, Primeape → Annihilape, Tyrogue, Applin, Charcadet, and more) via PokéMart stones & Link Cable. Clicking **Evolve** opens a centered frosted Evolution Ceremony with pulsing elemental aura, orbiting 4-point sparkles, 3×–4× pixel silhouette flash with a mid-flash **Cancel** button, golden burst ring, and animated reveal.
 
 ### <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/town-map.png" width="22" align="absmiddle" alt="Town Map" /> 6-Tab Trainer Hub & Progression
-- **Starter Picker:** Search and choose from **all 74 Gen 1 first-stage Pokémon** (classic starters pinned at the top, plus Gastly, Dratini, Abra, Eevee, Magikarp, etc.) with optional nickname.
+- **Starter Picker:** Search and filter by generation across **420+ first-stage Pokémon from Generations 1–9** (all 27 mainline regional starters + Pikachu & Eevee featured at the top; Legendaries, Mythicals, Paradox Pokémon, and Ultra Beasts excluded) with optional nickname and a **secret 1/32 (~3.1%) Shiny starter chance** revealed only after you choose!
 - **PC Box:** Single active partner at a time—swap partners in one click, edit nicknames, hold/remove Everstone, or trigger ready evolutions.
-- **Pokédex:** Filter by name, `#id`, type, or generation—shows crisp sprites (and Shiny variants!) for discovered Pokémon and dark silhouettes for unseen species.
+- **National Pokédex (`#0001`–`#1025`):** Filter by name, `#id`, type, or generation with smooth virtualized scrolling—shows crisp sprites (and Shiny variants!) for discovered Pokémon and dark silhouettes for unseen species.
 - **Classic PokéMart:** Spend earned PokéCoins on authentic classic-priced items:
   - <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/poke-ball.png" width="18" align="absmiddle" alt="Poké Ball" /> **Poké Ball** (`200P`) &nbsp;•&nbsp; <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/great-ball.png" width="18" align="absmiddle" alt="Great Ball" /> **Great Ball** (`600P`) &nbsp;•&nbsp; <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/ultra-ball.png" width="18" align="absmiddle" alt="Ultra Ball" /> **Ultra Ball** (`1,200P`)
   - <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/fire-stone.png" width="18" align="absmiddle" alt="Fire Stone" /> <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/water-stone.png" width="18" align="absmiddle" alt="Water Stone" /> <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/thunder-stone.png" width="18" align="absmiddle" alt="Thunder Stone" /> <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/leaf-stone.png" width="18" align="absmiddle" alt="Leaf Stone" /> <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/moon-stone.png" width="18" align="absmiddle" alt="Moon Stone" /> <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/sun-stone.png" width="18" align="absmiddle" alt="Sun Stone" /> **Evolution Stones** (`2,100P`) &nbsp;•&nbsp; <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/shiny-stone.png" width="18" align="absmiddle" alt="Prism Stone" /> **Prism Stone** (`2,400P`) &nbsp;•&nbsp; <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/linking-cord.png" width="18" align="absmiddle" alt="Link Cable" /> **Link Cable** (`2,500P`) &nbsp;•&nbsp; <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/everstone.png" width="18" align="absmiddle" alt="Everstone" /> **Everstone** (`500P`)
-- **Gen 2–9 Expansion Packs:** Gen 1 is bundled 100% offline; enable any of Gen 2–9 in **Settings & Reset** (or `poke packs enable <2..9>`) with automatic multi-CDN caching and self-healing sprite repair.
-- **Reset Anytime:** Start a fresh journey and choose a new starter from **Settings & Reset** (or `poke reset`), preserving settings, connections, and cached packs by default—or choose **Full factory reset** (`poke reset --all`).
+- **All 9 Generations Bundled Offline (Instant Toggles):** Every generation (`Gen 1`–`Gen 9`, `#0001`–`#1025`) is bundled directly inside the binary and enabled by default on fresh installs—toggle any subset of generations on or off instantly in **Settings & Reset** (or `poke packs`), with an **Enable All 9 Gens** button for players upgrading from earlier versions.
+- **Reset Anytime:** Start a fresh journey and choose a new starter from **Settings & Reset** (or `poke reset`), preserving settings and connections by default—or choose **Full factory reset** (`poke reset --all`).
 
 ---
 
@@ -200,9 +200,9 @@ eval "$(poke init zsh)"    # supports zsh, bash, fish
 | `poke card` | Print a clean text Trainer Card |
 | `poke log [-l 15]` | Print recent EXP, commit, catch, and evolution timeline |
 | `poke box` / `poke dex` / `poke mart` | Manage PC Box, Pokédex, or PokéMart from terminal |
-| `poke reset [--all] [--yes]` | Reset save & choose a new starter (`--all` resets config & packs too) |
+| `poke reset [--all] [--yes]` | Reset save & choose a new starter (`--all` resets config too) |
 | `poke hooks status \| install \| uninstall` | Alias for `poke integrations` |
-| `poke packs list \| enable <2..9> \| disable <2..9> \| repair` | Manage and verify cached Gen 2–9 expansion packs |
+| `poke packs list \| enable <1..9> \| disable <1..9> \| enable-all` | Toggle bundled offline generations (Gen 1–9) |
 | `poke init <zsh\|bash\|fish>` | Print optional `POKE_WRAPPED`-guarded shell wrappers |
 
 ---
@@ -211,7 +211,7 @@ eval "$(poke init zsh)"    # supports zsh, bash, fish
 
 - <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/amulet-coin.png" width="18" align="absmiddle" alt="Amulet Coin" /> **How EXP & PokéCoins Work:** Completing AI conversation turns (`40P`), tool bursts (`15P`), Git diffs (`40P`), and Git commits (`150P`) awards EXP and PokéCoins—multiplied by your **Daily Coding Streak** (`1.00×` up to `1.50×`).
 - <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/rare-candy.png" width="18" align="absmiddle" alt="Rare Candy" /> **EXP Pacing Presets:** Switch anytime between **Fast (`3.0×`)**, **Normal (`1.0×`)**, and **Slow (`0.45×`)** in Settings or the pet's right-click menu.
-- <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/ultra-ball.png" width="18" align="absmiddle" alt="Ultra Ball" /> **Wild Encounters, Rarity Tiers & Shinies:** Milestones spawn wild Pokémon across explicit rarity tiers (**Common 45%**, **Uncommon 30%**, **Rare 17%**, **Very Rare 5%**, and **Legendary 3%** once unlocked, with **1/128 Shiny** odds). Mainline-style catching never flees on missed throws, while unattended wild Pokémon wander off after **8 minutes** (**16 minutes** for Shinies & Legendaries).
+- <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/ultra-ball.png" width="18" align="absmiddle" alt="Ultra Ball" /> **Wild Encounters, Rarity Tiers & Shinies:** Milestones spawn wild Pokémon across explicit rarity tiers (**Common 45%**, **Uncommon 30%**, **Rare 17%**, **Very Rare 5%**, and **Legendary 3%** once unlocked — including **Legendaries, Mythicals, Paradox Pokémon, and Ultra Beasts** — with **1/128 wild Shiny** odds and **1/32 secret Shiny starter** odds). Mainline-style catching never flees on missed throws, while unattended wild Pokémon wander off after **8 minutes** (**16 minutes** for Shinies & Legendaries).
 - <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/everstone.png" width="18" align="absmiddle" alt="Everstone" /> **Manual Evolutions:** Crossing an evolution level—or owning a required Stone / Link Cable—lights up the **Evolve** button without interrupting your session. Equip an **Everstone** in PC Box to suppress the indicator.
 
 ---
@@ -222,10 +222,10 @@ All data is stored locally in standard OS directories (overrideable with `POKE_C
 
 - **macOS / Linux:**
   - Config: `~/.config/poke-cli/config.toml`
-  - Save DB, Packs & Animated Sprites: `~/.local/share/poke-cli/`
+  - Save DB & Cached Animated GIFs: `~/.local/share/poke-cli/`
 - **Windows:**
   - Config: `%APPDATA%\poke-cli\config.toml`
-  - Save DB, Packs & Animated Sprites: `%LOCALAPPDATA%\poke-cli\`
+  - Save DB & Cached Animated GIFs: `%LOCALAPPDATA%\poke-cli\`
 
 ---
 
@@ -235,8 +235,8 @@ All data is stored locally in standard OS directories (overrideable with `POKE_C
   In desktop builds, bare `poke` runs the native GUI directly in the foreground until exited. Use `poke pet` to launch or reveal the floating pet in the background and return your shell prompt immediately, `poke pet --hub` to open the Trainer Hub, or `poke --cli` for the terminal dashboard.
 - **How do I quit / stop the floating pet?**
   Click the **Poké Ball** icon in your Menu Bar / System Tray → **Quit Poke Companion**, right-click the pet → **Quit**, run `poke pet --stop`, or invoke `/pokecompanion stop` in chat.
-- **A Gen 2–9 Pokémon shows a Poké Ball instead of its sprite?**
-  Click **Verify & Repair Sprites** in **Trainer Hub → Settings & Reset**, or run `poke packs repair` (Poke Companion also auto-repairs missing pack sprites on launch).
+- **I upgraded from v0.3.0 and only see Gen 1 — how do I unlock all 9 generations?**
+  Existing configs are preserved on upgrade so nothing changes unexpectedly. Open **Trainer Hub → Settings & Reset** and click **Enable All 9 Gens** (or run `poke packs enable-all`)—no downloads required, all 9 generations are bundled offline! You can also toggle any subset of generations on or off anytime (as long as at least 1 remains active).
 - **macOS says "PokeCompanion cannot be opened because the developer cannot be verified"?**
   Right-click **PokeCompanion.app** in Applications → **Open**, or run `xattr -dr com.apple.quarantine /Applications/PokeCompanion.app` after verifying the release checksum.
 - **Does it work over macOS Full-Screen apps and multiple monitors?**
@@ -252,4 +252,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for local development instructions and ou
 
 Released under the [MIT License](LICENSE).
 
-> **Fan Project Disclaimer:** Poke Companion is an unofficial, non-commercial open-source fan project. Pokémon and Pokémon character names/sprites are trademarks of Nintendo, Creatures Inc., and GAME FREAK Inc. Sprite data is sourced from the community [PokéAPI](https://pokeapi.co/) project. This project is not affiliated with, endorsed by, or sponsored by Nintendo, The Pokémon Company, Anthropic, OpenAI, or Google.
+> **Fan Project Disclaimer:** Poke Companion is an unofficial, non-commercial open-source fan project. Pokémon and Pokémon character names/sprites are trademarks of Nintendo, Creatures Inc., and GAME FREAK Inc. Sprite data is sourced from the community [PokéAPI](https://pokeapi.co/) and [Pokémon Showdown / Smogon Sprites](https://play.pokemonshowdown.com/sprites/) projects. This project is not affiliated with, endorsed by, or sponsored by Nintendo, The Pokémon Company, Anthropic, OpenAI, or Google.

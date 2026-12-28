@@ -11,22 +11,27 @@ pub struct PendingEvolution {
     pub consumed_item: Option<String>,
 }
 
-/// Checks if a Pokemon is ready to evolve via its current level (respecting Everstone).
-pub fn check_level_evolution(
+/// Lists all level-based evolutions currently eligible for `mon` (respecting Everstone and
+/// currently enabled generations — supports branched level evolutions like Tyrogue & Wurmple).
+pub fn available_level_evolutions(
     mon: &CaughtPokemon,
     pokedex: &Pokedex,
-) -> Option<PendingEvolution> {
+) -> Vec<PendingEvolution> {
     if mon.everstone {
-        return None;
+        return Vec::new();
     }
-    let species = pokedex.get(mon.species_id)?;
+    let Some(species) = pokedex.get(mon.species_id) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     for rule in &species.evolutions {
         if rule.trigger == EvolutionTrigger::Level
             && let Some(req_level) = rule.level
             && mon.level >= req_level
-            && pokedex.get(rule.to).is_some()
+            && pokedex.is_species_enabled(rule.to)
+            && !out.iter().any(|e: &PendingEvolution| e.to_species_id == rule.to)
         {
-            return Some(PendingEvolution {
+            out.push(PendingEvolution {
                 pokemon_id: mon.id,
                 from_species_id: mon.species_id,
                 to_species_id: rule.to,
@@ -34,10 +39,19 @@ pub fn check_level_evolution(
             });
         }
     }
-    None
+    out
 }
 
-/// Lists all item/Link Cable evolution rules available for `mon` given the trainer's inventory.
+/// Checks if a Pokemon is ready to evolve via its current level (respecting Everstone).
+pub fn check_level_evolution(
+    mon: &CaughtPokemon,
+    pokedex: &Pokedex,
+) -> Option<PendingEvolution> {
+    available_level_evolutions(mon, pokedex).into_iter().next()
+}
+
+/// Lists all item/Link Cable evolution rules available for `mon` given the trainer's inventory
+/// and currently enabled generations.
 pub fn available_item_evolutions<'a>(
     mon: &CaughtPokemon,
     pokedex: &'a Pokedex,
@@ -55,7 +69,7 @@ pub fn available_item_evolutions<'a>(
         };
         if let Some(key) = item_key
             && inventory.get(key).copied().unwrap_or(0) > 0
-            && pokedex.get(rule.to).is_some()
+            && pokedex.is_species_enabled(rule.to)
         {
             out.push((rule, key.to_string()));
         }
@@ -73,10 +87,7 @@ pub fn all_ready_evolutions(
     if mon.everstone {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    if let Some(levo) = check_level_evolution(mon, pokedex) {
-        out.push(levo);
-    }
+    let mut out = available_level_evolutions(mon, pokedex);
     for (rule, item_key) in available_item_evolutions(mon, pokedex, inventory) {
         if !out.iter().any(|e| e.to_species_id == rule.to) {
             out.push(PendingEvolution {

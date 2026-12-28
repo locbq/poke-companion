@@ -22,7 +22,7 @@ fn cli_smoke_status_init_and_wrapped_pty_work_in_all_feature_modes() {
     };
     paths.ensure_dirs().unwrap();
 
-    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let mut store = Store::open(&paths.db_file, "Red").unwrap();
     GameEngine::choose_starter(&mut store, &dex, 4, Some("Blaze".into()), 99999).unwrap();
 

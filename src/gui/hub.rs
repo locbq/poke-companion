@@ -1,6 +1,6 @@
 use crate::config::{AppConfig, AppPaths, PacingPreset};
 use crate::data::Pokedex;
-use crate::data::packs::{GENERATIONS, is_pack_cached};
+use crate::data::packs::{ALL_GENERATIONS, GENERATIONS};
 use crate::data::species::pretty_item_key;
 use crate::db::models::TrainerSnapshot;
 use crate::game::evolution::all_ready_evolutions;
@@ -24,17 +24,10 @@ pub enum HubTab {
     Settings,
 }
 
-pub struct PackDownloadProgress {
-    pub gen_num: u8,
-    pub current: usize,
-    pub total: usize,
-    pub label: String,
-    pub error: Option<String>,
-}
-
 pub struct HubState {
     pub active_tab: HubTab,
     pub starter_query: String,
+    pub starter_gen_filter: Option<u8>,
     pub starter_selected_id: u16,
     pub starter_nickname: String,
     pub box_selected_id: Option<i64>,
@@ -65,6 +58,7 @@ impl HubState {
                 HubTab::Box
             },
             starter_query: String::new(),
+            starter_gen_filter: None,
             starter_selected_id: 25,
             starter_nickname: String::new(),
             box_selected_id: None,
@@ -98,7 +92,6 @@ pub fn render_trainer_hub_viewport(
     active_task: Option<&ActiveTaskDisplay>,
     pinned_task: Option<&PinnedTask>,
     connector_statuses: &[ConnectorStatus],
-    pack_download: Option<&PackDownloadProgress>,
     startup_enabled: bool,
     elapsed_ms: u64,
 ) -> Vec<GuiAction> {
@@ -228,6 +221,7 @@ pub fn render_trainer_hub_viewport(
                         snapshot,
                         pokedex,
                         sprites,
+                        config,
                         paths,
                         textures,
                         elapsed_ms,
@@ -275,8 +269,6 @@ pub fn render_trainer_hub_viewport(
                         ui,
                         hub,
                         config,
-                        paths,
-                        pack_download,
                         startup_enabled,
                         &mut actions,
                     ),
@@ -326,23 +318,32 @@ fn render_starter_tab(
     snapshot: &TrainerSnapshot,
     pokedex: &Pokedex,
     sprites: &SpriteBank,
+    config: &AppConfig,
     paths: &AppPaths,
     textures: &mut TextureBank,
     elapsed_ms: u64,
     actions: &mut Vec<GuiAction>,
 ) {
+    if let Some(g) = hub.starter_gen_filter
+        && !config.gameplay.enabled_generations.contains(&g)
+    {
+        hub.starter_gen_filter = None;
+    }
+
     let starters = pokedex.starter_choices();
     let q = hub.starter_query.trim().to_ascii_lowercase();
     let filtered: Vec<_> = starters
         .iter()
         .filter(|s| {
-            q.is_empty()
-                || s.name.to_ascii_lowercase().contains(&q)
-                || format!("#{:03}", s.id).contains(&q)
-                || s.id.to_string() == q
-                || s.types
-                    .iter()
-                    .any(|t| t.label().to_ascii_lowercase().contains(&q))
+            hub.starter_gen_filter.is_none_or(|g| s.generation == g)
+                && (q.is_empty()
+                    || s.name.to_ascii_lowercase().contains(&q)
+                    || format!("#{:04}", s.id).contains(&q)
+                    || format!("#{:03}", s.id).contains(&q)
+                    || s.id.to_string() == q
+                    || s.types
+                        .iter()
+                        .any(|t| t.label().to_ascii_lowercase().contains(&q)))
         })
         .copied()
         .collect();
@@ -360,7 +361,7 @@ fn render_starter_tab(
             RichText::new(if has_partner {
                 "Browse All First-Stage Starters (Reset Save in Settings to choose a fresh starter)"
             } else {
-                "Choose Your First-Stage Pokemon Partner! (All unevolved first-stage Pokemon available)"
+                "Choose Your First-Stage Pokemon Partner! (All unevolved non-special Pokemon across enabled generations)"
             })
             .size(13.5)
             .strong()
@@ -370,30 +371,59 @@ fn render_starter_tab(
     );
     ui.add_space(6.0);
 
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .selectable_label(hub.starter_gen_filter.is_none(), "All")
+            .clicked()
+        {
+            hub.starter_gen_filter = None;
+        }
+        for &g in &config.gameplay.enabled_generations {
+            if ui
+                .selectable_label(hub.starter_gen_filter == Some(g), format!("Gen {g}"))
+                .clicked()
+            {
+                hub.starter_gen_filter = Some(g);
+            }
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new(format!("{} available", filtered.len()))
+                .size(11.5)
+                .color(Color32::from_rgb(160, 176, 206)),
+        );
+    });
+    ui.add_space(6.0);
+
     ui.columns(2, |cols| {
         cols[0].horizontal(|ui| {
             ui.label("Search:");
             ui.add(
                 egui::TextEdit::singleline(&mut hub.starter_query)
-                    .hint_text("name, #id, or type (e.g. fire, gastly, eevee)")
+                    .hint_text("name, #id, or type (e.g. fire, froakie, eevee)")
                     .desired_width((ui.available_width() - 8.0).max(120.0)),
             );
         });
         cols[0].add_space(8.0);
 
+        let gap = 8.0;
+        let (cols_n, cell_w) = responsive_grid_metrics(cols[0].available_width(), 96.0, gap, 2, 5);
+        let inner_w = (cell_w - 14.0).max(66.0);
+        let num_rows = filtered.len().div_ceil(cols_n);
+        let row_h = 104.0;
+
         egui::ScrollArea::vertical()
             .id_salt("starter_grid_scroll")
-            .show(&mut cols[0], |ui| {
-                let gap = 8.0;
-                let (cols_n, cell_w) =
-                    responsive_grid_metrics(ui.available_width(), 96.0, gap, 2, 5);
-                let inner_w = (cell_w - 14.0).max(66.0);
-                egui::Grid::new("starter_sprite_grid")
-                    .spacing([gap, gap])
-                    .show(ui, |ui| {
-                        for (idx, sp) in filtered.iter().enumerate() {
+            .show_rows(&mut cols[0], row_h, num_rows, |ui, row_range| {
+                ui.spacing_mut().item_spacing.y = gap;
+                for row_idx in row_range {
+                    let start = row_idx * cols_n;
+                    let end = (start + cols_n).min(filtered.len());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for sp in &filtered[start..end] {
                             let selected = sp.id == hub.starter_selected_id;
-                            let is_classic = matches!(sp.id, 1 | 4 | 7 | 25 | 133);
+                            let is_featured = sp.is_featured_starter();
                             let frame = egui::Frame::NONE
                                 .fill(if selected {
                                     Color32::from_rgb(46, 56, 84)
@@ -419,7 +449,7 @@ fn render_starter_tab(
                                         ui.set_min_height(92.0);
                                         let tex = textures.get_static(ctx, sprites, sp.id, false);
                                         draw_centered_sprite_slot(ui, &tex, 56.0);
-                                        let star = if is_classic { "★ " } else { "" };
+                                        let star = if is_featured { "★ " } else { "" };
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(format!("{star}{}", sp.name))
@@ -430,7 +460,7 @@ fn render_starter_tab(
                                             .truncate(),
                                         );
                                         ui.label(
-                                            RichText::new(format!("#{:03}", sp.id))
+                                            RichText::new(format!("#{:04}", sp.id))
                                                 .size(10.0)
                                                 .color(Color32::from_rgb(138, 152, 178)),
                                         );
@@ -441,11 +471,9 @@ fn render_starter_tab(
                             if resp.clicked() {
                                 hub.starter_selected_id = sp.id;
                             }
-                            if (idx + 1) % cols_n == 0 {
-                                ui.end_row();
-                            }
                         }
                     });
+                }
             });
 
         // Right: Live Animated Preview (scrollable so buttons are never cut off)
@@ -463,7 +491,7 @@ fn render_starter_tab(
                             ui.vertical_centered(|ui| {
                                 ui.set_width(pane_w);
                                 ui.label(
-                                    RichText::new(format!("#{:03} {}", sp.id, sp.name))
+                                    RichText::new(format!("#{:04} {}", sp.id, sp.name))
                                         .size(21.0)
                                         .strong()
                                         .color(Color32::from_rgb(255, 214, 74)),
@@ -740,7 +768,7 @@ fn render_box_tab(
                                     );
                                     ui.label(
                                         RichText::new(format!(
-                                            "#{:03} {sp_name}  •  via {}",
+                                            "#{:04} {sp_name}  •  via {}",
                                             mon.species_id, mon.caught_via
                                         ))
                                         .size(11.5)
@@ -920,6 +948,7 @@ fn render_pokedex_tab(
             hub.dex_gen_filter.is_none_or(|g| s.generation == g)
                 && (q.is_empty()
                     || s.name.to_ascii_lowercase().contains(&q)
+                    || format!("#{:04}", s.id).contains(&q)
                     || format!("#{:03}", s.id).contains(&q)
                     || s.id.to_string() == q
                     || s.types
@@ -935,17 +964,22 @@ fn render_pokedex_tab(
     }
 
     ui.columns(2, |cols| {
+        let gap = 8.0;
+        let (cols_n, cell_w) = responsive_grid_metrics(cols[0].available_width(), 92.0, gap, 2, 5);
+        let inner_w = (cell_w - 12.0).max(64.0);
+        let num_rows = filtered.len().div_ceil(cols_n);
+        let row_h = 102.0;
+
         egui::ScrollArea::vertical()
             .id_salt("dex_grid_scroll")
-            .show(&mut cols[0], |ui| {
-                let gap = 8.0;
-                let (cols_n, cell_w) =
-                    responsive_grid_metrics(ui.available_width(), 92.0, gap, 2, 5);
-                let inner_w = (cell_w - 12.0).max(64.0);
-                egui::Grid::new("dex_sprite_grid")
-                    .spacing([gap, gap])
-                    .show(ui, |ui| {
-                        for (idx, sp) in filtered.iter().enumerate() {
+            .show_rows(&mut cols[0], row_h, num_rows, |ui, row_range| {
+                ui.spacing_mut().item_spacing.y = gap;
+                for row_idx in row_range {
+                    let start = row_idx * cols_n;
+                    let end = (start + cols_n).min(filtered.len());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        for sp in &filtered[start..end] {
                             let entry = snapshot.pokedex.get(&sp.id);
                             let seen = entry.is_some_and(|e| e.seen);
                             let caught = entry.is_some_and(|e| e.caught);
@@ -1004,7 +1038,7 @@ fn render_pokedex_tab(
                                             .truncate(),
                                         );
                                         ui.label(
-                                            RichText::new(format!("#{:03}", sp.id))
+                                            RichText::new(format!("#{:04}", sp.id))
                                                 .size(9.5)
                                                 .color(Color32::from_rgb(112, 126, 152)),
                                         );
@@ -1015,11 +1049,9 @@ fn render_pokedex_tab(
                             if resp.clicked() {
                                 hub.dex_selected_id = sp.id;
                             }
-                            if (idx + 1) % cols_n == 0 {
-                                ui.end_row();
-                            }
                         }
                     });
+                }
             });
 
         // Right: Selected Pokedex Entry (scrollable)
@@ -1043,7 +1075,7 @@ fn render_pokedex_tab(
                                 ui.set_width(pane_w);
                                 ui.label(
                                     RichText::new(format!(
-                                        "#{:03} {}",
+                                        "#{:04} {}",
                                         sp.id,
                                         if seen { &sp.name } else { "???" }
                                     ))
@@ -1196,12 +1228,11 @@ fn render_mart_tab(
                                     ui.set_max_width(card_inner_w);
                                     ui.set_min_height(94.0);
                                     ui.horizontal(|ui| {
-                                        if item.key.ends_with("_ball") {
-                                            let btex = textures.get_ball(ctx, sprites, item.key);
-                                            ui.image(egui::load::SizedTexture::new(
-                                                btex.id(),
-                                                Vec2::new(26.0, 26.0),
-                                            ));
+                                        if let Some(itex) =
+                                            textures.get_item(ctx, sprites, item.key)
+                                        {
+                                            let sz = fit_sprite_size(&itex, 26.0, 26.0);
+                                            ui.image(egui::load::SizedTexture::new(itex.id(), sz));
                                         }
                                         ui.label(
                                             RichText::new(item.name)
@@ -1587,8 +1618,6 @@ fn render_settings_tab(
     ui: &mut egui::Ui,
     hub: &mut HubState,
     config: &AppConfig,
-    paths: &AppPaths,
-    pack_download: Option<&PackDownloadProgress>,
     startup_enabled: bool,
     actions: &mut Vec<GuiAction>,
 ) {
@@ -1748,7 +1777,7 @@ fn render_settings_tab(
 
             ui.add_space(12.0);
 
-            // 2. Generation Expansion Packs (Gen 1-9)
+            // 2. Pokemon Generations (All 9 Generations Bundled Offline)
             egui::Frame::NONE
                 .fill(Color32::from_rgb(24, 30, 46))
                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(50, 62, 88)))
@@ -1757,61 +1786,41 @@ fn render_settings_tab(
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
                         ui.set_width(full_w);
+                        let all_enabled = config.gameplay.enabled_generations.len()
+                            >= ALL_GENERATIONS.len();
+                        let only_one_left = config.gameplay.enabled_generations.len() <= 1;
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Pokemon Generation Packs (Gen 1 bundled offline; Gen 2–9 cached locally)")
-                                    .size(14.5)
-                                    .strong()
-                                    .color(Color32::from_rgb(86, 224, 242)),
+                                RichText::new(
+                                    "Pokemon Generations (All 9 Generations Bundled Offline)",
+                                )
+                                .size(14.5)
+                                .strong()
+                                .color(Color32::from_rgb(86, 224, 242)),
                             );
-                            let busy = pack_download.is_some_and(|d| d.error.is_none());
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if ui
                                         .add_enabled(
-                                            !busy,
-                                            egui::Button::new("Verify & Repair Sprites").small(),
+                                            !all_enabled,
+                                            egui::Button::new("Enable All 9 Gens").small(),
                                         )
                                         .clicked()
                                     {
-                                        actions.push(GuiAction::RepairPacks);
+                                        actions.push(GuiAction::EnableAllPacks);
                                     }
                                 },
                             );
                         });
-                        if let Some(dl) = pack_download {
-                            ui.add_space(6.0);
-                            if let Some(ref err) = dl.error {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "Gen {} pack error: {err}",
-                                            dl.gen_num
-                                        ))
-                                        .color(Color32::from_rgb(245, 110, 110)),
-                                    )
-                                    .wrap(),
-                                );
-                            } else {
-                                let frac =
-                                    (dl.current as f32 / dl.total.max(1) as f32).clamp(0.0, 1.0);
-                                ui.add(egui::ProgressBar::new(frac).text(format!(
-                                    "Downloading Gen {} Pack: {}/{} ({})",
-                                    dl.gen_num, dl.current, dl.total, dl.label
-                                )));
-                            }
-                        }
                         ui.add_space(6.0);
 
-                        let downloading = pack_download.is_some_and(|d| d.error.is_none());
                         for g in GENERATIONS {
                             let enabled = config.gameplay.enabled_generations.contains(&g.gen_num);
-                            let cached = is_pack_cached(&paths.packs_dir, g.gen_num);
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!(
-                                        "Gen {} — {} (#{:03}-#{:04})",
+                                        "Gen {} — {} (#{:04}-#{:04})",
                                         g.gen_num, g.region, g.start_id, g.end_id
                                     ))
                                     .size(12.5)
@@ -1820,25 +1829,16 @@ fn render_settings_tab(
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if g.bundled {
-                                            ui.label(
-                                                RichText::new("Bundled Offline")
-                                                    .size(11.5)
-                                                    .color(Color32::from_rgb(104, 224, 146)),
+                                        if enabled {
+                                            let btn = ui.add_enabled(
+                                                !only_one_left,
+                                                egui::Button::new("Disable").small(),
                                             );
-                                            draw_status_dot(
-                                                ui,
-                                                Color32::from_rgb(104, 224, 146),
-                                                true,
-                                            );
-                                        } else if enabled {
-                                            if ui
-                                                .add_enabled(
-                                                    !downloading,
-                                                    egui::Button::new("Disable").small(),
-                                                )
-                                                .clicked()
-                                            {
+                                            if only_one_left {
+                                                btn.on_disabled_hover_text(
+                                                    "At least 1 generation must remain enabled.",
+                                                );
+                                            } else if btn.clicked() {
                                                 actions.push(GuiAction::DisablePack(g.gen_num));
                                             }
                                             ui.label(
@@ -1852,20 +1852,15 @@ fn render_settings_tab(
                                                 true,
                                             );
                                         } else {
-                                            let btn_lbl = if cached {
-                                                "Enable (Cached)"
-                                            } else {
-                                                "Download & Enable"
-                                            };
-                                            if ui
-                                                .add_enabled(
-                                                    !downloading,
-                                                    egui::Button::new(btn_lbl).small(),
-                                                )
-                                                .clicked()
+                                            if ui.add(egui::Button::new("Enable").small()).clicked()
                                             {
                                                 actions.push(GuiAction::EnablePack(g.gen_num));
                                             }
+                                            ui.label(
+                                                RichText::new("Disabled")
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(138, 150, 176)),
+                                            );
                                         }
                                     },
                                 );

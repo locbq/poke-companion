@@ -404,7 +404,7 @@ pub fn pick_task_speech(
                 match (ctx.ticket.as_deref(), ctx.topic.as_deref(), ctx.repo_name.as_deref()) {
                     (Some(tk), _, _) => format!("{lead} — {act_phrase} for {tk}..."),
                     (None, Some(tp), _) => {
-                        let short_tp = truncate_words(tp, 24);
+                        let short_tp = truncate_words(tp, 72);
                         format!("{lead} — {act_phrase} ({short_tp})...")
                     }
                     (None, None, Some(repo)) => format!("{lead} — {act_phrase} in {repo}..."),
@@ -430,9 +430,10 @@ pub fn pick_task_speech(
             let pfx = ctx.provider_prefix();
             let lead = finished_lead(ty, alt);
             let subj = match (ctx.ticket.as_deref(), ctx.topic.as_deref()) {
-                (Some(tk), Some(tp)) if tp.chars().count() <= 22 => format!("{tk} ({tp})"),
-                (Some(tk), _) => tk.to_string(),
-                (None, Some(tp)) => truncate_words(tp, 30),
+                (Some(tk), Some(tp)) if tp.chars().count() <= 64 => format!("{tk} ({tp})"),
+                (Some(tk), Some(tp)) => format!("{tk} ({})", truncate_words(tp, 64)),
+                (Some(tk), None) => tk.to_string(),
+                (None, Some(tp)) => truncate_words(tp, 84),
                 (None, None) => ctx
                     .repo_name
                     .clone()
@@ -448,13 +449,13 @@ pub fn pick_task_speech(
             let detail = match (ctx.ticket.as_deref(), ctx.commit_subject.as_deref()) {
                 (Some(tk), Some(subj)) => {
                     if subj.to_ascii_lowercase().contains(&tk.to_ascii_lowercase()) {
-                        truncate_words(subj, 42)
+                        truncate_words(subj, 110)
                     } else {
-                        format!("{tk}: {}", truncate_words(subj, 32))
+                        format!("{tk}: {}", truncate_words(subj, 96))
                     }
                 }
                 (Some(tk), None) => tk.to_string(),
-                (None, Some(subj)) => truncate_words(subj, 42),
+                (None, Some(subj)) => truncate_words(subj, 110),
                 (None, None) => ctx
                     .repo_name
                     .clone()

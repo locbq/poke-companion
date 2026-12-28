@@ -42,7 +42,7 @@ pub fn render_trainer_card_ansi(
             "♡".repeat(5 - hearts_filled)
         );
         (
-            format!("Partner : #{:03} {disp} ({sp_name}){shiny}", partner.species_id),
+            format!("Partner : #{:04} {disp} ({sp_name}){shiny}", partner.species_id),
             format!("Type    : {types_str}   Friendship: {hearts}"),
             format!("Level   : \x1b[1;33mLv.{}\x1b[0m", partner.level),
             format!("EXP     : [{bar}] {into}/{span} ({pct}%)"),

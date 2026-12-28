@@ -176,10 +176,14 @@ pub fn pretty_item_key(key: &str) -> String {
 pub struct Species {
     pub id: u16,
     pub name: String,
+    #[serde(default)]
+    pub slug: String,
     pub generation: u8,
     pub types: Vec<PokemonType>,
     pub catch_rate: u8,
     pub first_stage: bool,
+    #[serde(default)]
+    pub evolves_from: Option<u16>,
     pub is_legendary: bool,
     #[serde(default)]
     pub evolutions: Vec<EvolutionRule>,
@@ -191,7 +195,40 @@ impl Species {
         self.types.first().copied().unwrap_or(PokemonType::Normal)
     }
 
+    /// Returns the Pokémon Showdown lowercase alphanumeric sprite slug (e.g. `mrmime`, `greattusk`).
+    pub fn showdown_slug(&self) -> String {
+        if !self.slug.is_empty() {
+            return self.slug.clone();
+        }
+        self.name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+
+    /// Highlights all 27 mainline regional starters (Gen 1–9) plus Pikachu and Eevee.
     pub fn is_featured_starter(&self) -> bool {
-        matches!(self.id, 1 | 4 | 7 | 25 | 133)
+        matches!(
+            self.id,
+            // Gen 1 + iconic classics
+            1 | 4 | 7 | 25 | 133
+            // Gen 2: Chikorita, Cyndaquil, Totodile
+            | 152 | 155 | 158
+            // Gen 3: Treecko, Torchic, Mudkip
+            | 252 | 255 | 258
+            // Gen 4: Turtwig, Chimchar, Piplup
+            | 387 | 390 | 393
+            // Gen 5: Snivy, Tepig, Oshawott
+            | 495 | 498 | 501
+            // Gen 6: Chespin, Fennekin, Froakie
+            | 650 | 653 | 656
+            // Gen 7: Rowlet, Litten, Popplio
+            | 722 | 725 | 728
+            // Gen 8: Grookey, Scorbunny, Sobble
+            | 810 | 813 | 816
+            // Gen 9: Sprigatito, Fuecoco, Quaxly
+            | 906 | 909 | 912
+        )
     }
 }

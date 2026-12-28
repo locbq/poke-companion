@@ -666,7 +666,7 @@ impl LauncherController {
             let mut info = vec![
                 Line::raw(""),
                 Line::from(Span::styled(
-                    format!("#{:03} {sp_name}", partner.species_id),
+                    format!("#{:04} {sp_name}", partner.species_id),
                     Style::default().fg(MUTED),
                 )),
                 Line::from(vec![

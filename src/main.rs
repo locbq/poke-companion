@@ -2,11 +2,7 @@ use anyhow::{Context, Result, bail};
 use poke_core::cli::{Cli, Command, HooksAction, PacksAction, StartupAction};
 use poke_core::config::{AppConfig, AppPaths};
 use poke_core::data::Pokedex;
-use poke_core::data::packs::{
-    GENERATIONS, fetch_and_cache_pack, find_missing_pack_sprites, is_pack_cached,
-    repair_missing_pack_sprites,
-};
-use poke_core::sprites::SpriteBank;
+use poke_core::data::packs::{ALL_GENERATIONS, GENERATIONS, normalize_enabled_generations};
 use poke_core::db::Store;
 use poke_core::game::encounter::{format_countdown, wild_remaining_secs};
 use poke_core::game::shop::format_price;
@@ -139,7 +135,7 @@ fn main() -> Result<()> {
         _ => {}
     }
 
-    let pokedex = Pokedex::load(&paths.packs_dir, &config.gameplay.enabled_generations)?;
+    let pokedex = Pokedex::load(&config.gameplay.enabled_generations)?;
     let mut store = Store::open(&paths.db_file, &config.trainer_name)?;
 
     // Internal fast hook endpoint (`poke hook-emit --provider claude --event stop`)
@@ -611,7 +607,7 @@ fn handle_task_command(
 
     // Notify running floating pet immediately if available
     if config.hud.pet_speech && config.hud.task_aware_speech {
-        let pokedex = Pokedex::load(&paths.packs_dir, &config.gameplay.enabled_generations).ok();
+        let pokedex = Pokedex::load(&config.gameplay.enabled_generations).ok();
         let ptype = Store::open(&paths.db_file, &config.trainer_name)
             .ok()
             .and_then(|s| s.load_snapshot().ok())
@@ -655,79 +651,52 @@ fn handle_packs_command(
 ) -> Result<()> {
     match action {
         PacksAction::List => {
-            println!("Pokemon Generation Packs:");
+            println!("Pokemon Generations (All 9 Bundled Offline):");
             for g in GENERATIONS {
                 let enabled = config.gameplay.enabled_generations.contains(&g.gen_num);
-                let cached = is_pack_cached(&paths.packs_dir, g.gen_num);
-                let state = if g.bundled {
-                    "bundled offline (always enabled)"
-                } else if enabled && cached {
-                    "enabled (cached locally)"
-                } else if cached {
-                    "disabled (cached locally)"
+                let state = if enabled {
+                    "enabled (bundled offline)"
                 } else {
-                    "available (`poke packs enable <N>`)"
+                    "disabled (bundled offline)"
                 };
                 println!(
-                    "  Gen {} ({:<6} #{:03}-#{:04}): {}",
+                    "  Gen {} ({:<6} #{:04}-#{:04}): {}",
                     g.gen_num, g.region, g.start_id, g.end_id, state
                 );
             }
         }
         PacksAction::Enable { gen_num } => {
-            if !(2..=9).contains(gen_num) {
-                bail!("Generation pack must be between 2 and 9 (Gen 1 is bundled offline).");
-            }
-            if !is_pack_cached(&paths.packs_dir, *gen_num) {
-                println!("Fetching & caching Generation {gen_num} metadata and pixel sprites...");
-                fetch_and_cache_pack(&paths.packs_dir, *gen_num, |cur, total, label| {
-                    if cur.is_multiple_of(15) || cur == total {
-                        println!("  [{cur}/{total}] cached {label}...");
-                    }
-                })?;
+            if !(1..=9).contains(gen_num) {
+                bail!("Generation must be between 1 and 9.");
             }
             if !config.gameplay.enabled_generations.contains(gen_num) {
                 config.gameplay.enabled_generations.push(*gen_num);
-                config.gameplay.enabled_generations.sort();
+                config.gameplay.enabled_generations =
+                    normalize_enabled_generations(&config.gameplay.enabled_generations);
                 config.save(paths)?;
             }
-            println!("Generation {gen_num} pack enabled!");
+            println!("Generation {gen_num} enabled (offline)!");
         }
         PacksAction::Disable { gen_num } => {
-            if *gen_num == 1 {
-                bail!("Generation 1 is bundled offline and cannot be disabled.");
+            if !(1..=9).contains(gen_num) {
+                bail!("Generation must be between 1 and 9.");
+            }
+            if config.gameplay.enabled_generations.len() <= 1
+                && config.gameplay.enabled_generations.contains(gen_num)
+            {
+                bail!("At least 1 generation must remain enabled.");
             }
             config
                 .gameplay
                 .enabled_generations
                 .retain(|&g| g != *gen_num);
             config.save(paths)?;
-            println!("Generation {gen_num} pack disabled (cached files preserved).");
+            println!("Generation {gen_num} disabled.");
         }
-        PacksAction::Repair => {
-            let sprites = SpriteBank::load(&paths.packs_dir, &config.gameplay.enabled_generations)?;
-            let missing_by_gen = find_missing_pack_sprites(
-                &paths.packs_dir,
-                &config.gameplay.enabled_generations,
-                &sprites,
-            );
-            if missing_by_gen.is_empty() {
-                println!("All enabled generation packs have 100% of their sprites cached!");
-            } else {
-                for (gen_num, missing) in missing_by_gen {
-                    println!(
-                        "Repairing {} missing sprite variants in Generation {gen_num}...",
-                        missing.len()
-                    );
-                    let fixed =
-                        repair_missing_pack_sprites(&paths.packs_dir, gen_num, &missing, |c, t| {
-                            if c.is_multiple_of(15) || c == t {
-                                println!("  [{c}/{t}] fetched missing sprites...");
-                            }
-                        })?;
-                    println!("Repaired {fixed} sprites in Generation {gen_num}!");
-                }
-            }
+        PacksAction::EnableAll => {
+            config.gameplay.enabled_generations = ALL_GENERATIONS.to_vec();
+            config.save(paths)?;
+            println!("All 9 generations (#0001-#1025) enabled offline!");
         }
     }
     Ok(())

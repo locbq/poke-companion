@@ -152,6 +152,30 @@ pub fn position_speech_bubble(pet_rect: Rect, bubble_size: Vec2, screen: Rect) -
 /// Speech bubble lifetime in seconds.
 pub const SPEECH_BUBBLE_LIFETIME_SECS: f32 = 6.0;
 
+/// Maximum wrapped lines rendered inside the floating comic speech bubble before ellipsizing.
+pub const SPEECH_BUBBLE_MAX_LINES: usize = 4;
+
+/// Builds a shared `LayoutJob` for measuring and painting the floating comic speech bubble,
+/// allowing up to 4 wrapped lines and cleanly ellipsizing any overflow with `'…'`.
+pub fn speech_bubble_layout_job(
+    text: &str,
+    font_id: FontId,
+    color: Color32,
+    max_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_string(),
+        egui::TextFormat::simple(font_id, color),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(40.0),
+        max_rows: SPEECH_BUBBLE_MAX_LINES,
+        break_anywhere: false,
+        overflow_character: Some('…'),
+    };
+    job
+}
+
 /// Renders a dedicated transparent, click-through comic-style speech bubble viewport above the pet.
 /// Never clips on Small/Medium pet sizes and automatically flips below near the top screen edge.
 pub fn render_speech_bubble(
@@ -181,13 +205,8 @@ pub fn render_speech_bubble(
     let font_id = FontId::proportional(12.0);
     let max_text_w = 260.0_f32;
     let text_sz = root_ctx.fonts(|fonts| {
-        let galley = fonts.layout(
-            toast_txt.to_string(),
-            font_id.clone(),
-            Color32::WHITE,
-            max_text_w,
-        );
-        galley.size()
+        let job = speech_bubble_layout_job(toast_txt, font_id.clone(), Color32::WHITE, max_text_w);
+        fonts.layout_job(job).size()
     });
 
     let tail_h = 8.0_f32;
@@ -195,7 +214,7 @@ pub fn render_speech_bubble(
     let pad_y = 8.0_f32;
     let outer_pad = 3.0_f32;
     let box_w = (text_sz.x + pad_x * 2.0).clamp(96.0, max_text_w + pad_x * 2.0);
-    let box_h = (text_sz.y + pad_y * 2.0).clamp(28.0, 92.0);
+    let box_h = (text_sz.y + pad_y * 2.0).clamp(28.0, 112.0);
     let vp_sz = Vec2::new(
         (box_w + outer_pad * 2.0).ceil(),
         (box_h + tail_h + outer_pad * 2.0).ceil(),
@@ -317,15 +336,17 @@ pub fn render_speech_bubble(
                     painter.line_segment([p_left, p_tip], Stroke::new(1.3_f32, border_col));
                     painter.line_segment([p_right, p_tip], Stroke::new(1.3_f32, border_col));
 
-                    // Centered wrapped text inside the comic bubble
+                    // Centered wrapped text inside the comic bubble (up to 4 lines, ellipsized cleanly)
                     let text_rect = box_rect.shrink2(Vec2::new(pad_x - 2.0, pad_y - 2.0));
+                    let wrap_w = max_text_w.min(text_rect.width().max(40.0));
                     let galley = ui.fonts(|fonts| {
-                        fonts.layout(
-                            txt_owned.clone(),
+                        let job = speech_bubble_layout_job(
+                            &txt_owned,
                             font_id.clone(),
                             text_col,
-                            text_rect.width().max(40.0),
-                        )
+                            wrap_w,
+                        );
+                        fonts.layout_job(job)
                     });
                     let pos = Pos2::new(
                         text_rect.center().x - galley.size().x * 0.5,

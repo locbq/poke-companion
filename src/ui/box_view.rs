@@ -154,7 +154,7 @@ impl BoxViewState {
                 Line::raw(""),
                 Line::from(vec![
                     Span::styled(
-                        format!("#{:03} {} ({}) ", mon.species_id, mon.display_name(sp_name), sp_name),
+                        format!("#{:04} {} ({}) ", mon.species_id, mon.display_name(sp_name), sp_name),
                         Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
                     ),
                     if mon.is_shiny {

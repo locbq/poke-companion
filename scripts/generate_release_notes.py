@@ -91,7 +91,7 @@ def call_github_models(
             f"- Native Rust floating desktop pet + Menu Bar / System Tray + 6-tab Trainer Hub (zero Electron/WebView)\n"
             f"- Floats above macOS native Full-Screen apps & supports multi-monitor setups\n"
             f"- Direct privacy-first connections to Antigravity, Codex, ChatGPT Desktop, Claude Code/Desktop, and Gemini CLI\n"
-            f"- All 74 Gen 1 first-stage starters bundled offline + toggleable Gen 2-9 packs with automatic sprite repair\n"
+            f"- All 9 Pokémon generations (#0001–#1025) bundled offline with instant per-generation toggles, full cross-generation evolutions, and 1/32 Shiny starter chance\n"
             f"- Legends-style manual Evolutions with glowing Evolve pill & centered frosted Evolution Ceremony\n"
             f"- Wild encounters, Shiny odds (1/128), PokéMart, PC Box, Pokédex, Save Reset, and clean sprite-free CLI wrapper\n"
         )
@@ -181,7 +181,7 @@ def build_fallback_notes(version: str, prev_tag: str, commits: list[tuple[str, s
             "### ✨ New Features\n"
             "- **Floating Desktop Pet & System Tray:** Crisp nearest-neighbor pixel art and official Gen 5 animated sprites floating cleanly over both standard desktops and macOS full-screen apps.\n"
             "- **Direct Desktop AI Connections:** Privacy-first local integrations for Antigravity, OpenAI Codex, ChatGPT Desktop, Claude Code, Claude Desktop, and Gemini CLI—zero API keys or OS permissions required.\n"
-            "- **6-Tab Trainer Hub:** Browse all 74 Gen 1 first-stage starters, manage your PC Box, track your Pokédex (including 1/128 Shiny odds), shop at the PokéMart, toggle Gen 2–9 expansion packs, and reset anytime.\n"
+            "- **6-Tab Trainer Hub:** Browse 420+ first-stage starters across all 9 bundled generations (with 1/32 secret Shiny starter odds), manage your PC Box, track your National Pokédex (#0001–#1025), shop at the PokéMart, toggle offline generations, and reset anytime.\n"
             "- **Legends-Style Manual Evolutions:** Click the glowing **Evolve** pill above your pet to trigger a centered frosted Evolution Ceremony with elemental aura, sparkles, and mid-flash cancel.\n"
             "- **Clean Developer CLI Wrapper:** Wrap `claude`, `codex`, `agy`, `gemini`, or any terminal command with 100% full-width native output and shared live SQLite progress."
         )

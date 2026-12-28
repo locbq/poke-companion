@@ -2,20 +2,19 @@ use anyhow::{Context, Result, bail};
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::path::Path;
 
 use crate::data::packs;
 
-const GEN1_SPRITES_BIN: &[u8] = include_bytes!("../../assets/gen1_sprites.bin");
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpriteAsset {
     pub width: u8,
     pub height: u8,
-    /// Row-major `width * height`, where `None` is transparent and `Some((r,g,b))` is opaque.
-    pub pixels: Vec<Option<(u8, u8, u8)>>,
+    /// Opaque RGB palette (at most 255 entries). Pixel index `0` = transparent; `i >= 1` -> `palette[i - 1]`.
+    pub palette: Vec<(u8, u8, u8)>,
+    /// Row-major `width * height` 1-byte palette indices (~4x more memory-efficient than RGBA/Option).
+    pub pixels: Vec<u8>,
 }
 
 impl SpriteAsset {
@@ -23,81 +22,212 @@ impl SpriteAsset {
         if x >= self.width as usize || y >= self.height as usize {
             return None;
         }
-        self.pixels[y * self.width as usize + x]
+        let idx = self.pixels[y * self.width as usize + x];
+        if idx == 0 {
+            None
+        } else {
+            self.palette.get((idx - 1) as usize).copied()
+        }
+    }
+
+    /// Constructs a compact indexed `SpriteAsset` from optional RGB pixels (useful for procedural sprites & tests).
+    pub fn from_optional_rgb(width: u8, height: u8, raw: &[Option<(u8, u8, u8)>]) -> Self {
+        let mut palette: Vec<(u8, u8, u8)> = Vec::new();
+        let mut color_map: HashMap<(u8, u8, u8), u8> = HashMap::new();
+        let mut pixels = Vec::with_capacity(raw.len());
+
+        for px in raw {
+            match px {
+                None => pixels.push(0),
+                Some(rgb) => {
+                    if let Some(&idx) = color_map.get(rgb) {
+                        pixels.push(idx);
+                    } else if palette.len() < 255 {
+                        palette.push(*rgb);
+                        let idx = palette.len() as u8;
+                        color_map.insert(*rgb, idx);
+                        pixels.push(idx);
+                    } else {
+                        let best = palette
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, (pr, pg, pb))| {
+                                let dr = rgb.0 as i32 - *pr as i32;
+                                let dg = rgb.1 as i32 - *pg as i32;
+                                let db = rgb.2 as i32 - *pb as i32;
+                                dr * dr + dg * dg + db * db
+                            })
+                            .map(|(i, _)| (i + 1) as u8)
+                            .unwrap_or(1);
+                        pixels.push(best);
+                    }
+                }
+            }
+        }
+
+        Self {
+            width,
+            height,
+            palette,
+            pixels,
+        }
+    }
+}
+
+fn shop_item_sprite_id(item_key: &str) -> Option<u16> {
+    match item_key {
+        "poke_ball" => Some(1),
+        "great_ball" => Some(2),
+        "ultra_ball" => Some(3),
+        "fire_stone" => Some(4),
+        "water_stone" => Some(5),
+        "thunder_stone" => Some(6),
+        "leaf_stone" => Some(7),
+        "moon_stone" => Some(8),
+        "sun_stone" => Some(9),
+        "prism_stone" => Some(10),
+        "link_cable" => Some(11),
+        "everstone" => Some(12),
+        _ => None,
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct SpriteBank {
-    sprites: HashMap<(u16, bool), SpriteAsset>,
+    /// Per-generation sprite maps (index `gen_num - 1` for `gen_num` in `1..=9`).
+    gens: [Option<HashMap<(u16, bool), SpriteAsset>>; 9],
+    /// Official bundled PokéAPI PokéMart item sprites (balls, evolution stones, Link Cable, Everstone).
+    items: HashMap<u16, SpriteAsset>,
     pokeball: SpriteAsset,
 }
 
 impl SpriteBank {
-    pub fn load(packs_dir: &Path, enabled_generations: &[u8]) -> Result<Self> {
-        let mut sprites = HashMap::new();
-        if !GEN1_SPRITES_BIN.is_empty() {
-            decode_sprite_pack(GEN1_SPRITES_BIN, &mut sprites)
-                .context("Failed to decode bundled Gen 1 sprite pack")?;
-        }
+    /// Loads bundled offline sprites for `enabled_generations` plus all 12 official PokéMart item sprites.
+    pub fn load(enabled_generations: &[u8]) -> Result<Self> {
+        let mut raw_items = HashMap::new();
+        decode_sprite_pack(packs::bundled_items_sprites_bin(), &mut raw_items)
+            .context("Failed to decode bundled official item sprites pack")?;
+        let items: HashMap<u16, SpriteAsset> = raw_items
+            .into_iter()
+            .map(|((id, _), sp)| (id, sp))
+            .collect();
+        let pokeball = items
+            .get(&1)
+            .cloned()
+            .unwrap_or_else(|| build_pokeball_sprite((225, 50, 50)));
 
-        for &gen_num in enabled_generations {
-            if gen_num <= 1 {
-                continue;
-            }
-            if let Ok(extra) = packs::load_cached_pack_sprites(packs_dir, gen_num) {
-                sprites.extend(extra);
-            }
+        let mut bank = Self {
+            gens: std::array::from_fn(|_| None),
+            items,
+            pokeball,
+        };
+        for gen_num in packs::normalize_enabled_generations(enabled_generations) {
+            bank.ensure_generation(gen_num)?;
         }
-
-        Ok(Self {
-            sprites,
-            pokeball: build_pokeball_sprite((225, 50, 50)),
-        })
+        Ok(bank)
     }
 
-    /// Swaps only the sprites belonging to `gen_num` without re-decoding Gen 1 or other packs.
-    pub fn replace_generation(&mut self, gen_num: u8, entries: HashMap<(u16, bool), SpriteAsset>) {
-        if let Some(info) = packs::gen_info(gen_num) {
-            self.sprites
-                .retain(|&(id, _), _| id < info.start_id || id > info.end_id);
+    /// Decodes `gen_num` from its bundled offline `PKSP` pack if not already resident in memory.
+    pub fn ensure_generation(&mut self, gen_num: u8) -> Result<()> {
+        if !(1..=9).contains(&gen_num) {
+            return Ok(());
         }
-        self.sprites.extend(entries);
+        let slot = (gen_num - 1) as usize;
+        if self.gens[slot].is_some() {
+            return Ok(());
+        }
+        let bin = packs::bundled_sprites_bin(gen_num)
+            .with_context(|| format!("Missing bundled Gen {gen_num} sprite pack"))?;
+        let mut map = HashMap::new();
+        decode_sprite_pack(bin, &mut map)
+            .with_context(|| format!("Failed to decode bundled Gen {gen_num} sprite pack"))?;
+        self.gens[slot] = Some(map);
+        Ok(())
     }
 
-    /// Removes sprites belonging to `gen_num` (never removes bundled Gen 1).
-    pub fn remove_generation(&mut self, gen_num: u8) {
-        if gen_num <= 1 {
-            return;
+    /// Ensures the generations owning every species in `species_ids` are loaded (so caught/active
+    /// Pokémon from a toggled-off generation still render their true pixel sprites).
+    pub fn ensure_species_loaded(&mut self, species_ids: impl IntoIterator<Item = u16>) {
+        let mut needed = HashSet::new();
+        for id in species_ids {
+            if let Some(g) = packs::generation_for_species(id) {
+                needed.insert(g);
+            }
         }
-        if let Some(info) = packs::gen_info(gen_num) {
-            self.sprites
-                .retain(|&(id, _), _| id < info.start_id || id > info.end_id);
+        for g in needed {
+            let _ = self.ensure_generation(g);
         }
+    }
+
+    /// Synchronizes resident sprite tables with `enabled_generations` plus any generation needed
+    /// by `keep_species`, unloading unused generations to reclaim RAM.
+    pub fn sync_generations(
+        &mut self,
+        enabled_generations: &[u8],
+        keep_species: &[u16],
+    ) -> Result<()> {
+        let mut keep_gens: HashSet<u8> = packs::normalize_enabled_generations(enabled_generations)
+            .into_iter()
+            .collect();
+        for &id in keep_species {
+            if let Some(g) = packs::generation_for_species(id) {
+                keep_gens.insert(g);
+            }
+        }
+        for gen_num in packs::ALL_GENERATIONS {
+            let slot = (gen_num - 1) as usize;
+            if keep_gens.contains(&gen_num) {
+                self.ensure_generation(gen_num)?;
+            } else {
+                self.gens[slot] = None;
+            }
+        }
+        Ok(())
     }
 
     pub fn has(&self, species_id: u16, shiny: bool) -> bool {
-        self.sprites.contains_key(&(species_id, shiny))
+        let Some(gen_num) = packs::generation_for_species(species_id) else {
+            return false;
+        };
+        self.gens[(gen_num - 1) as usize]
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&(species_id, shiny)))
     }
 
     pub fn get(&self, species_id: u16, shiny: bool) -> &SpriteAsset {
-        self.sprites
-            .get(&(species_id, shiny))
-            .or_else(|| self.sprites.get(&(species_id, false)))
-            .unwrap_or(&self.pokeball)
-    }
-
-    pub fn pokeball_for(&self, ball_item: &str) -> SpriteAsset {
-        match ball_item {
-            "great_ball" => build_pokeball_sprite((56, 130, 235)),
-            "ultra_ball" => build_pokeball_sprite((55, 55, 65)),
-            _ => self.pokeball.clone(),
+        if let Some(gen_num) = packs::generation_for_species(species_id)
+            && let Some(map) = self.gens[(gen_num - 1) as usize].as_ref()
+        {
+            if let Some(sp) = map.get(&(species_id, shiny)) {
+                return sp;
+            }
+            if shiny
+                && let Some(sp) = map.get(&(species_id, false))
+            {
+                return sp;
+            }
         }
+        &self.pokeball
     }
 
-    #[allow(dead_code)]
+    /// Returns the official bundled PokéAPI item sprite for any PokéMart item key.
+    pub fn item_sprite(&self, item_key: &str) -> Option<&SpriteAsset> {
+        let id = shop_item_sprite_id(item_key)?;
+        self.items.get(&id)
+    }
+
+    /// Returns the official bundled PokéAPI Poké Ball / Great Ball / Ultra Ball sprite.
+    pub fn pokeball_for(&self, ball_item: &str) -> SpriteAsset {
+        self.item_sprite(ball_item)
+            .cloned()
+            .unwrap_or_else(|| self.pokeball.clone())
+    }
+
     pub fn count(&self) -> usize {
-        self.sprites.len()
+        self.gens
+            .iter()
+            .filter_map(|g| g.as_ref().map(HashMap::len))
+            .sum()
     }
 }
 
@@ -145,14 +275,7 @@ pub fn decode_sprite_pack(
         if cursor + px_len > raw.len() {
             bail!("Truncated PKSP pixel data");
         }
-        let mut pixels = Vec::with_capacity(px_len);
-        for &idx in &raw[cursor..cursor + px_len] {
-            if idx == 0 {
-                pixels.push(None);
-            } else {
-                pixels.push(palette.get((idx - 1) as usize).copied());
-            }
-        }
+        let pixels = raw[cursor..cursor + px_len].to_vec();
         cursor += px_len;
 
         out.insert(
@@ -160,6 +283,7 @@ pub fn decode_sprite_pack(
             SpriteAsset {
                 width,
                 height,
+                palette,
                 pixels,
             },
         );
@@ -171,50 +295,20 @@ pub fn decode_sprite_pack(
 pub fn encode_sprite_pack(entries: &[(u16, bool, SpriteAsset)]) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
     for (pid, shiny, sprite) in entries {
-        let mut palette: Vec<(u8, u8, u8)> = Vec::new();
-        let mut color_map: HashMap<(u8, u8, u8), u8> = HashMap::new();
-        let mut indexed = Vec::with_capacity(sprite.pixels.len());
-
-        for px in &sprite.pixels {
-            match px {
-                None => indexed.push(0),
-                Some(rgb) => {
-                    if let Some(&idx) = color_map.get(rgb) {
-                        indexed.push(idx);
-                    } else if palette.len() < 255 {
-                        palette.push(*rgb);
-                        let idx = palette.len() as u8;
-                        color_map.insert(*rgb, idx);
-                        indexed.push(idx);
-                    } else {
-                        let best = palette
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|(_, (pr, pg, pb))| {
-                                let dr = rgb.0 as i32 - *pr as i32;
-                                let dg = rgb.1 as i32 - *pg as i32;
-                                let db = rgb.2 as i32 - *pb as i32;
-                                dr * dr + dg * dg + db * db
-                            })
-                            .map(|(i, _)| (i + 1) as u8)
-                            .unwrap_or(1);
-                        indexed.push(best);
-                    }
-                }
-            }
+        if sprite.palette.len() > 255 {
+            bail!("Sprite palette exceeds 255 colors");
         }
-
         raw.extend_from_slice(&pid.to_le_bytes());
         raw.push(if *shiny { 1 } else { 0 });
         raw.push(sprite.width);
         raw.push(sprite.height);
-        raw.push(palette.len() as u8);
-        for (r, g, b) in &palette {
+        raw.push(sprite.palette.len() as u8);
+        for (r, g, b) in &sprite.palette {
             raw.push(*r);
             raw.push(*g);
             raw.push(*b);
         }
-        raw.extend_from_slice(&indexed);
+        raw.extend_from_slice(&sprite.pixels);
     }
 
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
@@ -229,44 +323,49 @@ pub fn encode_sprite_pack(entries: &[(u16, bool, SpriteAsset)]) -> Result<Vec<u8
     Ok(out)
 }
 
-/// Crisp 14x14 pixel art Poké Ball used for catch animations and fallback rendering.
-pub fn build_pokeball_sprite(top_rgb: (u8, u8, u8)) -> SpriteAsset {
-    const PATTERN: &[&str] = &[
-        "....OOOOOO....",
-        "..OORRRRRROO..",
-        ".ORRRWWRRRRRO.",
-        ".ORRRWRRRRRRO.",
-        "ORRRRRRRRRRRRO",
-        "ORRRRRRRRRRRRO",
-        "OOOOOOWWOOOOOO",
-        "OOOOOWWWOOOOOO",
-        "OWWWWWWWWWWWO.",
-        "OWWWWWWWWWWWWO",
-        ".OWWWWWWWWWWO.",
-        ".OWWGGWWWWWW..",
-        "..OOWWWWWWO...",
-        "....OOOOOO....",
-    ];
-    let h = PATTERN.len();
+fn build_ball_from_pattern(
+    pattern: &[&str],
+    top_rgb: (u8, u8, u8),
+    accent_rgb: (u8, u8, u8),
+) -> SpriteAsset {
+    let h = pattern.len();
     let w = 14usize;
-    let mut pixels = Vec::with_capacity(w * h);
-    for row in PATTERN {
+    let mut raw = Vec::with_capacity(w * h);
+    for row in pattern {
         let chars: Vec<char> = row.chars().collect();
         for x in 0..w {
             let ch = chars.get(x).copied().unwrap_or('.');
             let px = match ch {
-                'O' => Some((28, 28, 34)),
-                'R' => Some(top_rgb),
-                'W' => Some((245, 245, 248)),
-                'G' => Some((195, 200, 210)),
+                'O' => Some((24, 26, 34)),
+                'T' => Some(top_rgb),
+                'A' => Some(accent_rgb),
+                'W' => Some((245, 246, 250)),
+                'G' => Some((195, 202, 214)),
                 _ => None,
             };
-            pixels.push(px);
+            raw.push(px);
         }
     }
-    SpriteAsset {
-        width: w as u8,
-        height: h as u8,
-        pixels,
-    }
+    SpriteAsset::from_optional_rgb(w as u8, h as u8, &raw)
+}
+
+/// Fallback 14x14 pixel art Poké Ball (official PokéAPI item sprites are bundled in `items_sprites.bin`).
+pub fn build_pokeball_sprite(top_rgb: (u8, u8, u8)) -> SpriteAsset {
+    const PATTERN: &[&str] = &[
+        "....OOOOOO....",
+        "..OOTTTTTTOO..",
+        ".OTTTWWTTTTTO.",
+        ".OTTTWTTTTTTO.",
+        "OTTTTTTTTTTTTO",
+        "OTTTTTTTTTTTTO",
+        "OOOOOOWWOOOOOO",
+        "OOOOOWWWOOOOOO",
+        "OWWWWWWWWWWWWO",
+        "OWWWWWWWWWWWWO",
+        ".OWWWWWWWWWWO.",
+        ".OWGGWWWWWWWO.",
+        "..OOWWWWWWOO..",
+        "....OOOOOO....",
+    ];
+    build_ball_from_pattern(PATTERN, top_rgb, top_rgb)
 }

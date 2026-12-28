@@ -8,11 +8,8 @@ pub mod tray;
 use crate::audio::{SfxKind, play_sfx};
 use crate::config::{AppConfig, AppPaths, ConnectionsConfig, PacingPreset};
 use crate::data::Pokedex;
-use crate::data::packs::{
-    PackFetchOptions, fetch_and_cache_pack_with_options, find_missing_pack_sprites, gen_info,
-    is_pack_cached, load_cached_pack_pair, repair_missing_pack_sprites_with_options,
-};
-use crate::data::species::{PokemonType, Species};
+use crate::data::packs::{ALL_GENERATIONS, gen_info, normalize_enabled_generations};
+use crate::data::species::PokemonType;
 use crate::db::Store;
 use crate::db::models::TrainerSnapshot;
 use crate::game::encounter::{THROW_RESULT_GRACE_SECS, wild_remaining_secs};
@@ -20,7 +17,7 @@ use crate::game::evolution::{PendingEvolution, all_ready_evolutions};
 use crate::game::shop::format_price;
 use crate::game::{GameEngine, TaskSignalKind};
 use crate::gui::ceremony::{CeremonyOutcome, EvolutionCeremony};
-use crate::gui::hub::{HubState, HubTab, PackDownloadProgress, render_trainer_hub_viewport};
+use crate::gui::hub::{HubState, HubTab, render_trainer_hub_viewport};
 use crate::gui::macos_overlay::{OverlaySync, screen_bounds_for_point};
 use crate::gui::pet_viewport::{
     ContextMenuState, ContextSubmenu, GuiCatchAnim, PetRenderCtx, SPEECH_BUBBLE_LIFETIME_SECS,
@@ -43,14 +40,12 @@ use crate::signals::task_context::{
     ActiveTaskDisplay, PinnedTask, SessionTaskTracker, TaskPhase, TaskUpdate,
     is_valid_custom_ticket_pattern,
 };
-use crate::sprites::{SpriteAsset, SpriteBank};
+use crate::sprites::SpriteBank;
 use anyhow::Result;
 use eframe::egui::{self, Pos2, Rect};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::Receiver;
 use std::sync::{Arc, RwLock};
-use std::thread;
 use std::time::{Duration, Instant};
 
 pub struct HeartParticle {
@@ -106,36 +101,9 @@ pub enum GuiAction {
     RefreshConnectors,
     EnablePack(u8),
     DisablePack(u8),
-    RepairPacks,
+    EnableAllPacks,
     ResetSave {
         full_factory: bool,
-    },
-}
-
-enum PackMsg {
-    Progress {
-        epoch: u64,
-        gen_num: u8,
-        current: usize,
-        total: usize,
-        label: String,
-    },
-    Loaded {
-        epoch: u64,
-        gen_num: u8,
-        species: Vec<Species>,
-        sprites: HashMap<(u16, bool), SpriteAsset>,
-        enable_in_config: bool,
-        banner: String,
-        finish: bool,
-    },
-    RepairAllDone {
-        epoch: u64,
-    },
-    Error {
-        epoch: u64,
-        gen_num: u8,
-        err: String,
     },
 }
 
@@ -293,12 +261,6 @@ struct PokeGuiApp {
 
     // Single-instance OS lock & authenticated control channel (held for full GUI lifetime)
     instance_guard: GuiInstanceGuard,
-
-    // Async Gen 2-9 pack downloader / incremental background loader
-    pack_rx: Option<Receiver<PackMsg>>,
-    pack_cancel: Option<Arc<AtomicBool>>,
-    pack_epoch: u64,
-    pack_progress: Option<PackDownloadProgress>,
 }
 
 impl PokeGuiApp {
@@ -349,6 +311,9 @@ impl PokeGuiApp {
         let mut overlay_sync = OverlaySync::new();
         overlay_sync.sync(false);
 
+        let mut textures = TextureBank::with_wakeup(wakeup);
+        textures.set_species_slugs(pokedex.slug_map());
+
         let mut app = Self {
             paths,
             config,
@@ -357,7 +322,7 @@ impl PokeGuiApp {
             store,
             snapshot,
             known_revision,
-            textures: TextureBank::with_wakeup(wakeup),
+            textures,
             tray,
             conn_cfg,
             ticket_pattern_shared,
@@ -397,121 +362,30 @@ impl PokeGuiApp {
             startup_enabled: startup::is_startup_enabled(),
             overlay_sync,
             instance_guard,
-            pack_rx: None,
-            pack_cancel: None,
-            pack_epoch: 1,
-            pack_progress: None,
         };
-        app.start_missing_sprite_repair();
+        app.sync_sprite_generations();
         app
     }
 
-    fn cancel_pending_pack_work(&mut self) {
-        if let Some(ref flag) = self.pack_cancel {
-            flag.store(true, Ordering::Release);
+    fn snapshot_species_ids(&self) -> Vec<u16> {
+        let mut ids = Vec::with_capacity(self.snapshot.box_pokemon.len() + 2);
+        if let Some(ref p) = self.snapshot.active_partner {
+            ids.push(p.species_id);
         }
-        self.pack_cancel = None;
-        self.pack_rx = None;
-        self.pack_progress = None;
-        self.pack_epoch = self.pack_epoch.wrapping_add(1);
+        for m in &self.snapshot.box_pokemon {
+            ids.push(m.species_id);
+        }
+        if let Some(ref w) = self.snapshot.wild_encounter {
+            ids.push(w.species_id);
+        }
+        ids
     }
 
-    fn swap_generation_pair(
-        &mut self,
-        gen_num: u8,
-        species: Vec<Species>,
-        sprites: HashMap<(u16, bool), SpriteAsset>,
-    ) {
-        self.pokedex.replace_generation(gen_num, species);
-        self.sprites.replace_generation(gen_num, sprites);
-        if let Some(info) = gen_info(gen_num) {
-            self.textures
-                .invalidate_species_range(info.start_id, info.end_id);
-        }
-    }
-
-    /// Automatically detects any missing sprites in already-cached Gen 2–9 packs and repairs
-    /// them in the background without forcing a full re-download.
-    fn start_missing_sprite_repair(&mut self) {
-        if self.pack_rx.is_some() {
-            return;
-        }
-        let missing_by_gen = find_missing_pack_sprites(
-            &self.paths.packs_dir,
-            &self.config.gameplay.enabled_generations,
-            &self.sprites,
-        );
-        if missing_by_gen.is_empty() {
-            return;
-        }
-        let total_missing: usize = missing_by_gen.iter().map(|(_, m)| m.len()).sum();
-        let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let epoch = self.pack_epoch;
-        let packs_dir = self.paths.packs_dir.clone();
-        self.pack_rx = Some(rx);
-        self.pack_cancel = Some(Arc::clone(&cancel));
-        self.pack_progress = Some(PackDownloadProgress {
-            gen_num: missing_by_gen[0].0,
-            current: 0,
-            total: total_missing,
-            label: "Repairing missing sprites...".to_string(),
-            error: None,
-        });
-        thread::spawn(move || {
-            let opts = PackFetchOptions {
-                cancel: Some(Arc::clone(&cancel)),
-                ..Default::default()
-            };
-            for (gen_num, missing) in missing_by_gen {
-                if cancel.load(Ordering::Acquire) {
-                    return;
-                }
-                let tx_p = tx.clone();
-                match repair_missing_pack_sprites_with_options(
-                    &packs_dir,
-                    gen_num,
-                    &missing,
-                    &opts,
-                    |cur, tot| {
-                        let _ = tx_p.send(PackMsg::Progress {
-                            epoch,
-                            gen_num,
-                            current: cur,
-                            total: tot,
-                            label: "Repairing missing sprites".to_string(),
-                        });
-                    },
-                ) {
-                    Ok(count) if count > 0 => {
-                        if let Ok((species, sprites)) = load_cached_pack_pair(&packs_dir, gen_num) {
-                            let _ = tx.send(PackMsg::Loaded {
-                                epoch,
-                                gen_num,
-                                species,
-                                sprites,
-                                enable_in_config: false,
-                                banner: format!("Repaired {count} missing Gen {gen_num} sprites!"),
-                                finish: false,
-                            });
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => {
-                        if !cancel.load(Ordering::Acquire) {
-                            let _ = tx.send(PackMsg::Error {
-                                epoch,
-                                gen_num,
-                                err: e.to_string(),
-                            });
-                        }
-                    }
-                }
-            }
-            if !cancel.load(Ordering::Acquire) {
-                let _ = tx.send(PackMsg::RepairAllDone { epoch });
-            }
-        });
+    fn sync_sprite_generations(&mut self) {
+        let keep_ids = self.snapshot_species_ids();
+        let _ = self
+            .sprites
+            .sync_generations(&self.config.gameplay.enabled_generations, &keep_ids);
     }
 
     fn current_mood(&self) -> CompanionMood {
@@ -822,93 +696,7 @@ impl PokeGuiApp {
             }
         }
 
-        // 3. Async Gen 2-9 pack downloads & background pair swaps (epoch-guarded against resets)
-        let mut pack_msgs = Vec::new();
-        if let Some(ref rx) = self.pack_rx {
-            while let Ok(msg) = rx.try_recv() {
-                pack_msgs.push(msg);
-            }
-        }
-        let mut finish_pack = false;
-        let current_epoch = self.pack_epoch;
-        for msg in pack_msgs {
-            match msg {
-                PackMsg::Progress {
-                    epoch,
-                    gen_num,
-                    current,
-                    total,
-                    label,
-                } => {
-                    if epoch != current_epoch {
-                        continue;
-                    }
-                    self.pack_progress = Some(PackDownloadProgress {
-                        gen_num,
-                        current,
-                        total,
-                        label,
-                        error: None,
-                    });
-                }
-                PackMsg::Loaded {
-                    epoch,
-                    gen_num,
-                    species,
-                    sprites,
-                    enable_in_config,
-                    banner,
-                    finish,
-                } => {
-                    if epoch != current_epoch {
-                        continue;
-                    }
-                    if enable_in_config && !self.config.gameplay.enabled_generations.contains(&gen_num)
-                    {
-                        self.config.gameplay.enabled_generations.push(gen_num);
-                        self.config.gameplay.enabled_generations.sort();
-                        let _ = self.config.save(&self.paths);
-                    }
-                    self.swap_generation_pair(gen_num, species, sprites);
-                    self.hub.status_banner = Some(banner);
-                    if finish {
-                        finish_pack = true;
-                    }
-                }
-                PackMsg::RepairAllDone { epoch } => {
-                    if epoch != current_epoch {
-                        continue;
-                    }
-                    finish_pack = true;
-                }
-                PackMsg::Error {
-                    epoch,
-                    gen_num,
-                    err,
-                } => {
-                    if epoch != current_epoch {
-                        continue;
-                    }
-                    self.pack_progress = Some(PackDownloadProgress {
-                        gen_num,
-                        current: 0,
-                        total: 1,
-                        label: String::new(),
-                        error: Some(err),
-                    });
-                    finish_pack = true;
-                }
-            }
-        }
-        if finish_pack {
-            self.pack_rx = None;
-            self.pack_cancel = None;
-            if self.pack_progress.as_ref().is_some_and(|p| p.error.is_none()) {
-                self.pack_progress = None;
-            }
-        }
-
-        // 4. SQLite WAL multi-process sync & wrapped CLI mood signal (250ms visible / 500ms hidden)
+        // 3. SQLite WAL multi-process sync & wrapped CLI mood signal (250ms visible / 500ms hidden)
         let db_poll_interval = if self.pet_visible || self.hub_open {
             DB_POLL_VISIBLE_INTERVAL
         } else {
@@ -1101,10 +889,11 @@ impl PokeGuiApp {
                     &self.pokedex,
                     species_id,
                     nickname,
-                    self.config.gameplay.shiny_odds_denom,
+                    self.config.gameplay.starter_shiny_odds_denom,
                 ) {
                     Ok(mon) => {
                         self.reload_snapshot();
+                        self.sprites.ensure_species_loaded([mon.species_id]);
                         let display_name = {
                             let sp_name = self
                                 .pokedex
@@ -1114,15 +903,22 @@ impl PokeGuiApp {
                             mon.display_name(sp_name).to_string()
                         };
                         play_sfx(&self.config.audio, SfxKind::Catch);
-                        self.celebrating_until = Some(Instant::now() + Duration::from_secs(5));
-                        self.set_toast(format!(
-                            "Welcome, {}{}!",
-                            display_name,
-                            if mon.is_shiny { " ★SHINY" } else { "" }
-                        ));
-                        self.hub.status_banner = Some(format!(
-                            "Partner chosen: {display_name}! Look for them floating on your desktop."
-                        ));
+                        if mon.is_shiny {
+                            self.celebrating_until = Some(Instant::now() + Duration::from_secs(8));
+                            self.set_toast_with_tone(
+                                format!("★ SHINY STARTER! Welcome, {display_name} ★!"),
+                                SpeechTone::Milestone,
+                            );
+                            self.hub.status_banner = Some(format!(
+                                "★ WHOA! Your starter {display_name} is SHINY! Look for them sparkling on your desktop."
+                            ));
+                        } else {
+                            self.celebrating_until = Some(Instant::now() + Duration::from_secs(5));
+                            self.set_toast(format!("Welcome, {display_name}!"));
+                            self.hub.status_banner = Some(format!(
+                                "Partner chosen: {display_name}! Look for them floating on your desktop."
+                            ));
+                        }
                         if !self.pet_visible {
                             self.pet_visible = true;
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1365,127 +1161,49 @@ impl PokeGuiApp {
                 self.hub.status_banner = Some("Refreshing connector status in background...".to_string());
             }
             GuiAction::EnablePack(gen_num) => {
-                if is_pack_cached(&self.paths.packs_dir, gen_num) {
+                if (1..=9).contains(&gen_num) {
                     if !self.config.gameplay.enabled_generations.contains(&gen_num) {
                         self.config.gameplay.enabled_generations.push(gen_num);
-                        self.config.gameplay.enabled_generations.sort();
+                        self.config.gameplay.enabled_generations =
+                            normalize_enabled_generations(&self.config.gameplay.enabled_generations);
                         let _ = self.config.save(&self.paths);
                     }
-                    if let Ok((species, sprites)) =
-                        load_cached_pack_pair(&self.paths.packs_dir, gen_num)
-                    {
-                        self.swap_generation_pair(gen_num, species, sprites);
-                    }
-                    self.start_missing_sprite_repair();
+                    self.pokedex
+                        .set_enabled_generations(&self.config.gameplay.enabled_generations);
+                    self.sync_sprite_generations();
                     self.hub.status_banner =
-                        Some(format!("Enabled cached Generation {gen_num} pack!"));
-                } else {
-                    self.cancel_pending_pack_work();
-                    let (tx, rx) = mpsc::channel();
-                    let cancel = Arc::new(AtomicBool::new(false));
-                    let epoch = self.pack_epoch;
-                    let packs_dir = self.paths.packs_dir.clone();
-                    self.pack_rx = Some(rx);
-                    self.pack_cancel = Some(Arc::clone(&cancel));
-                    self.pack_progress = Some(PackDownloadProgress {
-                        gen_num,
-                        current: 0,
-                        total: 1,
-                        label: "Starting...".to_string(),
-                        error: None,
-                    });
-                    thread::spawn(move || {
-                        let opts = PackFetchOptions {
-                            cancel: Some(Arc::clone(&cancel)),
-                            ..Default::default()
-                        };
-                        let res = fetch_and_cache_pack_with_options(
-                            &packs_dir,
-                            gen_num,
-                            &opts,
-                            |cur, total, lbl| {
-                                let _ = tx.send(PackMsg::Progress {
-                                    epoch,
-                                    gen_num,
-                                    current: cur,
-                                    total,
-                                    label: lbl.to_string(),
-                                });
-                            },
-                        );
-                        match res {
-                            Ok(_) => {
-                                if !cancel.load(Ordering::Acquire) {
-                                    match load_cached_pack_pair(&packs_dir, gen_num) {
-                                        Ok((species, sprites)) => {
-                                            let _ = tx.send(PackMsg::Loaded {
-                                                epoch,
-                                                gen_num,
-                                                species,
-                                                sprites,
-                                                enable_in_config: true,
-                                                banner: format!(
-                                                    "Generation {gen_num} pack downloaded and enabled!"
-                                                ),
-                                                finish: true,
-                                            });
-                                        }
-                                        Err(e) => {
-                                            let _ = tx.send(PackMsg::Error {
-                                                epoch,
-                                                gen_num,
-                                                err: e.to_string(),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                if !cancel.load(Ordering::Acquire) {
-                                    let _ = tx.send(PackMsg::Error {
-                                        epoch,
-                                        gen_num,
-                                        err: e.to_string(),
-                                    });
-                                }
-                            }
-                        }
-                    });
+                        Some(format!("Enabled Generation {gen_num} (offline)!"));
                 }
             }
             GuiAction::DisablePack(gen_num) => {
-                if gen_num != 1 {
+                if self.config.gameplay.enabled_generations.len() > 1
+                    && self.config.gameplay.enabled_generations.contains(&gen_num)
+                {
                     self.config
                         .gameplay
                         .enabled_generations
                         .retain(|&g| g != gen_num);
                     let _ = self.config.save(&self.paths);
-                    self.pokedex.remove_generation(gen_num);
-                    self.sprites.remove_generation(gen_num);
+                    self.pokedex
+                        .set_enabled_generations(&self.config.gameplay.enabled_generations);
+                    self.sync_sprite_generations();
                     if let Some(info) = gen_info(gen_num) {
                         self.textures
                             .invalidate_species_range(info.start_id, info.end_id);
                     }
-                    self.hub.status_banner = Some(format!("Disabled Generation {gen_num} pack."));
+                    self.hub.status_banner = Some(format!("Disabled Generation {gen_num}."));
                 }
             }
-            GuiAction::RepairPacks => {
-                let missing = find_missing_pack_sprites(
-                    &self.paths.packs_dir,
-                    &self.config.gameplay.enabled_generations,
-                    &self.sprites,
-                );
-                if missing.is_empty() {
-                    self.hub.status_banner =
-                        Some("All enabled generation sprites are already complete!".to_string());
-                } else {
-                    self.start_missing_sprite_repair();
-                }
+            GuiAction::EnableAllPacks => {
+                self.config.gameplay.enabled_generations = ALL_GENERATIONS.to_vec();
+                let _ = self.config.save(&self.paths);
+                self.pokedex
+                    .set_enabled_generations(&self.config.gameplay.enabled_generations);
+                self.sync_sprite_generations();
+                self.hub.status_banner =
+                    Some("Enabled all 9 generations (#0001–#1025) offline!".to_string());
             }
             GuiAction::ResetSave { full_factory } => {
-                if full_factory {
-                    self.cancel_pending_pack_work();
-                }
                 if let Ok(()) = GameEngine::reset_save(
                     &mut self.store,
                     &self.paths,
@@ -1498,16 +1216,11 @@ impl PokeGuiApp {
                     self.conn_refresh.store(true, Ordering::Release);
                     if full_factory {
                         self.textures.on_pack_reset();
-                        for gen_num in 2..=9u8 {
-                            self.pokedex.remove_generation(gen_num);
-                            self.sprites.remove_generation(gen_num);
-                            if let Some(info) = gen_info(gen_num) {
-                                self.textures
-                                    .invalidate_species_range(info.start_id, info.end_id);
-                            }
-                        }
+                        self.pokedex
+                            .set_enabled_generations(&self.config.gameplay.enabled_generations);
                     }
                     self.reload_snapshot();
+                    self.sync_sprite_generations();
                     self.ceremony = None;
                     self.catch_anim = None;
                     self.hover_active_until = None;
@@ -1530,9 +1243,6 @@ impl PokeGuiApp {
 impl Drop for PokeGuiApp {
     fn drop(&mut self) {
         self.conn_stop.store(true, Ordering::Relaxed);
-        if let Some(ref flag) = self.pack_cancel {
-            flag.store(true, Ordering::Release);
-        }
     }
 }
 
@@ -1851,7 +1561,6 @@ impl eframe::App for PokeGuiApp {
                 active_task_display.as_ref(),
                 self.task_tracker.pinned_task(),
                 &self.connector_statuses,
-                self.pack_progress.as_ref(),
                 self.startup_enabled,
                 elapsed_ms,
             );
@@ -1907,7 +1616,7 @@ impl eframe::App for PokeGuiApp {
             has_ceremony: self.ceremony.is_some(),
             has_catch_anim: self.catch_anim.is_some(),
             has_hearts: !self.hearts.is_empty(),
-            has_pack_job: self.pack_rx.is_some(),
+            has_pack_job: false,
             has_pending_gif_uploads: self.textures.has_pending_uploads(),
             next_gif_frame_ms: self.textures.frame_next_anim_delay_ms(),
             mood,
@@ -1948,8 +1657,8 @@ pub fn run_native_gui() -> Result<()> {
     };
 
     let config = AppConfig::load_or_create(&paths)?;
-    let pokedex = Pokedex::load(&paths.packs_dir, &config.gameplay.enabled_generations)?;
-    let sprites = SpriteBank::load(&paths.packs_dir, &config.gameplay.enabled_generations)?;
+    let pokedex = Pokedex::load(&config.gameplay.enabled_generations)?;
+    let sprites = SpriteBank::load(&config.gameplay.enabled_generations)?;
     let store = Store::open(&paths.db_file, &config.trainer_name)?;
     let snapshot = store.load_snapshot()?;
 

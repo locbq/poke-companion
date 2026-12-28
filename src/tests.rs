@@ -47,8 +47,7 @@ fn test_paths(dir: &Path) -> AppPaths {
 
 #[test]
 fn gen1_pokedex_has_151_species_and_all_first_stage_starters() {
-    let tmp = TempDir::new().unwrap();
-    let dex = Pokedex::load(tmp.path(), &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     assert_eq!(dex.count(), 151);
 
     let starters = dex.starter_choices();
@@ -68,7 +67,7 @@ fn gen1_pokedex_has_151_species_and_all_first_stage_starters() {
     assert!(!starters.iter().any(|s| s.id == 6)); // Charizard
     assert!(!starters.iter().any(|s| s.id == 150)); // Mewtwo
 
-    // All evolution targets resolve cleanly
+    // All evolution targets resolve cleanly across the bundled National Dex
     for sp in dex.all() {
         for rule in &sp.evolutions {
             assert!(dex.get(rule.to).is_some(), "missing target {}", rule.to);
@@ -78,29 +77,196 @@ fn gen1_pokedex_has_151_species_and_all_first_stage_starters() {
 
 #[test]
 fn gen1_sprites_pack_loads_all_302_full_native_pixel_assets() {
-    let tmp = TempDir::new().unwrap();
-    let bank = SpriteBank::load(tmp.path(), &[1]).unwrap();
+    let bank = SpriteBank::load(&[1]).unwrap();
     assert_eq!(bank.count(), 302); // 151 normal + 151 shiny
 
     let pika_norm = bank.get(25, false);
     let pika_shiny = bank.get(25, true);
     assert!(pika_norm.width > 0 && pika_norm.height > 0);
-    assert_ne!(pika_norm.pixels, pika_shiny.pixels);
+    assert_ne!(pika_norm.palette, pika_shiny.palette);
 
     let charmander = bank.get(4, false);
     assert!(charmander.width >= 34 && charmander.height >= 38);
 
-    // Round-trip PKSP encoding
+    // Round-trip compact indexed PKSP encoding
     let encoded = encode_sprite_pack(&[(25, false, pika_norm.clone())]).unwrap();
     let mut decoded = HashMap::new();
     decode_sprite_pack(&encoded, &mut decoded).unwrap();
-    assert_eq!(decoded.get(&(25, false)).unwrap().pixels, pika_norm.pixels);
+    let roundtrip = decoded.get(&(25, false)).unwrap();
+    assert_eq!(roundtrip, pika_norm);
+    assert_eq!(std::mem::size_of_val(&roundtrip.pixels[0]), 1);
+}
+
+#[test]
+fn all_9_generations_bundled_offline_special_exclusions_cross_gen_evos_and_balls() {
+    use crate::data::packs::ALL_GENERATIONS;
+    use crate::game::encounter::{RarityTier, species_rarity};
+    use crate::game::evolution::all_ready_evolutions;
+    use std::collections::BTreeMap;
+
+    let dex = Pokedex::load(&ALL_GENERATIONS).unwrap();
+    assert_eq!(dex.count(), 1025);
+
+    let bank = SpriteBank::load(&ALL_GENERATIONS).unwrap();
+    assert_eq!(bank.count(), 2050); // 1,025 normal + 1,025 shiny
+
+    // Spot-check Gen 6-9 sprites & Showdown slugs
+    for pid in [656u16, 722, 810, 906, 1025] {
+        assert!(bank.has(pid, false), "missing normal sprite #{pid}");
+        assert!(bank.has(pid, true), "missing shiny sprite #{pid}");
+        let sp = dex.get(pid).unwrap();
+        assert!(!sp.showdown_slug().is_empty());
+    }
+
+    // Featured starters (all 27 regional starters + Pikachu + Eevee = 29) pinned at top
+    let starters = dex.starter_choices();
+    assert!(starters.len() >= 400);
+    let top29: Vec<u16> = starters.iter().take(29).map(|s| s.id).collect();
+    assert!(top29.contains(&1) && top29.contains(&25) && top29.contains(&133));
+    assert!(top29.contains(&155) && top29.contains(&258) && top29.contains(&393));
+    assert!(top29.contains(&501) && top29.contains(&656) && top29.contains(&722));
+    assert!(top29.contains(&813) && top29.contains(&906));
+
+    // Pikachu (#25) stays selectable alongside Pichu (#172) when Gen 2 is enabled!
+    assert!(dex.is_valid_starter(25));
+    assert!(dex.is_valid_starter(172));
+
+    // Legendaries, Mythicals, Paradox Pokémon, and Ultra Beasts MUST be excluded from starters
+    // AND classified as Legendary rarity tier!
+    for special_id in [150u16, 151, 384, 793, 799, 803, 984, 987, 1006, 1023, 1025] {
+        assert!(
+            !dex.is_valid_starter(special_id),
+            "Special species #{special_id} must NOT be a starter"
+        );
+        let sp = dex.get(special_id).unwrap();
+        assert_eq!(
+            species_rarity(sp),
+            RarityTier::Legendary,
+            "Special species #{special_id} ({}) must be Legendary tier",
+            sp.name
+        );
+    }
+
+    // Cross-gen & branched evolutions: Eevee has all 8 branches across Gen 1-6, and only 3 in Gen 1-only
+    let mut inv = BTreeMap::new();
+    for key in [
+        "fire_stone",
+        "water_stone",
+        "thunder_stone",
+        "leaf_stone",
+        "moon_stone",
+        "sun_stone",
+        "prism_stone",
+        "link_cable",
+    ] {
+        inv.insert(key.to_string(), 3);
+    }
+    let eevee_mon = crate::db::models::CaughtPokemon {
+        id: 1,
+        species_id: 133,
+        nickname: None,
+        level: 25,
+        exp: 1000,
+        is_shiny: false,
+        friendship: 70,
+        everstone: false,
+        caught_at: String::new(),
+        caught_via: "starter".to_string(),
+    };
+    let eevee_all = all_ready_evolutions(&eevee_mon, &dex, &inv);
+    assert_eq!(eevee_all.len(), 8, "Eevee should expose all 8 Eeveelutions");
+
+    let dex_gen1 = Pokedex::load(&[1]).unwrap();
+    let eevee_g1 = all_ready_evolutions(&eevee_mon, &dex_gen1, &inv);
+    assert_eq!(eevee_g1.len(), 3, "Gen 1-only should gate Eevee to 3 Kanto forms");
+
+    // Multi-branch level evolutions: Tyrogue (#236) at Lv 20 offers all 3 Hitmons!
+    let tyrogue_mon = crate::db::models::CaughtPokemon {
+        species_id: 236,
+        level: 20,
+        ..eevee_mon.clone()
+    };
+    let tyrogue_evos = all_ready_evolutions(&tyrogue_mon, &dex, &inv);
+    assert_eq!(tyrogue_evos.len(), 3);
+
+    // Disabling Gen 2 preserves caught Gen 2 metadata & sprites via sync_generations
+    let mut dex_toggle = dex.clone();
+    assert!(dex_toggle.disable_generation(2));
+    assert!(!dex_toggle.is_species_enabled(197)); // Umbreon filtered out of active dex/wild
+    assert_eq!(dex_toggle.get(197).unwrap().name, "Umbreon");
+    let mut bank_toggle = SpriteBank::load(&[1]).unwrap();
+    bank_toggle.sync_generations(&[1], &[197]).unwrap();
+    assert!(bank_toggle.has(197, false));
+
+    // Official PokéAPI item sprites bundled offline for all 12 PokéMart items (including authentic Ultra & Great Ball!)
+    for item in crate::game::shop::SHOP_CATALOG {
+        let sp = bank
+            .item_sprite(item.key)
+            .unwrap_or_else(|| panic!("missing official bundled item sprite for {}", item.key));
+        assert!(sp.width > 0 && sp.height > 0 && !sp.palette.is_empty());
+    }
+    let poke = bank.pokeball_for("poke_ball");
+    let great = bank.pokeball_for("great_ball");
+    let ultra = bank.pokeball_for("ultra_ball");
+    assert_ne!(poke, great);
+    assert_ne!(poke, ultra);
+    assert_ne!(great, ultra);
+    assert!(
+        ultra
+            .palette
+            .iter()
+            .any(|&(r, g, b)| r > 180 && g > 140 && b < 110),
+        "Official Ultra Ball sprite must contain golden-yellow stripe pixels"
+    );
+    assert!(
+        great
+            .palette
+            .iter()
+            .any(|&(r, g, b)| r > 160 && g < 100 && b < 100),
+        "Official Great Ball sprite must contain red accent pixels"
+    );
+    assert!(
+        great
+            .palette
+            .iter()
+            .any(|&(r, _g, b)| b > 150 && r < 120),
+        "Official Great Ball sprite must contain blue dome pixels"
+    );
+}
+
+#[test]
+fn starter_shiny_default_odds_and_existing_config_preservation() {
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    paths.ensure_dirs().unwrap();
+
+    // Fresh default config enables all 9 gens + 1/32 starter shiny rate
+    let fresh = AppConfig::default();
+    assert_eq!(fresh.gameplay.enabled_generations, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(fresh.gameplay.starter_shiny_odds_denom, 32);
+
+    // Existing v0.3.0 config with enabled_generations = [1] is preserved untouched on upgrade!
+    std::fs::write(
+        &paths.config_file,
+        "trainer_name = \"Red\"\n\n[gameplay]\nenabled_generations = [1]\nshiny_odds_denom = 128\n",
+    )
+    .unwrap();
+    let upgraded = AppConfig::load_or_create(&paths).unwrap();
+    assert_eq!(upgraded.gameplay.enabled_generations, vec![1]);
+    assert_eq!(upgraded.gameplay.starter_shiny_odds_denom, 32);
+
+    // Starter shiny roll: denom=1 always rolls shiny; Paradox species rejected
+    let dex = Pokedex::load(&[1, 9]).unwrap();
+    let mut store = Store::open(&paths.db_file, "Red").unwrap();
+    assert!(GameEngine::choose_starter(&mut store, &dex, 984, None, 32).is_err());
+    let shiny_starter = GameEngine::choose_starter(&mut store, &dex, 906, None, 1).unwrap();
+    assert!(shiny_starter.is_shiny);
 }
 
 #[test]
 fn starter_leveling_evolution_everstone_and_item_evolutions() {
     let tmp = TempDir::new().unwrap();
-    let dex = Pokedex::load(tmp.path(), &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let mut store = Store::open(&tmp.path().join("save.db"), "Ash").unwrap();
     let mut cfg = AppConfig::default();
     cfg.gameplay.pacing = PacingPreset::Fast;
@@ -193,7 +359,7 @@ fn starter_leveling_evolution_everstone_and_item_evolutions() {
 fn wild_encounter_catching_partner_switch_sqlite_sync_and_sprite_free_card() {
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("save.db");
-    let dex = Pokedex::load(tmp.path(), &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let cfg = AppConfig::default();
 
     // Two concurrent SQLite WAL handles simulating GUI + CLI tab
@@ -286,7 +452,7 @@ fn wild_encounter_catching_partner_switch_sqlite_sync_and_sprite_free_card() {
 fn reset_save_game_only_and_full_factory() {
     let tmp = TempDir::new().unwrap();
     let paths = test_paths(tmp.path());
-    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let mut cfg = AppConfig::default();
     cfg.hud.pet_size = "large".to_string();
     cfg.gameplay.pacing = PacingPreset::Fast;
@@ -657,7 +823,7 @@ fn shell_init_guards_against_recursive_wrapping_and_stones_normalize_to_shop() {
 fn dex_filtered_scroll_bounds_and_box_level_evo() {
     let tmp = TempDir::new().unwrap();
     let paths = test_paths(tmp.path());
-    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let cfg = AppConfig::default();
     let mut store = Store::open(&paths.db_file, "Blue").unwrap();
 
@@ -760,7 +926,7 @@ fn git_watcher_detects_new_commit_in_real_repo() {
 fn legends_manual_evolution_ready_list_everstone_and_eevee_branches() {
     let tmp = TempDir::new().unwrap();
     let paths = test_paths(tmp.path());
-    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let mut cfg = AppConfig::default();
     cfg.gameplay.pacing = PacingPreset::Fast;
     let mut store = Store::open(&paths.db_file, "Akari").unwrap();
@@ -932,52 +1098,15 @@ fn multi_monitor_negative_x_portrait_display_keeps_hover_and_menu_on_pets_screen
 }
 
 #[test]
-fn incomplete_gen_pack_detects_missing_sprites_and_merges_repairs_atomically() {
-    use crate::data::packs::{
-        find_missing_pack_sprites, merge_and_save_pack_sprites, pack_json_path, pack_sprites_path,
-    };
-
-    let tmp = TempDir::new().unwrap();
-    let packs_dir = tmp.path();
-
-    // Simulate a partially downloaded Gen 2 pack (only Cleffa #173 present; Totodile #158 missing!)
-    let gen1 = SpriteBank::load(packs_dir, &[1]).unwrap();
-    let sample_sprite = gen1.get(25, false).clone();
-    std::fs::write(pack_json_path(packs_dir, 2), "[]").unwrap();
-    let partial_bin = encode_sprite_pack(&[(173, false, sample_sprite.clone())]).unwrap();
-    std::fs::write(pack_sprites_path(packs_dir, 2), partial_bin).unwrap();
-
-    let bank_before = SpriteBank::load(packs_dir, &[1, 2]).unwrap();
-    assert!(bank_before.has(173, false));
-    assert!(!bank_before.has(158, false));
-
-    let missing = find_missing_pack_sprites(packs_dir, &[1, 2], &bank_before);
-    assert_eq!(missing.len(), 1);
-    assert_eq!(missing[0].0, 2);
-    assert!(missing[0].1.contains(&(158, false)));
-    assert!(!missing[0].1.contains(&(173, false)));
-
-    // Merge repaired Totodile (#158) normal & shiny without losing existing Cleffa (#173)!
-    let added = merge_and_save_pack_sprites(
-        packs_dir,
-        2,
-        vec![
-            (158, false, sample_sprite.clone()),
-            (158, true, sample_sprite),
-        ],
-    )
-    .unwrap();
-    assert_eq!(added, 2);
-
-    let bank_after = SpriteBank::load(packs_dir, &[1, 2]).unwrap();
-    assert!(bank_after.has(173, false));
-    assert!(bank_after.has(158, false));
-    assert!(bank_after.has(158, true));
-
-    // Candidate URLs must prefer jsDelivr CDN and fall back to raw.githubusercontent.com
-    let urls = crate::data::packs::sprite_candidate_urls(152, false, None);
-    assert!(urls[0].starts_with("https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/"));
-    assert!(urls[1].starts_with("https://raw.githubusercontent.com/PokeAPI/sprites/master/"));
+fn offline_generation_toggles_keep_at_least_one_enabled_and_support_gen1_toggle() {
+    let mut dex = Pokedex::load(&[1, 9]).unwrap();
+    assert_eq!(dex.count(), 151 + 120);
+    // Gen 1 can now be disabled when another generation is active
+    assert!(dex.disable_generation(1));
+    assert_eq!(dex.count(), 120);
+    // Last remaining generation cannot be disabled
+    assert!(!dex.disable_generation(9));
+    assert_eq!(dex.count(), 120);
 }
 
 #[test]
@@ -1067,7 +1196,7 @@ fn wild_encounter_rarity_tiers_timeout_flee_and_no_flee_on_miss() {
     use rand::rngs::StdRng;
 
     let tmp = TempDir::new().unwrap();
-    let dex = Pokedex::load(tmp.path(), &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
 
     // Rarity classification & stage weights
     assert_eq!(species_rarity(dex.get(16).unwrap()), RarityTier::Common); // Pidgey (255)
@@ -1566,7 +1695,7 @@ fn replaying_level_and_item_evolutions_leaves_save_state_and_revision_unchanged(
     use crate::game::is_stale_action_error;
 
     let tmp = TempDir::new().unwrap();
-    let dex = Pokedex::load(tmp.path(), &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let mut store = Store::open(&tmp.path().join("evo_replay.db"), "Ash").unwrap();
     let mut cfg = AppConfig::default();
     cfg.gameplay.pacing = PacingPreset::Fast;
@@ -1727,7 +1856,7 @@ fn concurrent_connections_preserve_totals_single_ball_encounter_identity_and_sin
 
     let tmp = TempDir::new().unwrap();
     let db_path = tmp.path().join("concurrent.db");
-    let dex = Arc::new(Pokedex::load(tmp.path(), &[1]).unwrap());
+    let dex = Arc::new(Pokedex::load(&[1]).unwrap());
 
     // Initialize DB schema once
     let _init = Store::open(&db_path, "Red").unwrap();
@@ -1962,7 +2091,7 @@ fn concurrent_connections_preserve_totals_single_ball_encounter_identity_and_sin
 #[test]
 fn query_plans_and_status_projection_avoid_materializing_large_box() {
     let tmp = TempDir::new().unwrap();
-    let dex = Pokedex::load(tmp.path(), &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let mut store = Store::open(&tmp.path().join("large_box.db"), "Blue").unwrap();
     let cfg = AppConfig::default();
 
@@ -2132,7 +2261,7 @@ fn launcher_idle_one_minute_avoids_snapshot_reloads_cli_scans_and_idle_redraws()
     for (large_box, with_gui) in [(false, false), (true, true)] {
         let tmp = TempDir::new().unwrap();
         let paths = test_paths(tmp.path());
-        let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+        let dex = Pokedex::load(&[1]).unwrap();
         let cfg = AppConfig::default();
         let mut store = Store::open(&paths.db_file, "IdleTester").unwrap();
         GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
@@ -2216,7 +2345,7 @@ fn launcher_responds_to_input_resize_external_updates_countdown_and_cli_recheck(
 
     let tmp = TempDir::new().unwrap();
     let paths = test_paths(tmp.path());
-    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let mut cfg = AppConfig::default();
     let mut store = Store::open(&paths.db_file, "Responsive").unwrap();
     GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
@@ -2806,7 +2935,7 @@ fn cross_process_and_cross_source_dedup_counts_one_turn_once_and_preserves_disti
 
     let tmp = TempDir::new().unwrap();
     let paths = test_paths(tmp.path());
-    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let cfg = AppConfig::default();
 
     let mut gui_store = Store::open(&paths.db_file, "DedupTrainer").unwrap();
@@ -2898,402 +3027,90 @@ fn cross_process_and_cross_source_dedup_counts_one_turn_once_and_preserves_disti
     assert_eq!(gui_store.load_snapshot().unwrap().profile.total_tasks, 3);
 }
 
+#[cfg(feature = "desktop")]
 #[test]
-fn pack_download_coalesces_shared_chain_honors_429_404_recovers_in_parallel_and_supports_cancel() {
-    use crate::data::packs::{
-        PackFetchOptions, fetch_and_cache_pack_with_options, is_pack_cached,
-        load_cached_pack_pair, read_pack_manifest,
-    };
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+fn animated_gif_urls_cover_gen1_to_gen9_and_bounded_static_cache_evicts_lru() {
+    use crate::gui::textures::{BoundedTextureCache, GifPoolConfig, animated_gif_candidate_urls};
+    use std::sync::Arc;
 
-    // Build a valid 2x2 opaque red PNG in memory for sprite fixture responses
-    let mut png_bytes = Vec::new();
-    {
-        let mut img = image::RgbaImage::new(2, 2);
-        for px in img.pixels_mut() {
-            *px = image::Rgba([220, 40, 40, 255]);
-        }
-        let mut cur = std::io::Cursor::new(&mut png_bytes);
-        img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
-    }
-    let png_bytes = Arc::new(png_bytes);
+    let dex = Pokedex::load(&[1, 6, 9]).unwrap();
+    let mut cfg = GifPoolConfig::default_for_dir(std::path::PathBuf::from("/tmp/anim"));
+    cfg.species_slugs = Arc::new(dex.slug_map());
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
+    // Gen 1-5 (#25 Pikachu): PokeAPI Gen 5 official 2D animated GIFs
+    let pika_urls = animated_gif_candidate_urls(25, false, &cfg);
+    assert!(pika_urls[0].contains("/generation-v/black-white/animated/25.gif"));
+    let pika_shiny = animated_gif_candidate_urls(25, true, &cfg);
+    assert!(pika_shiny[0].contains("/generation-v/black-white/animated/shiny/25.gif"));
 
-    let chain_hits = Arc::new(AtomicUsize::new(0));
-    let perm404_hits = Arc::new(AtomicUsize::new(0));
-    let rate429_hits = Arc::new(AtomicUsize::new(0));
-    let transient503_hits = Arc::new(AtomicUsize::new(0));
-    let slow_mode = Arc::new(AtomicBool::new(false));
-    let stop_srv = Arc::new(AtomicBool::new(false));
-
-    let chain_hits_s = Arc::clone(&chain_hits);
-    let perm404_s = Arc::clone(&perm404_hits);
-    let rate429_s = Arc::clone(&rate429_hits);
-    let transient503_s = Arc::clone(&transient503_hits);
-    let slow_s = Arc::clone(&slow_mode);
-    let stop_s = Arc::clone(&stop_srv);
-    let png_s = Arc::clone(&png_bytes);
-    let base_s = base_url.clone();
-
-    let server_thread = std::thread::spawn(move || {
-        listener.set_nonblocking(true).unwrap();
-        while !stop_s.load(Ordering::Acquire) {
-            let Ok((stream, _)) = listener.accept() else {
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            };
-            let chain_hits = Arc::clone(&chain_hits_s);
-            let perm404 = Arc::clone(&perm404_s);
-            let rate429 = Arc::clone(&rate429_s);
-            let transient503 = Arc::clone(&transient503_s);
-            let slow = Arc::clone(&slow_s);
-            let png = Arc::clone(&png_s);
-            let base = base_s.clone();
-
-            std::thread::spawn(move || {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut reader = BufReader::new(&stream);
-                let mut req_line = String::new();
-                if reader.read_line(&mut req_line).is_err() {
-                    return;
-                }
-                let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-                // Drain remaining request headers
-                loop {
-                    let mut h = String::new();
-                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" || h == "\n" {
-                        break;
-                    }
-                }
-
-                let mut out = &stream;
-                if slow.load(Ordering::Acquire) {
-                    std::thread::sleep(Duration::from_millis(350));
-                }
-
-                if let Some(pid_str) = path.strip_prefix("/api/v2/pokemon/") {
-                    let body = format!(
-                        r#"{{"name":"poke-{pid_str}","types":[{{"type":{{"name":"grass"}}}}],"sprites":{{}}}}"#
-                    );
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = out.write_all(resp.as_bytes());
-                } else if path.starts_with("/api/v2/pokemon-species/") {
-                    let body = format!(
-                        r#"{{"capture_rate":45,"is_legendary":false,"is_mythical":false,"evolves_from_species":null,"flavor_text_entries":[{{"language":{{"name":"en"}},"flavor_text":"Fixture entry."}}],"evolution_chain":{{"url":"{base}/api/v2/evolution-chain/79"}}}}"#
-                    );
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = out.write_all(resp.as_bytes());
-                } else if path == "/api/v2/evolution-chain/79" {
-                    chain_hits.fetch_add(1, Ordering::SeqCst);
-                    // Sleep briefly so all 4 workers contend on the exact same chain URL simultaneously
-                    std::thread::sleep(Duration::from_millis(120));
-                    let body = r#"{"chain":{"species":{"url":"https://pokeapi.co/api/v2/pokemon-species/152/"},"evolves_to":[{"species":{"url":"https://pokeapi.co/api/v2/pokemon-species/153/"},"evolution_details":[{"trigger":{"name":"level-up"},"min_level":16}],"evolves_to":[]}]}}"#;
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
-                    let _ = out.write_all(resp.as_bytes());
-                } else if path == "/sprites/shiny/152.png" {
-                    // Permanent 404 miss
-                    perm404.fetch_add(1, Ordering::SeqCst);
-                    let _ = out.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                } else if path == "/sprites/153.png" {
-                    // First hit returns HTTP 429 with Retry-After: 0, second succeeds
-                    let attempt = rate429.fetch_add(1, Ordering::SeqCst);
-                    if attempt == 0 {
-                        let _ = out.write_all(
-                            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                    } else {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            png.len()
-                        );
-                        let _ = out.write_all(hdr.as_bytes());
-                        let _ = out.write_all(&png);
-                    }
-                } else if path == "/sprites/154.png" {
-                    // Fails first 2 attempts with 503 (exhausting initial host attempts), then succeeds during recovery
-                    let attempt = transient503.fetch_add(1, Ordering::SeqCst);
-                    if attempt < 2 {
-                        let _ = out.write_all(
-                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        );
-                    } else {
-                        let hdr = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            png.len()
-                        );
-                        let _ = out.write_all(hdr.as_bytes());
-                        let _ = out.write_all(&png);
-                    }
-                } else if path.starts_with("/sprites/") {
-                    let hdr = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        png.len()
-                    );
-                    let _ = out.write_all(hdr.as_bytes());
-                    let _ = out.write_all(&png);
-                } else {
-                    let _ = out.write_all(
-                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    );
-                }
-            });
-        }
-    });
-
-    let tmp = TempDir::new().unwrap();
-    let packs_dir = tmp.path().join("packs");
-    let opts = PackFetchOptions {
-        api_base_url: format!("{base_url}/api/v2"),
-        sprite_base_urls: Some(vec![format!("{base_url}/sprites")]),
-        species_ids_override: Some(vec![152, 153, 154, 155]),
-        workers: 4,
-        per_request_timeout: Duration::from_secs(3),
-        retry_budget: Duration::from_secs(10),
-        cancel: None,
-        fail_before_manifest_swap: false,
-    };
-
-    let progress_labels: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let prog_clone = Arc::clone(&progress_labels);
-    let report = fetch_and_cache_pack_with_options(&packs_dir, 2, &opts, move |_cur, _tot, lbl| {
-        prog_clone.lock().unwrap().push(lbl.to_string());
-    })
-    .unwrap();
-
-    // 1. Coalescing: 4 concurrent workers sharing evolution-chain/79 issued EXACTLY 1 request!
+    // Gen 6-9 (#658 Greninja, #906 Sprigatito): Showdown gen5ani 2D -> ani 3D fallback
+    let greninja = animated_gif_candidate_urls(658, false, &cfg);
     assert_eq!(
-        chain_hits.load(Ordering::SeqCst),
-        1,
-        "shared evolution-chain URL must coalesce to 1 in-flight HTTP request"
+        greninja,
+        vec![
+            "https://play.pokemonshowdown.com/sprites/gen5ani/greninja.gif",
+            "https://play.pokemonshowdown.com/sprites/ani/greninja.gif",
+        ]
     );
-    // 2. Permanent 404 is respected and NOT retried in recovery!
+    let sprig_shiny = animated_gif_candidate_urls(906, true, &cfg);
     assert_eq!(
-        perm404_hits.load(Ordering::SeqCst),
-        1,
-        "permanent 404 sprite must not be retried"
-    );
-    assert_eq!(report.permanent_missing, 1);
-    // 3. Transient 429 and 503 recovered cleanly!
-    assert!(rate429_hits.load(Ordering::SeqCst) >= 2);
-    assert!(report.recovered_sprites >= 1);
-
-    let labels = progress_labels.lock().unwrap().clone();
-    assert!(labels.iter().any(|l| l.starts_with("Downloading ")));
-    assert!(labels.iter().any(|l| l.contains("Recovering missing sprites")));
-
-    // 4. Compact JSON + versioned manifest + consistent pair
-    let manifest = read_pack_manifest(&packs_dir, 2).unwrap();
-    assert_eq!(manifest.version, 1);
-    assert_eq!(manifest.pokedex_file, "gen2_v1_pokedex.json");
-    assert_eq!(manifest.sprites_file, "gen2_v1_sprites.bin");
-    let (species, sprites) = load_cached_pack_pair(&packs_dir, 2).unwrap();
-    assert_eq!(species.len(), 4);
-    assert!(sprites.contains_key(&(152, false)));
-    assert!(!sprites.contains_key(&(152, true))); // permanent 404 preserved as missing
-    assert!(sprites.contains_key(&(153, false))); // recovered from 429
-    assert!(sprites.contains_key(&(154, false))); // recovered in parallel phase
-    let pretty_bytes = serde_json::to_vec_pretty(&species).unwrap().len();
-    assert!(
-        report.pokedex_bytes < pretty_bytes,
-        "compact JSON ({}) must be smaller than pretty JSON ({})",
-        report.pokedex_bytes,
-        pretty_bytes
+        sprig_shiny,
+        vec![
+            "https://play.pokemonshowdown.com/sprites/gen5ani-shiny/sprigatito.gif",
+            "https://play.pokemonshowdown.com/sprites/ani-shiny/sprigatito.gif",
+        ]
     );
 
-    // 5. Cancellation aborts cleanly without publishing any pack
-    let cancel_dir = tmp.path().join("packs_cancel");
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    slow_mode.store(true, Ordering::Release);
-    let cancel_clone = Arc::clone(&cancel_flag);
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(80));
-        cancel_clone.store(true, Ordering::Release);
-    });
-    let cancel_opts = PackFetchOptions {
-        cancel: Some(cancel_flag),
-        ..opts
-    };
-    let cancel_res =
-        fetch_and_cache_pack_with_options(&cancel_dir, 3, &cancel_opts, |_, _, _| {});
-    assert!(cancel_res.is_err());
-    assert!(!is_pack_cached(&cancel_dir, 3));
-
-    stop_srv.store(true, Ordering::Release);
-    let _ = server_thread.join();
+    // BoundedTextureCache evicts cold LRU keys when exceeding max_entries
+    let mut cache: BoundedTextureCache<u16, String> = BoundedTextureCache::new(3);
+    cache.insert(1, "a".into());
+    cache.insert(2, "b".into());
+    cache.insert(3, "c".into());
+    assert_eq!(cache.get_touch(&1).map(String::as_str), Some("a")); // 2 is now coldest
+    cache.insert(4, "d".into());
+    assert_eq!(cache.len(), 3);
+    assert_eq!(cache.evictions(), 1);
+    assert!(cache.get_touch(&2).is_none());
+    assert!(cache.get_touch(&1).is_some());
 }
 
+#[cfg(feature = "desktop")]
 #[test]
-fn pack_repairs_serialize_concurrent_races_preserve_last_known_good_and_abort_on_corrupt_input() {
-    use crate::data::packs::{
-        load_cached_pack_pair, merge_and_save_pack_sprites, merge_and_save_pack_sprites_with_guard,
-        pack_json_path, pack_sprites_path, read_pack_manifest, read_pack_reset_token,
-        resolve_pack_files,
-    };
-    use crate::sprites::{SpriteAsset, encode_sprite_pack};
-    use std::sync::{Arc, Barrier};
+fn speech_bubble_allows_up_to_4_lines_with_ellipsis_and_relaxed_task_truncation() {
+    use crate::gui::pet_viewport::{SPEECH_BUBBLE_MAX_LINES, speech_bubble_layout_job};
+    use crate::pet::speech::{TaskSpeechEvent, pick_task_speech};
+    use crate::signals::task_context::{TaskContext, TaskPhase};
+    use eframe::egui::{Color32, FontId};
 
-    let tmp = TempDir::new().unwrap();
-    let packs_dir = tmp.path().join("packs");
-    std::fs::create_dir_all(&packs_dir).unwrap();
-
-    let mk_sprite = |r: u8| SpriteAsset {
-        width: 2,
-        height: 2,
-        pixels: vec![Some((r, 10, 10)); 4],
-    };
-
-    // Start from legacy filenames (gen2_pokedex.json + gen2_sprites.bin) to test migration too!
-    std::fs::write(pack_json_path(&packs_dir, 2), "[]").unwrap();
-    let init_bin = encode_sprite_pack(&[(152, false, mk_sprite(10)), (153, false, mk_sprite(20))])
-        .unwrap();
-    std::fs::write(pack_sprites_path(&packs_dir, 2), init_bin).unwrap();
-
-    // 1. Fault injection between staged write and manifest swap leaves existing pack untouched
-    let token = read_pack_reset_token(&packs_dir);
-    let fail_res = merge_and_save_pack_sprites_with_guard(
-        &packs_dir,
-        2,
-        vec![(154, false, mk_sprite(30))],
-        token,
-        true,
+    let job = speech_bubble_layout_job(
+        "A very long task description that should wrap cleanly across four lines inside the speech bubble.",
+        FontId::proportional(12.0),
+        Color32::WHITE,
+        260.0,
     );
-    assert!(fail_res.is_err());
-    let (_, after_fail) = load_cached_pack_pair(&packs_dir, 2).unwrap();
-    assert_eq!(after_fail.len(), 2);
-    assert!(after_fail.contains_key(&(152, false)));
-    assert!(after_fail.contains_key(&(153, false)));
+    assert_eq!(SPEECH_BUBBLE_MAX_LINES, 4);
+    assert_eq!(job.wrap.max_rows, 4);
+    assert_eq!(job.wrap.overflow_character, Some('…'));
 
-    // 2. Race two concurrent repairs: both lock per-gen, re-read latest version, and merge cleanly
-    let barrier = Arc::new(Barrier::new(2));
-    let d1 = packs_dir.clone();
-    let d2 = packs_dir.clone();
-    let b1 = Arc::clone(&barrier);
-    let b2 = Arc::clone(&barrier);
-    let t1 = std::thread::spawn(move || {
-        b1.wait();
-        merge_and_save_pack_sprites(&d1, 2, vec![(154, false, mk_sprite(40))]).unwrap()
-    });
-    let t2 = std::thread::spawn(move || {
-        b2.wait();
-        merge_and_save_pack_sprites(&d2, 2, vec![(155, false, mk_sprite(50))]).unwrap()
-    });
-    assert_eq!(t1.join().unwrap(), 1);
-    assert_eq!(t2.join().unwrap(), 1);
-
-    let manifest = read_pack_manifest(&packs_dir, 2).unwrap();
-    assert_eq!(manifest.version, 2);
-    assert!(manifest.prev_sprites_file.is_some());
-    let (_, merged) = load_cached_pack_pair(&packs_dir, 2).unwrap();
-    for id in [152, 153, 154, 155] {
-        assert!(
-            merged.contains_key(&(id, false)),
-            "concurrent repair must preserve sprite #{id}"
-        );
-    }
-
-    // 3. Corrupt active sprites.bin -> repair ABORTS instead of silently wiping sprites!
-    let active_bin = packs_dir.join(&manifest.sprites_file);
-    std::fs::write(&active_bin, b"CORRUPT_NOT_PKSP").unwrap();
-    let corrupt_err =
-        merge_and_save_pack_sprites(&packs_dir, 2, vec![(156, false, mk_sprite(60))]);
+    let long_topic = "refactor OAuth token refresh middleware and add integration tests for retry edge cases";
+    let ctx = TaskContext {
+        provider: "codex".to_string(),
+        session_key: Some("s1".to_string()),
+        phase: TaskPhase::Starting,
+        ticket: None,
+        topic: Some(long_topic.to_string()),
+        action: None,
+        snag: None,
+        commit_subject: Some(long_topic.to_string()),
+        repo_name: Some("poke-companion".to_string()),
+        app_name: "Codex".to_string(),
+        multi_session: false,
+    };
+    let (start_line, _) = pick_task_speech(TaskSpeechEvent::Starting { ctx: &ctx }, None, 0);
     assert!(
-        corrupt_err.is_err(),
-        "corrupt sprite binary must abort repair instead of wiping unaffected sprites"
+        start_line.len() > 60 && start_line.contains("integration tests"),
+        "expected relaxed topic budget for 4-line speech bubble, got: {start_line}"
     );
-    assert_eq!(read_pack_manifest(&packs_dir, 2).unwrap().version, 2);
-
-    // 4. Last-known-good fallback: if active file disappears, resolver falls back to prev_* pair
-    std::fs::remove_file(&active_bin).unwrap();
-    let fallback = resolve_pack_files(&packs_dir, 2).expect("must fall back to last-known-good pair");
-    assert_eq!(
-        fallback.1.file_name().unwrap().to_str().unwrap(),
-        manifest.prev_sprites_file.as_deref().unwrap()
-    );
-}
-
-#[test]
-fn pack_reset_during_download_blocks_late_commit_and_keeps_gen1_offline_intact() {
-    use crate::data::packs::{
-        is_pack_cached, merge_and_save_pack_sprites_with_guard, pack_json_path, pack_sprites_path,
-        read_pack_reset_token,
-    };
-    use crate::sprites::{SpriteAsset, encode_sprite_pack};
-
-    let tmp = TempDir::new().unwrap();
-    let paths = test_paths(tmp.path());
-    paths.ensure_dirs().unwrap();
-    let mut cfg = AppConfig::default();
-    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
-    let mut store = Store::open(&paths.db_file, "ResetPackTester").unwrap();
-    GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
-
-    // Seed an existing Gen 2 pack and capture reset_token before factory reset
-    std::fs::write(pack_json_path(&paths.packs_dir, 2), "[]").unwrap();
-    let bin = encode_sprite_pack(&[(
-        152,
-        false,
-        SpriteAsset {
-            width: 2,
-            height: 2,
-            pixels: vec![Some((1, 2, 3)); 4],
-        },
-    )])
-    .unwrap();
-    std::fs::write(pack_sprites_path(&paths.packs_dir, 2), bin).unwrap();
-    assert!(is_pack_cached(&paths.packs_dir, 2));
-
-    let stale_token = read_pack_reset_token(&paths.packs_dir);
-
-    // Factory reset bumps pack reset token and removes Gen 2 pack files
-    GameEngine::reset_save(&mut store, &paths, &mut cfg, true).unwrap();
-    assert!(!is_pack_cached(&paths.packs_dir, 2));
-    assert!(read_pack_reset_token(&paths.packs_dir) > stale_token);
-
-    // Late worker attempting to commit with pre-reset token is rejected and cannot reactivate Gen 2
-    let late = merge_and_save_pack_sprites_with_guard(
-        &paths.packs_dir,
-        2,
-        vec![(
-            153,
-            false,
-            SpriteAsset {
-                width: 2,
-                height: 2,
-                pixels: vec![Some((4, 5, 6)); 4],
-            },
-        )],
-        stale_token,
-        false,
-    );
-    assert!(late.is_err());
-    assert!(!is_pack_cached(&paths.packs_dir, 2));
-
-    // Offline restart with Gen 1 only stays completely intact!
-    let offline_dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
-    let offline_sprites = SpriteBank::load(&paths.packs_dir, &[1]).unwrap();
-    assert_eq!(offline_dex.count(), 151);
-    assert_eq!(offline_sprites.count(), 302);
 }
 
 #[cfg(feature = "desktop")]
@@ -3455,6 +3272,9 @@ fn issue_6_animated_gif_pool_retry_corrupt_deletion_oversized_and_shutdown() {
         GifPoolConfig {
             animated_dir: anim_dir.clone(),
             base_urls: vec![format!("http://{addr}")],
+            showdown_2d_base_urls: vec![],
+            showdown_3d_base_urls: vec![],
+            species_slugs: Arc::new(HashMap::new()),
             worker_count: 2,
             max_pending_requests: 16,
             max_result_entries: 8,
@@ -3615,6 +3435,9 @@ fn issue_6_browse_150_animated_sprites_budget_pinning_and_frame_times() {
         GifPoolConfig {
             animated_dir: anim_dir,
             base_urls: vec![],
+            showdown_2d_base_urls: vec![],
+            showdown_3d_base_urls: vec![],
+            species_slugs: std::sync::Arc::new(HashMap::new()),
             worker_count: 2,
             max_pending_requests: 32,
             max_result_entries: 16,
@@ -3922,6 +3745,9 @@ fn multi_tick_gif_upload_completes_without_requeue_livelock() {
         GifPoolConfig {
             animated_dir: anim_dir,
             base_urls: vec![],
+            showdown_2d_base_urls: vec![],
+            showdown_3d_base_urls: vec![],
+            species_slugs: std::sync::Arc::new(HashMap::new()),
             worker_count: 1,
             max_pending_requests: 8,
             max_result_entries: 4,
@@ -4580,8 +4406,7 @@ fn task_aware_speech_five_states_all_18_types_honest_app_fallback_and_milestone_
     assert!(desk_done.contains("Claude Desktop") && !desk_done.contains("bug"));
 
     // Rare game milestone (LevelUp) retains priority over routine task completion on the same tick
-    let tmp = TempDir::new().unwrap();
-    let dex = Pokedex::load(&tmp.path().join("packs"), &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let cfg = AppConfig::default();
     let lvl_res = AwardResult {
         partner_species_id: Some(4),

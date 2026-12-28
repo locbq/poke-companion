@@ -39,6 +39,8 @@ impl DexViewState {
                 }
                 let q = self.query.to_lowercase();
                 s.name.to_lowercase().contains(&q)
+                    || format!("#{:04}", s.id).contains(&q)
+                    || format!("#{:03}", s.id).contains(&q)
                     || s.id.to_string().contains(&q)
                     || s.types.iter().any(|t| t.label().to_lowercase().contains(&q))
             })
@@ -151,7 +153,7 @@ impl DexViewState {
 
                 let mut spans = vec![
                     Span::styled(mark, Style::default().fg(mark_col)),
-                    Span::styled(format!("#{:03} ", sp.id), Style::default().fg(MUTED)),
+                    Span::styled(format!("#{:04} ", sp.id), Style::default().fg(MUTED)),
                     Span::styled(
                         name.to_string(),
                         Style::default().fg(if caught { SOFT_WHITE } else { MUTED }),
@@ -228,7 +230,7 @@ impl DexViewState {
                     Line::raw(""),
                     Line::from(vec![
                         Span::styled(
-                            format!("#{:03} {}  ", sp.id, sp.name),
+                            format!("#{:04} {}  ", sp.id, sp.name),
                             Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
                         ),
                         status_badge,
@@ -251,7 +253,7 @@ impl DexViewState {
                 vec![
                     Line::raw(""),
                     Line::from(Span::styled(
-                        format!("#{:03} ??????", sp.id),
+                        format!("#{:04} ??????", sp.id),
                         Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
                     )),
                     Line::raw(""),

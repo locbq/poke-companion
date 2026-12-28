@@ -162,8 +162,8 @@ impl GameEngine {
         let species = pokedex
             .get(species_id)
             .ok_or_else(|| anyhow::anyhow!("Unknown starter species #{species_id}"))?;
-        if !species.first_stage {
-            bail!("{} is not a first-stage Pokemon", species.name);
+        if !pokedex.is_valid_starter(species_id) {
+            bail!("{} is not an eligible starter Pokemon", species.name);
         }
 
         let mut rng = rand::thread_rng();
@@ -1105,7 +1105,7 @@ impl GameEngine {
             config.save(paths)?;
             let pos_file = paths.runtime_dir.join("pet_pos.json");
             let _ = std::fs::remove_file(&pos_file);
-            let _ = crate::data::packs::clear_packs_and_bump_reset_token(&paths.packs_dir);
+            crate::data::packs::clear_legacy_packs_dir(&paths.packs_dir);
         }
 
         Ok(())

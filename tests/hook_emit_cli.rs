@@ -20,7 +20,7 @@ fn compiled_cli_hook_emit_handles_missing_valid_and_irrelevant_codex_payloads() 
     };
     paths.ensure_dirs().unwrap();
 
-    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let mut store = Store::open(&paths.db_file, "Red").unwrap();
     GameEngine::choose_starter(&mut store, &dex, 25, None, 99999).unwrap();
     let exp_initial = store.load_snapshot().unwrap().active_partner.unwrap().exp;
@@ -140,7 +140,7 @@ fn compiled_cli_task_pin_and_task_aware_hook_speech_preserve_db_privacy() {
     };
     paths.ensure_dirs().unwrap();
 
-    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let mut store = Store::open(&paths.db_file, "Red").unwrap();
     GameEngine::choose_starter(&mut store, &dex, 4, None, 99999).unwrap();
 
@@ -233,7 +233,7 @@ fn compiled_cli_session_start_json_ack_and_startup_integrations_status() {
     };
     paths.ensure_dirs().unwrap();
 
-    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let dex = Pokedex::load(&[1]).unwrap();
     let mut store = Store::open(&paths.db_file, "Red").unwrap();
     GameEngine::choose_starter(&mut store, &dex, 25, None, 99999).unwrap();
     let exp_before = store.load_snapshot().unwrap().active_partner.unwrap().exp;
