@@ -319,6 +319,80 @@ fn texture_bank_loads_and_sizes_official_type_badges() {
     }
 }
 
+#[cfg(feature = "desktop")]
+#[test]
+fn pc_box_caught_via_uses_official_ball_icon_and_no_raw_snake_case() {
+    use crate::gui::hub::caught_via_display;
+
+    let (ball, sub, tip) = caught_via_display("great_ball", 111, "Rhyhorn");
+    assert_eq!(ball, Some("great_ball"));
+    assert_eq!(sub, "#0111 Rhyhorn");
+    assert_eq!(tip.as_deref(), Some("Caught in Great Ball"));
+
+    let (ball, sub, tip) = caught_via_display("ultra_ball", 150, "Mewtwo");
+    assert_eq!(ball, Some("ultra_ball"));
+    assert_eq!(sub, "#0150 Mewtwo");
+    assert_eq!(tip.as_deref(), Some("Caught in Ultra Ball"));
+
+    let (ball, sub, tip) = caught_via_display("poke_ball", 25, "Pikachu");
+    assert_eq!(ball, Some("poke_ball"));
+    assert_eq!(sub, "#0025 Pikachu");
+    assert_eq!(tip.as_deref(), Some("Caught in Poke Ball"));
+
+    let (ball, sub, tip) = caught_via_display("starter", 4, "Charmander");
+    assert_eq!(ball, Some("poke_ball"));
+    assert_eq!(sub, "#0004 Charmander  •  Starter");
+    assert_eq!(tip.as_deref(), Some("Starter Partner (Poke Ball)"));
+
+    let (ball, sub, tip) = caught_via_display("safari_ball", 115, "Kangaskhan");
+    assert_eq!(ball, None);
+    assert_eq!(sub, "#0115 Kangaskhan  •  Safari Ball");
+    assert_eq!(tip, None);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn sprite_visual_center_tracks_body_instead_of_asymmetric_tail() {
+    use crate::gui::textures::rgba_visual_center_x;
+
+    let bank = SpriteBank::load(&[1]).unwrap();
+    // Charmeleon (#5) and Pikachu (#25) have long right-side tails: body center sits well left of 0.50.
+    let charmeleon_cx = bank.get(5, false).visual_center_x();
+    assert!(
+        (0.30..0.44).contains(&charmeleon_cx),
+        "Charmeleon visual body center should sit on its left-side torso, got {charmeleon_cx}"
+    );
+    let pikachu_cx = bank.get(25, false).visual_center_x();
+    assert!(
+        (0.30..0.44).contains(&pikachu_cx),
+        "Pikachu visual body center should sit on its body rather than tail, got {pikachu_cx}"
+    );
+    // Symmetric sprites stay near 0.50.
+    let mew_or_charizard_cx = bank.get(6, false).visual_center_x();
+    assert!(
+        (0.45..0.55).contains(&mew_or_charizard_cx),
+        "Charizard should remain centered near 0.50, got {mew_or_charizard_cx}"
+    );
+
+    // Synthetic 20x10 RGBA frame: thick 6x10 body on x=0..6, thin 14x1 tail on x=6..20
+    let mut rgba = vec![0u8; 20 * 10 * 4];
+    for y in 0..10 {
+        for x in 0..6 {
+            let idx = (y * 20 + x) * 4;
+            rgba[idx + 3] = 255;
+        }
+    }
+    for x in 6..20 {
+        let idx = (8 * 20 + x) * 4;
+        rgba[idx + 3] = 255;
+    }
+    let gif_cx = rgba_visual_center_x(20, 10, &[(rgba, 90)]);
+    assert!(
+        gif_cx < 0.30,
+        "Squared column density should keep body center on the thick left torso, got {gif_cx}"
+    );
+}
+
 #[test]
 fn starter_shiny_default_odds_and_existing_config_preservation() {
     let tmp = TempDir::new().unwrap();
@@ -3752,6 +3826,7 @@ fn issue_6_event_driven_repaint_schedule_hidden_static_animated_and_deadlines() 
         width: 32,
         height: 32,
         rgba_bytes: 3 * 32 * 32 * 4,
+        visual_center_x: 0.5,
         last_used_tick: 1,
     };
 

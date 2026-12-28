@@ -31,6 +31,37 @@ impl SpriteAsset {
         }
     }
 
+    /// Computes the horizontal visual body center (`0.25..=0.75`, normalized to sprite width)
+    /// weighted by squared column opacity so thin asymmetric tails/flames do not pull the
+    /// Pokémon's body off-center from the shadow and `! Wild <name>` pill beneath it.
+    pub fn visual_center_x(&self) -> f32 {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 {
+            return 0.5;
+        }
+        let mut weighted_x = 0.0_f64;
+        let mut total_weight = 0.0_f64;
+        for x in 0..w {
+            let mut col_opaque = 0u64;
+            for y in 0..h {
+                if self.pixels[y * w + x] != 0 {
+                    col_opaque += 1;
+                }
+            }
+            if col_opaque > 0 {
+                let weight = (col_opaque * col_opaque) as f64;
+                weighted_x += (x as f64 + 0.5) * weight;
+                total_weight += weight;
+            }
+        }
+        if total_weight <= 0.0 {
+            0.5
+        } else {
+            ((weighted_x / total_weight) / w as f64).clamp(0.25, 0.75) as f32
+        }
+    }
+
     /// Constructs a compact indexed `SpriteAsset` from optional RGB pixels (useful for procedural sprites & tests).
     pub fn from_optional_rgb(width: u8, height: u8, raw: &[Option<(u8, u8, u8)>]) -> Self {
         let mut palette: Vec<(u8, u8, u8)> = Vec::new();

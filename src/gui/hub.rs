@@ -467,6 +467,46 @@ fn responsive_grid_metrics(
     (cols, cell_w)
 }
 
+/// Resolves how a caught Pokémon's origin (`caught_via`) displays in the PC Box detail header:
+/// official Poké Ball / Great Ball / Ultra Ball sprite icon beside `#NNNN Species` (with tooltip),
+/// avoiding raw snake_case keys like `via great_ball`.
+pub(crate) fn caught_via_display(
+    caught_via: &str,
+    species_id: u16,
+    species_name: &str,
+) -> (Option<&'static str>, String, Option<String>) {
+    match caught_via {
+        "poke_ball" => (
+            Some("poke_ball"),
+            format!("#{species_id:04} {species_name}"),
+            Some("Caught in Poke Ball".to_string()),
+        ),
+        "great_ball" => (
+            Some("great_ball"),
+            format!("#{species_id:04} {species_name}"),
+            Some("Caught in Great Ball".to_string()),
+        ),
+        "ultra_ball" => (
+            Some("ultra_ball"),
+            format!("#{species_id:04} {species_name}"),
+            Some("Caught in Ultra Ball".to_string()),
+        ),
+        "starter" => (
+            Some("poke_ball"),
+            format!("#{species_id:04} {species_name}  •  Starter"),
+            Some("Starter Partner (Poke Ball)".to_string()),
+        ),
+        other => (
+            None,
+            format!(
+                "#{species_id:04} {species_name}  •  {}",
+                pretty_item_key(other)
+            ),
+            None,
+        ),
+    }
+}
+
 /// Renders a pixel sprite dead-centered inside an exact `slot_size x slot_size` box so every
 /// Pokemon grid card (whether wide like Geodude/Zubat or tall like Tentacool/Oddish) shares
 /// the exact same uniform height.
@@ -1008,14 +1048,50 @@ fn render_box_tab(
                                         .strong()
                                         .color(Color32::from_rgb(255, 214, 74)),
                                     );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "#{:04} {sp_name}  •  via {}",
-                                            mon.species_id, mon.caught_via
-                                        ))
-                                        .size(11.5)
-                                        .color(Color32::from_rgb(144, 158, 186)),
-                                    );
+                                    let sub_color = Color32::from_rgb(144, 158, 186);
+                                    let (ball_icon_key, subtitle, ball_tooltip) =
+                                        caught_via_display(&mon.caught_via, mon.species_id, sp_name);
+                                    if let Some(ball_key) = ball_icon_key {
+                                        let ball_tex = textures.get_ball(ctx, sprites, ball_key);
+                                        let ball_sz = fit_sprite_size(&ball_tex, 16.0, 16.0);
+                                        let text_w = ui.fonts(|f| {
+                                            f.layout_no_wrap(
+                                                subtitle.clone(),
+                                                egui::FontId::proportional(11.5),
+                                                sub_color,
+                                            )
+                                            .size()
+                                            .x
+                                        });
+                                        let gap = 5.0;
+                                        let total_w = ball_sz.x + gap + text_w;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            let pad = ((ui.available_width() - total_w) * 0.5)
+                                                .max(0.0);
+                                            ui.add_space(pad);
+                                            let img_resp = ui.add(
+                                                egui::Image::new(egui::load::SizedTexture::new(
+                                                    ball_tex.id(),
+                                                    ball_sz,
+                                                ))
+                                                .sense(egui::Sense::hover()),
+                                            );
+                                            if let Some(tip) = ball_tooltip {
+                                                img_resp.on_hover_text(tip);
+                                            }
+                                            ui.add_space(gap);
+                                            ui.label(
+                                                RichText::new(&subtitle)
+                                                    .size(11.5)
+                                                    .color(sub_color),
+                                            );
+                                        });
+                                    } else {
+                                        ui.label(
+                                            RichText::new(&subtitle).size(11.5).color(sub_color),
+                                        );
+                                    }
                                     ui.add_space(6.0);
                                     if let Some(species) = sp {
                                         draw_centered_type_badges(

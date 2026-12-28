@@ -560,7 +560,7 @@ pub fn render_floating_pet(
 
             // 2. Main crisp NEAREST animated Pokemon sprite + soft shadow
             let max_sprite = pet_sprite_box(&rctx.config.hud.pet_size);
-            let tex = textures.get_animated_or_static(
+            let (tex, visual_cx_ratio) = textures.get_animated_or_static_with_center(
                 ctx,
                 rctx.paths,
                 rctx.sprites,
@@ -590,23 +590,32 @@ pub fn render_floating_pet(
                     }
                 }
             };
+            let desired_shift_x = (0.5 - visual_cx_ratio) * draw_sz.x;
+            let min_cx = full.left() + 4.0 + draw_sz.x * 0.5;
+            let max_cx = full.right() - 4.0 - draw_sz.x * 0.5;
+            let sprite_cx = if min_cx <= max_cx {
+                (full.center().x + desired_shift_x).clamp(min_cx, max_cx)
+            } else {
+                full.center().x
+            };
             let sprite_center = Pos2::new(
-                full.center().x,
+                sprite_cx,
                 full.bottom() - 26.0 - draw_sz.y * 0.5 + bob_y,
             );
+            let sprite_rect = Rect::from_center_size(sprite_center, draw_sz);
+            let visual_body_cx = sprite_rect.left() + draw_sz.x * visual_cx_ratio;
 
             let shadow_y = full.bottom() - 24.0;
-            let shadow_w = (draw_sz.x * 0.42).clamp(20.0, 56.0);
+            let shadow_w = (draw_sz.x * 0.38).clamp(20.0, 48.0);
             painter.rect_filled(
                 Rect::from_center_size(
-                    Pos2::new(full.center().x, shadow_y),
+                    Pos2::new(visual_body_cx, shadow_y),
                     Vec2::new(shadow_w * 2.0, 9.0),
                 ),
                 CornerRadius::same(5),
                 Color32::from_rgba_unmultiplied(0, 0, 0, 72),
             );
 
-            let sprite_rect = Rect::from_center_size(sprite_center, draw_sz);
             painter.image(
                 tex.id(),
                 sprite_rect,
@@ -674,7 +683,7 @@ pub fn render_floating_pet(
                 let age = heart.born.elapsed().as_secs_f32();
                 if age < 1.35 {
                     let p = age / 1.35;
-                    let hx = full.center().x + heart.dx + (age * 5.0 + heart.dx).sin() * 4.0;
+                    let hx = visual_body_cx + heart.dx + (age * 5.0 + heart.dx).sin() * 4.0;
                     let hy = sprite_center.y - 16.0 - p * 44.0;
                     let a = ((1.0 - p) * 255.0) as u8;
                     painter.text(
@@ -722,7 +731,7 @@ pub fn render_floating_pet(
                         Color32::from_rgb(245, 120, 110)
                     };
                     painter.text(
-                        Pos2::new(full.center().x, full.bottom() - 10.0),
+                        Pos2::new(visual_body_cx, full.bottom() - 10.0),
                         Align2::CENTER_CENTER,
                         txt,
                         FontId::proportional(11.0),
@@ -740,9 +749,19 @@ pub fn render_floating_pet(
                 } else {
                     format!("! Wild {wname}")
                 };
-                let w_pill_w = (label.len() as f32 * 6.4 + 16.0).clamp(76.0, full.width() - 8.0);
+                let pill_font = FontId::proportional(10.5);
+                let text_w = ui.fonts(|f| {
+                    f.layout_no_wrap(label.clone(), pill_font.clone(), Color32::WHITE)
+                        .size()
+                        .x
+                });
+                let w_pill_w = (text_w + 18.0).clamp(72.0, full.width() - 8.0);
+                let pill_cx = visual_body_cx.clamp(
+                    full.left() + 4.0 + w_pill_w * 0.5,
+                    (full.right() - 4.0 - w_pill_w * 0.5).max(full.left() + 4.0 + w_pill_w * 0.5),
+                );
                 let w_rect = Rect::from_center_size(
-                    Pos2::new(full.center().x, full.bottom() - 11.0),
+                    Pos2::new(pill_cx, full.bottom() - 11.0),
                     Vec2::new(w_pill_w, 20.0),
                 );
                 wild_pill_rect = Some(w_rect);
@@ -1187,7 +1206,7 @@ pub fn render_hover_card(
         } else {
             0.0
         }
-        + if has_wild { 118.0 } else { 0.0 };
+        + if has_wild { 88.0 } else { 0.0 };
 
     let fallback_mon = root_ctx
         .input(|i| i.viewport().monitor_size)
@@ -1470,12 +1489,14 @@ pub fn render_hover_card(
                         // Wild Encounter catching card
                         if let Some(ref wild) = rctx.snapshot.wild_encounter {
                             ui.add_space(8.0);
+                            let wild_content_w = (ui.available_width() - 16.0).max(160.0);
                             egui::Frame::NONE
                                 .fill(Color32::from_rgba_unmultiplied(28, 36, 56, 220))
                                 .stroke(Stroke::new(1.0_f32, Color32::from_rgb(255, 204, 72)))
                                 .corner_radius(CornerRadius::same(10))
                                 .inner_margin(egui::Margin::same(8))
                                 .show(ui, |ui| {
+                                    ui.set_min_width(wild_content_w);
                                     let wname = rctx
                                         .pokedex
                                         .get(wild.species_id)

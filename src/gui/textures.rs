@@ -62,6 +62,7 @@ pub struct DecodedGif {
     pub height: u32,
     pub frames: Vec<(Vec<u8>, u32)>,
     pub total_rgba_bytes: usize,
+    pub visual_center_x: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -866,6 +867,7 @@ pub struct AnimatedEntry<T> {
     pub width: u32,
     pub height: u32,
     pub rgba_bytes: usize,
+    pub visual_center_x: f32,
     pub last_used_tick: u64,
 }
 
@@ -911,6 +913,7 @@ struct PendingUpload<T> {
     width: u32,
     height: u32,
     total_rgba_bytes: usize,
+    visual_center_x: f32,
     remaining_frames: VecDeque<(Vec<u8>, u32)>,
     uploaded_frames: Vec<T>,
     delays_ms: Vec<u32>,
@@ -1035,6 +1038,7 @@ impl<T> AnimatedTextureCache<T> {
             width: res.gif.width,
             height: res.gif.height,
             total_rgba_bytes: res.gif.total_rgba_bytes,
+            visual_center_x: res.gif.visual_center_x,
             remaining_frames: VecDeque::from(res.gif.frames),
             uploaded_frames: Vec::with_capacity(frame_count),
             delays_ms: Vec::with_capacity(frame_count),
@@ -1094,6 +1098,7 @@ impl<T> AnimatedTextureCache<T> {
                         width: pending.width,
                         height: pending.height,
                         rgba_bytes: pending.total_rgba_bytes,
+                        visual_center_x: pending.visual_center_x,
                         last_used_tick: self.use_clock,
                     };
                     self.live_bytes += entry.rgba_bytes;
@@ -1445,6 +1450,38 @@ impl TextureBank {
         handle
     }
 
+    /// Returns the current animated GIF frame (or bundled static fallback) alongside its
+    /// normalized horizontal visual body center (`0.25..=0.75`) so UI anchored under the pet
+    /// aligns with the Pokémon's body rather than thin asymmetric tails.
+    pub fn get_animated_or_static_with_center(
+        &mut self,
+        ctx: &egui::Context,
+        paths: &AppPaths,
+        sprites: &SpriteBank,
+        species_id: u16,
+        shiny: bool,
+        elapsed_ms: u64,
+    ) -> (TextureHandle, f32) {
+        let key = (species_id, shiny);
+        if let Some(anim) = self.anim_cache.get_mut_touch(key) {
+            if let Some(next_ms) = anim.ms_until_next_frame(elapsed_ms) {
+                self.frame_min_anim_delay_ms = Some(
+                    self.frame_min_anim_delay_ms
+                        .map_or(next_ms, |cur| cur.min(next_ms)),
+                );
+            }
+            return (anim.frame_at(elapsed_ms).clone(), anim.visual_center_x);
+        }
+
+        if (1..=1025).contains(&species_id) && !self.anim_cache.is_pending_upload(key) {
+            let pool = self.ensure_pool(paths);
+            pool.request(key);
+        }
+
+        let visual_cx = sprites.get(species_id, shiny).visual_center_x();
+        (self.get_static(ctx, sprites, species_id, shiny), visual_cx)
+    }
+
     /// Returns the current animated GIF frame if already uploaded to GPU,
     /// queueing background fetch/decode on the worker pool without blocking the UI thread,
     /// and falling back cleanly to the bundled crisp static pixel sprite.
@@ -1457,23 +1494,8 @@ impl TextureBank {
         shiny: bool,
         elapsed_ms: u64,
     ) -> TextureHandle {
-        let key = (species_id, shiny);
-        if let Some(anim) = self.anim_cache.get_mut_touch(key) {
-            if let Some(next_ms) = anim.ms_until_next_frame(elapsed_ms) {
-                self.frame_min_anim_delay_ms = Some(
-                    self.frame_min_anim_delay_ms
-                        .map_or(next_ms, |cur| cur.min(next_ms)),
-                );
-            }
-            return anim.frame_at(elapsed_ms).clone();
-        }
-
-        if (1..=1025).contains(&species_id) && !self.anim_cache.is_pending_upload(key) {
-            let pool = self.ensure_pool(paths);
-            pool.request(key);
-        }
-
-        self.get_static(ctx, sprites, species_id, shiny)
+        self.get_animated_or_static_with_center(ctx, paths, sprites, species_id, shiny, elapsed_ms)
+            .0
     }
 
     /// Returns a crisp `NEAREST` official PokéAPI item sprite texture for any PokéMart item key.
@@ -1713,12 +1735,60 @@ pub fn decode_trimmed_gif_frames_capped(
     }
 
     let total_rgba_bytes = out.len().saturating_mul(frame_bytes);
+    let visual_center_x = rgba_visual_center_x(crop_w, crop_h, &out);
     Ok(DecodedGif {
         width: crop_w,
         height: crop_h,
         frames: out,
         total_rgba_bytes,
+        visual_center_x,
     })
+}
+
+/// Computes the normalized horizontal visual body center (`0.25..=0.75`) of decoded RGBA GIF
+/// frames weighted by squared column opacity density so asymmetric tails/flames do not pull
+/// the Pokémon off-center relative to pills drawn beneath it.
+pub fn rgba_visual_center_x(width: u32, height: u32, frames: &[(Vec<u8>, u32)]) -> f32 {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || frames.is_empty() {
+        return 0.5;
+    }
+    let sample_step = (frames.len() / 8).max(1);
+    let mut col_totals = vec![0u64; w];
+    let mut sampled = 0u64;
+    for (rgba, _) in frames.iter().step_by(sample_step) {
+        if rgba.len() < w * h * 4 {
+            continue;
+        }
+        sampled += 1;
+        for y in 0..h {
+            let row_off = y * w * 4;
+            for (x, col_total) in col_totals.iter_mut().enumerate() {
+                if rgba[row_off + x * 4 + 3] > 16 {
+                    *col_total += 1;
+                }
+            }
+        }
+    }
+    if sampled == 0 {
+        return 0.5;
+    }
+    let mut weighted_x = 0.0_f64;
+    let mut total_weight = 0.0_f64;
+    for (x, &count) in col_totals.iter().enumerate() {
+        if count > 0 {
+            let avg_h = count as f64 / sampled as f64;
+            let weight = avg_h * avg_h;
+            weighted_x += (x as f64 + 0.5) * weight;
+            total_weight += weight;
+        }
+    }
+    if total_weight <= 0.0 {
+        0.5
+    } else {
+        ((weighted_x / total_weight) / w as f64).clamp(0.25, 0.75) as f32
+    }
 }
 
 /// Decodes a GIF byte buffer using the default safety limits and crops every frame to the shared
@@ -1798,6 +1868,7 @@ mod tests {
             height,
             frames,
             total_rgba_bytes: frame_bytes * num_frames,
+            visual_center_x: 0.5,
         }
     }
 
@@ -1875,11 +1946,13 @@ mod tests {
             out.push((rgba, delay));
         }
         let total_rgba_bytes = out.len() * frame_bytes;
+        let visual_center_x = rgba_visual_center_x(crop_w, crop_h, &out);
         DecodedGif {
             width: crop_w,
             height: crop_h,
             frames: out,
             total_rgba_bytes,
+            visual_center_x,
         }
     }
 
@@ -2015,6 +2088,7 @@ mod tests {
                 width: 8,
                 height: 8,
                 rgba_bytes: 1024,
+                visual_center_x: 0.5,
                 last_used_tick: 1,
             },
         );
