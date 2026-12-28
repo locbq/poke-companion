@@ -664,7 +664,7 @@ impl ProviderLogTracker {
         let mut rotated = cur_identity != tf.identity || cur_len < tf.offset;
         if !rotated && tf.offset >= 64 {
             let cur_prefix = read_prefix_hash(path, metrics);
-            if tf.prefix_hash.is_some() && cur_prefix != tf.prefix_hash {
+            if should_rotate_on_prefix(tf.prefix_hash, cur_prefix) {
                 rotated = true;
             }
         }
@@ -1024,24 +1024,28 @@ fn collect_gemini_value(val: &Value, snap: &mut GeminiJsonSnapshot) {
             if matches!(ty, Some("gemini")) || matches!(role, Some("model")) {
                 snap.baseline.turns += 1;
             }
-            if let Some(tc) = map.get("toolCalls") {
-                match tc {
-                    Value::Array(arr) => {
-                        snap.baseline.tools += arr.len().max(1);
-                        if let Some(last) = arr.last() {
-                            let name = last.get("name").and_then(Value::as_str).unwrap_or("tool");
-                            let args = last.get("args").or_else(|| last.get("arguments"));
+            for key in ["toolCalls", "functionCall"] {
+                if let Some(val) = map.get(key) {
+                    match val {
+                        Value::Array(arr) if !arr.is_empty() => {
+                            snap.baseline.tools += arr.len();
+                            if let Some(last) = arr.last() {
+                                let name =
+                                    last.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let args = last.get("args").or_else(|| last.get("arguments"));
+                                snap.latest_tool_action =
+                                    Some(classify_tool_call(name, args, None));
+                            }
+                        }
+                        Value::Object(_) => {
+                            snap.baseline.tools += 1;
+                            let name = val.get("name").and_then(Value::as_str).unwrap_or("tool");
+                            let args = val.get("args").or_else(|| val.get("arguments"));
                             snap.latest_tool_action = Some(classify_tool_call(name, args, None));
                         }
+                        _ => {}
                     }
-                    _ => snap.baseline.tools += 1,
                 }
-            }
-            if let Some(fc) = map.get("functionCall") {
-                snap.baseline.tools += 1;
-                let name = fc.get("name").and_then(Value::as_str).unwrap_or("tool");
-                let args = fc.get("args").or_else(|| fc.get("arguments"));
-                snap.latest_tool_action = Some(classify_tool_call(name, args, None));
             }
             if map.get("isError").and_then(Value::as_bool) == Some(true)
                 || map
@@ -1225,5 +1229,97 @@ impl SessionCooldownFilter {
     pub fn retain_sessions(&mut self, live_sessions: &HashSet<String>) {
         self.turns.retain(|k, _| live_sessions.contains(k));
         self.tools.retain(|k, _| live_sessions.contains(k));
+    }
+}
+
+fn should_rotate_on_prefix(prev_prefix: Option<u64>, cur_prefix: Option<u64>) -> bool {
+    matches!((prev_prefix, cur_prefix), (Some(prev), Some(cur)) if cur != prev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn h14_transient_prefix_read_none_never_triggers_rotation_or_replay() {
+        assert!(!should_rotate_on_prefix(Some(42), None));
+        assert!(!should_rotate_on_prefix(None, Some(42)));
+        assert!(!should_rotate_on_prefix(None, None));
+        assert!(!should_rotate_on_prefix(Some(42), Some(42)));
+        assert!(should_rotate_on_prefix(Some(42), Some(99)));
+
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::PermissionsExt;
+
+            let tmp = TempDir::new().unwrap();
+            let log_file = tmp.path().join("sess.jsonl");
+            // Write a >64-byte initial record so prefix_hash is Some(...) and offset >= 64.
+            let initial = "{\"type\":\"assistant\",\"stop_reason\":\"end_turn\",\"uuid\":\"initial-record-padding-123456\"}\n";
+            assert!(initial.len() >= 64);
+            fs::write(&log_file, initial).unwrap();
+
+            let t0 = Instant::now();
+            let mut tracker = ProviderLogTracker::new(
+                "claude_code",
+                "claude",
+                vec![tmp.path().to_path_buf()],
+                t0,
+            );
+            tracker.set_enabled(true);
+            assert!(tracker.poll(t0).is_empty());
+
+            // Simulate a transient read failure (stat succeeds, File::open fails -> cur_prefix == None).
+            fs::set_permissions(&log_file, fs::Permissions::from_mode(0o000)).unwrap();
+            let t1 = t0 + Duration::from_secs(2);
+            let during_err = tracker.poll(t1);
+            // Always restore permissions immediately so TempDir cleanup never fails.
+            fs::set_permissions(&log_file, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(during_err.is_empty());
+
+            // Next poll after transient failure resolves MUST NOT replay the initial record!
+            let t2 = t1 + Duration::from_secs(2);
+            assert!(
+                tracker.poll(t2).is_empty(),
+                "transient prefix read failure must not reset offset or replay historical records"
+            );
+
+            // Genuine in-place header overwrite of equal/larger size STILL triggers rotation.
+            let replacement = "{\"type\":\"assistant\",\"stop_reason\":\"end_turn\",\"uuid\":\"overwritten-header-padding-999999\"}\n";
+            assert!(replacement.len() >= initial.len());
+            {
+                let mut f = fs::OpenOptions::new().write(true).open(&log_file).unwrap();
+                f.write_all(replacement.as_bytes()).unwrap();
+                f.flush().unwrap();
+            }
+            let t3 = t2 + Duration::from_secs(2);
+            let evs = tracker.poll(t3);
+            assert_eq!(evs.len(), 1);
+            assert_eq!(evs[0].kind, TaskSignalKind::AiTurn);
+        }
+    }
+
+    #[test]
+    fn h23_collect_gemini_value_ignores_empty_null_and_primitive_tool_fields() {
+        let empty_and_null = r#"{
+          "messages": [
+            {"type": "user", "content": "hi"},
+            {"type": "gemini", "content": "hello", "toolCalls": [], "functionCall": null},
+            {"role": "model", "content": "still ok", "toolCalls": null, "functionCall": []},
+            {"type": "meta", "toolCalls": "none", "functionCall": 0}
+          ]
+        }"#;
+        assert_eq!(parse_gemini_json_counts(empty_and_null), Some((2, 0)));
+
+        let non_empty = r#"{
+          "messages": [
+            {"type": "gemini", "toolCalls": [{"name": "read_file"}, {"name": "edit_file"}]},
+            {"role": "model", "functionCall": {"name": "bash", "args": {"command": "cargo test"}}},
+            {"role": "model", "toolCalls": {"name": "grep"}}
+          ]
+        }"#;
+        assert_eq!(parse_gemini_json_counts(non_empty), Some((3, 4)));
     }
 }

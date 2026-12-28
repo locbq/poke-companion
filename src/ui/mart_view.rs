@@ -11,7 +11,9 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const STANDALONE_REV_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub struct MartViewState {
@@ -167,26 +169,114 @@ impl MartViewState {
     }
 }
 
+fn poll_standalone_revision(
+    store: &Store,
+    snap: &mut TrainerSnapshot,
+    known_revision: &mut i64,
+    last_rev_poll: &mut Instant,
+    now: Instant,
+) -> Result<bool> {
+    if now.duration_since(*last_rev_poll) < STANDALONE_REV_POLL_INTERVAL {
+        return Ok(false);
+    }
+    *last_rev_poll = now;
+    let rev = store.revision()?;
+    if rev != *known_revision {
+        *snap = store.load_snapshot()?;
+        *known_revision = snap.profile.revision;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub fn run_standalone_mart(store: &mut Store, _config: &AppConfig) -> Result<()> {
     let mut guard = TerminalGuard::enter()?;
     let mut state = MartViewState::default();
+    let mut snap = store.load_snapshot()?;
+    let mut known_revision = snap.profile.revision;
+    let mut last_rev_poll = Instant::now();
+    let mut dirty = true;
 
     loop {
-        let snap = store.load_snapshot()?;
-        guard.terminal.draw(|frame| {
-            state.render(frame, frame.area(), &snap, false);
-        })?;
+        if dirty {
+            guard.terminal.draw(|frame| {
+                state.render(frame, frame.area(), &snap, false);
+            })?;
+            dirty = false;
+        }
 
-        if event::poll(Duration::from_millis(80))?
-            && let Event::Key(key) = event::read()?
-        {
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            let (close, _) = state.handle_key(key, store);
-            if close {
-                return Ok(());
+        let wait = STANDALONE_REV_POLL_INTERVAL
+            .saturating_sub(last_rev_poll.elapsed())
+            .clamp(Duration::from_millis(25), Duration::from_millis(250));
+        if event::poll(wait)? {
+            match event::read()? {
+                Event::Resize(_, _) => {
+                    dirty = true;
+                }
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    dirty = true;
+                    let (close, mutated) = state.handle_key(key, store);
+                    if close {
+                        return Ok(());
+                    }
+                    if mutated {
+                        snap = store.load_snapshot()?;
+                        known_revision = snap.profile.revision;
+                        last_rev_poll = Instant::now();
+                    }
+                }
+                _ => {}
             }
         }
+
+        if poll_standalone_revision(
+            store,
+            &mut snap,
+            &mut known_revision,
+            &mut last_rev_poll,
+            Instant::now(),
+        )? {
+            dirty = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn standalone_mart_revision_poll_reloads_only_on_revision_change() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("save.db");
+        let store = Store::open(&db_path, "Green").unwrap();
+
+        let mut snap = store.load_snapshot().unwrap();
+        let initial_coins = snap.profile.pokecoins;
+        let mut known_rev = snap.profile.revision;
+        let t0 = Instant::now();
+        let mut last_poll = t0;
+
+        // Unchanged revision at 500ms -> no reload
+        let t1 = t0 + STANDALONE_REV_POLL_INTERVAL;
+        assert!(
+            !poll_standalone_revision(&store, &mut snap, &mut known_rev, &mut last_poll, t1)
+                .unwrap()
+        );
+        assert_eq!(snap.profile.pokecoins, initial_coins);
+
+        // External purchase bumps revision
+        let mut external = Store::open(&db_path, "Green").unwrap();
+        GameEngine::buy_item(&mut external, "poke_ball", 1).unwrap();
+
+        // Revision change detected on next 500ms poll
+        let t2 = t1 + STANDALONE_REV_POLL_INTERVAL;
+        assert!(
+            poll_standalone_revision(&store, &mut snap, &mut known_rev, &mut last_poll, t2)
+                .unwrap()
+        );
+        assert!(snap.profile.pokecoins < initial_coins);
+        assert_eq!(known_rev, snap.profile.revision);
     }
 }

@@ -20,7 +20,10 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const STANDALONE_REV_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_NICKNAME_CHARS: usize = 16;
 
 #[derive(Debug, Clone)]
 pub enum BoxAction {
@@ -291,7 +294,7 @@ impl BoxViewState {
                 KeyCode::Backspace => {
                     self.rename_buf.pop();
                 }
-                KeyCode::Char(c) if self.rename_buf.len() < 16 => {
+                KeyCode::Char(c) if self.rename_buf.chars().count() < MAX_NICKNAME_CHARS => {
                     self.rename_buf.push(c);
                 }
                 _ => {}
@@ -421,6 +424,26 @@ impl BoxViewState {
     }
 }
 
+fn poll_standalone_revision(
+    store: &Store,
+    snap: &mut TrainerSnapshot,
+    known_revision: &mut i64,
+    last_rev_poll: &mut Instant,
+    now: Instant,
+) -> Result<bool> {
+    if now.duration_since(*last_rev_poll) < STANDALONE_REV_POLL_INTERVAL {
+        return Ok(false);
+    }
+    *last_rev_poll = now;
+    let rev = store.revision()?;
+    if rev != *known_revision {
+        *snap = store.load_snapshot()?;
+        *known_revision = snap.profile.revision;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 pub fn run_standalone_box(
     store: &mut Store,
     pokedex: &Pokedex,
@@ -428,35 +451,205 @@ pub fn run_standalone_box(
 ) -> Result<()> {
     let mut guard = TerminalGuard::enter()?;
     let mut state = BoxViewState::default();
+    let mut snap = store.load_snapshot()?;
+    let mut known_revision = snap.profile.revision;
+    let mut last_rev_poll = Instant::now();
+    let mut dirty = true;
 
     loop {
-        let snap = store.load_snapshot()?;
-        guard.terminal.draw(|frame| {
-            state.render(frame, frame.area(), &snap, pokedex, false);
-        })?;
+        if dirty {
+            guard.terminal.draw(|frame| {
+                state.render(frame, frame.area(), &snap, pokedex, false);
+            })?;
+            dirty = false;
+        }
 
-        if event::poll(Duration::from_millis(80))?
-            && let Event::Key(key) = event::read()?
-        {
-            if key.kind != KeyEventKind::Press {
-                continue;
-            }
-            match state.handle_key(key, store, &snap, pokedex, config)? {
-                BoxAction::Close => return Ok(()),
-                BoxAction::TriggerEvolution(pending) => {
-                    match GameEngine::complete_evolution(store, pokedex, &pending) {
-                        Ok(evolved_name) => {
-                            play_sfx(&config.audio, SfxKind::Evolution);
-                            state.message =
-                                Some(format!("Congratulations! Evolved into {evolved_name}!"));
+        let wait = STANDALONE_REV_POLL_INTERVAL
+            .saturating_sub(last_rev_poll.elapsed())
+            .clamp(Duration::from_millis(25), Duration::from_millis(250));
+        if event::poll(wait)? {
+            match event::read()? {
+                Event::Resize(_, _) => {
+                    dirty = true;
+                }
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    dirty = true;
+                    match state.handle_key(key, store, &snap, pokedex, config)? {
+                        BoxAction::Close => return Ok(()),
+                        BoxAction::Mutated(_) => {
+                            snap = store.load_snapshot()?;
+                            known_revision = snap.profile.revision;
+                            last_rev_poll = Instant::now();
                         }
-                        Err(err) => {
-                            state.message = Some(err.to_string());
+                        BoxAction::TriggerEvolution(pending) => {
+                            match GameEngine::complete_evolution(store, pokedex, &pending) {
+                                Ok(evolved_name) => {
+                                    play_sfx(&config.audio, SfxKind::Evolution);
+                                    state.message = Some(format!(
+                                        "Congratulations! Evolved into {evolved_name}!"
+                                    ));
+                                }
+                                Err(err) => {
+                                    state.message = Some(err.to_string());
+                                }
+                            }
+                            snap = store.load_snapshot()?;
+                            known_revision = snap.profile.revision;
+                            last_rev_poll = Instant::now();
                         }
+                        BoxAction::None => {}
                     }
                 }
-                BoxAction::None | BoxAction::Mutated(_) => {}
+                _ => {}
             }
         }
+
+        if poll_standalone_revision(
+            store,
+            &mut snap,
+            &mut known_revision,
+            &mut last_rev_poll,
+            Instant::now(),
+        )? {
+            dirty = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyEventState, KeyModifiers};
+    use tempfile::TempDir;
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    #[test]
+    fn box_rename_unicode_nickname_allows_16_chars_and_rejects_17th() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("save.db");
+        let mut store = Store::open(&db_path, "Red").unwrap();
+        let dex = Pokedex::load(&[1]).unwrap();
+        let cfg = AppConfig::default();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
+
+        let snap = store.load_snapshot().unwrap();
+        let mut state = BoxViewState::default();
+
+        // Enter rename mode
+        state
+            .handle_key(press(KeyCode::Char('n')), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        assert!(state.renaming);
+
+        // 16 multi-byte Unicode characters (> 16 UTF-8 bytes)
+        let sixteen_unicode = "ピカチュウ★é漢字あいうえおệň";
+        assert_eq!(sixteen_unicode.chars().count(), 16);
+        assert!(sixteen_unicode.len() > 16);
+
+        for c in sixteen_unicode.chars() {
+            state
+                .handle_key(press(KeyCode::Char(c)), &mut store, &snap, &dex, &cfg)
+                .unwrap();
+        }
+        assert_eq!(state.rename_buf, sixteen_unicode);
+        assert_eq!(state.rename_buf.chars().count(), 16);
+
+        // 17th character (ASCII or multi-byte) must be rejected
+        state
+            .handle_key(press(KeyCode::Char('!')), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        state
+            .handle_key(press(KeyCode::Char('漢')), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        assert_eq!(state.rename_buf, sixteen_unicode);
+        assert_eq!(state.rename_buf.chars().count(), 16);
+
+        // Confirm saves full 16-char Unicode nickname
+        let action = state
+            .handle_key(press(KeyCode::Enter), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        assert!(matches!(action, BoxAction::Mutated(_)));
+        let updated = store.load_snapshot().unwrap();
+        assert_eq!(
+            updated.active_partner.unwrap().nickname.as_deref(),
+            Some(sixteen_unicode)
+        );
+    }
+
+    #[test]
+    fn standalone_box_revision_poll_reloads_only_after_interval_and_revision_change() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("save.db");
+        let mut store = Store::open(&db_path, "Red").unwrap();
+        let dex = Pokedex::load(&[1]).unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
+
+        let mut snap = store.load_snapshot().unwrap();
+        let mut known_rev = snap.profile.revision;
+        let t0 = Instant::now();
+        let mut last_poll = t0;
+
+        // Before 500ms interval -> no reload
+        assert!(
+            !poll_standalone_revision(
+                &store,
+                &mut snap,
+                &mut known_rev,
+                &mut last_poll,
+                t0 + Duration::from_millis(200),
+            )
+            .unwrap()
+        );
+        assert_eq!(last_poll, t0);
+
+        // At 500ms with unchanged revision -> polls revision, skips reload
+        let t1 = t0 + STANDALONE_REV_POLL_INTERVAL;
+        assert!(
+            !poll_standalone_revision(&store, &mut snap, &mut known_rev, &mut last_poll, t1)
+                .unwrap()
+        );
+        assert_eq!(last_poll, t1);
+
+        // External write bumps revision
+        let mut external = Store::open(&db_path, "Red").unwrap();
+        let mon_id = snap.box_pokemon[0].id;
+        GameEngine::set_nickname(&mut external, mon_id, Some("Sparky")).unwrap();
+
+        // Still inside 500ms cooldown -> does not reload early
+        assert!(
+            !poll_standalone_revision(
+                &store,
+                &mut snap,
+                &mut known_rev,
+                &mut last_poll,
+                t1 + Duration::from_millis(100),
+            )
+            .unwrap()
+        );
+        assert_eq!(snap.box_pokemon[0].nickname, None);
+
+        // After 500ms -> detects new revision and reloads snapshot
+        let t2 = t1 + STANDALONE_REV_POLL_INTERVAL;
+        assert!(
+            poll_standalone_revision(&store, &mut snap, &mut known_rev, &mut last_poll, t2)
+                .unwrap()
+        );
+        assert_eq!(snap.box_pokemon[0].nickname.as_deref(), Some("Sparky"));
+        assert_eq!(known_rev, snap.profile.revision);
+
+        // Subsequent poll with stable revision does not reload again
+        let t3 = t2 + STANDALONE_REV_POLL_INTERVAL;
+        assert!(
+            !poll_standalone_revision(&store, &mut snap, &mut known_rev, &mut last_poll, t3)
+                .unwrap()
+        );
     }
 }

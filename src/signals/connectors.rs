@@ -360,6 +360,7 @@ pub fn detect_foreground_ai_app() -> Option<&'static str> {
 
 #[cfg(target_os = "windows")]
 pub fn detect_foreground_ai_app() -> Option<&'static str> {
+    #[link(name = "user32")]
     unsafe extern "system" {
         fn GetForegroundWindow() -> isize;
         fn GetWindowTextW(hwnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
@@ -400,7 +401,7 @@ pub struct ConnectorDaemonMetrics {
 
 struct DesktopBurstState {
     tracker: DesktopActivityTracker,
-    last_award: Instant,
+    last_award: Option<Instant>,
     foreground_secs: u64,
 }
 
@@ -410,7 +411,7 @@ pub struct ConnectorDaemonState {
     desktop_tracks: HashMap<&'static str, DesktopBurstState>,
     cooldown: SessionCooldownFilter,
     fg_cache: ForegroundAppCache,
-    last_fg_poll: Instant,
+    last_fg_poll: Option<Instant>,
     last_active_app: Option<&'static str>,
     last_status_refresh: Option<Instant>,
     last_cfg: Option<ConnectionsConfig>,
@@ -439,7 +440,7 @@ impl ConnectorDaemonState {
                     id,
                     DesktopBurstState {
                         tracker: DesktopActivityTracker::new(roots, now),
-                        last_award: now - Duration::from_secs(120),
+                        last_award: None,
                         foreground_secs: 0,
                     },
                 )
@@ -451,7 +452,7 @@ impl ConnectorDaemonState {
             desktop_tracks,
             cooldown: SessionCooldownFilter::new(Duration::from_secs(15), Duration::from_secs(20)),
             fg_cache: ForegroundAppCache::default(),
-            last_fg_poll: now - FOREGROUND_POLL_INTERVAL,
+            last_fg_poll: None,
             last_active_app: None,
             last_status_refresh: None,
             last_cfg: None,
@@ -565,8 +566,11 @@ impl ConnectorDaemonState {
                 .any(|&id| is_connector_enabled(cfg, id));
 
         let fg_app = if cfg.desktop_presence_fallback && any_connector_enabled {
-            if now.duration_since(self.last_fg_poll) >= FOREGROUND_POLL_INTERVAL {
-                self.last_fg_poll = now;
+            if self
+                .last_fg_poll
+                .is_none_or(|prev| now.duration_since(prev) >= FOREGROUND_POLL_INTERVAL)
+            {
+                self.last_fg_poll = Some(now);
                 let detected = self
                     .fg_cache
                     .detect(&mut self.child_processes)
@@ -602,15 +606,19 @@ impl ConnectorDaemonState {
                 st.foreground_secs = 0;
             }
 
-            let emit_from_file =
-                file_burst && now.duration_since(st.last_award) >= Duration::from_secs(45);
+            let emit_from_file = file_burst
+                && st
+                    .last_award
+                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(45));
             let emit_from_presence = cfg.desktop_presence_fallback
                 && is_front
                 && st.foreground_secs >= 90
-                && now.duration_since(st.last_award) >= Duration::from_secs(85);
+                && st
+                    .last_award
+                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(85));
 
             if emit_from_file || emit_from_presence {
-                st.last_award = now;
+                st.last_award = Some(now);
                 st.foreground_secs = 0;
                 let summary = if emit_from_file {
                     format!("{} conversation activity", app_display_name(id))
@@ -744,5 +752,84 @@ fn adapter_provider_key(id: &str) -> &'static str {
         "codex" => "codex",
         "gemini" => "gemini",
         _ => "generic",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn c7_connector_daemon_uses_option_instant_and_awards_immediately_without_underflow() {
+        let tmp = TempDir::new().unwrap();
+        let desktop_dir = tmp.path().join("claude_desktop_logs");
+        fs::create_dir_all(&desktop_dir).unwrap();
+
+        let mut desktop_roots = HashMap::new();
+        desktop_roots.insert("claude_desktop", vec![desktop_dir.clone()]);
+
+        let t0 = Instant::now();
+        let mut daemon = ConnectorDaemonState::new_with_roots(HashMap::new(), desktop_roots, t0);
+
+        // C7: Neither last_fg_poll nor DesktopBurstState::last_award subtracts from `t0`.
+        assert!(daemon.last_fg_poll.is_none());
+        assert!(daemon.desktop_tracks["claude_desktop"].last_award.is_none());
+
+        let cfg = ConnectionsConfig {
+            antigravity: false,
+            codex: false,
+            chatgpt_desktop: false,
+            claude_code: false,
+            claude_desktop: true,
+            gemini: false,
+            desktop_presence_fallback: false,
+            auto_launch_on_ai_session: false,
+        };
+
+        // Seed tick at t0
+        let _ = daemon.poll_tick(t0, &cfg, false, 0);
+
+        // Trigger a real desktop file burst right after startup (t0 + 1s).
+        // Because `last_award` is `None`, the very first burst is eligible immediately!
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(desktop_dir.join("main.log"), "turn 1\n").unwrap();
+        let t1 = t0 + Duration::from_secs(1);
+        let u1 = daemon.poll_tick(t1, &cfg, false, 1);
+        assert!(
+            u1.iter().any(|u| matches!(
+                u,
+                ConnectorUpdate::Signal(ev)
+                    if ev.provider == "claude_desktop" && ev.kind == TaskSignalKind::AiTurn
+            )),
+            "first desktop burst must emit immediately when last_award is None"
+        );
+        assert_eq!(daemon.desktop_tracks["claude_desktop"].last_award, Some(t1));
+
+        // Second burst inside 45s cooldown must be suppressed.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(desktop_dir.join("main2.log"), "turn 2\n").unwrap();
+        let t2 = t1 + Duration::from_secs(20);
+        let u2 = daemon.poll_tick(t2, &cfg, false, 20);
+        assert!(
+            !u2.iter()
+                .any(|u| matches!(u, ConnectorUpdate::Signal(_))),
+            "desktop burst inside 45s cooldown must be suppressed"
+        );
+
+        // Third burst after 45s cooldown must emit again.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(desktop_dir.join("main3.log"), "turn 3\n").unwrap();
+        let t3 = t1 + Duration::from_secs(46);
+        let u3 = daemon.poll_tick(t3, &cfg, false, 26);
+        assert!(
+            u3.iter().any(|u| matches!(
+                u,
+                ConnectorUpdate::Signal(ev)
+                    if ev.provider == "claude_desktop" && ev.kind == TaskSignalKind::AiTurn
+            )),
+            "desktop burst after 45s cooldown must emit"
+        );
+        assert_eq!(daemon.desktop_tracks["claude_desktop"].last_award, Some(t3));
     }
 }

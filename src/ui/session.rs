@@ -3,6 +3,7 @@ use crate::config::{AppConfig, AppPaths, HudLayoutMode};
 use crate::data::Pokedex;
 use crate::data::species::pretty_item_key;
 use crate::db::Store;
+use crate::game::encounter::wild_remaining_secs;
 use crate::game::evolution::all_ready_evolutions;
 use crate::game::shop::format_price;
 use crate::game::{AwardResult, GameEngine, TaskSignalKind};
@@ -35,6 +36,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
@@ -149,6 +152,10 @@ impl PassthroughControlQueue {
         self.closed.store(true, Ordering::Release);
         self.notifier.notify();
     }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -198,6 +205,18 @@ pub enum RewardOutcome {
 enum RewardQueueItem {
     Signal(SignalEvent),
     Task(TaskUpdate),
+    Mood(CompanionMood),
+}
+
+fn reward_worker_speech_config(config: &AppConfig, write_floating_mood: bool) -> AppConfig {
+    let mut speech_config = config.clone();
+    if !write_floating_mood {
+        // In split `--tui` mode (`write_floating_mood == false`), `apply_reward_outcome` on the
+        // TUI thread is the single audio caller using live mutable `config.audio` (including `[s]`
+        // mute toggles). Keep `RewardWorker`'s copy muted so chimes never play twice or ignore mute.
+        speech_config.audio.enabled = false;
+    }
+    speech_config
 }
 
 struct RewardQueueState {
@@ -269,6 +288,9 @@ impl RewardWorker {
                 if let Some(ref dir) = cwd {
                     tracker.seed_cwd(&provider, None, dir, Instant::now());
                 }
+                let speech_config = reward_worker_speech_config(&config, write_floating_mood);
+                let mut last_written_mood: Option<CompanionMood> = None;
+                let mut last_written_display: Option<(String, Option<String>)> = None;
 
                 let (lock, cvar) = &*state_bg;
                 loop {
@@ -298,6 +320,29 @@ impl RewardWorker {
                     let now = Instant::now();
 
                     match item {
+                        RewardQueueItem::Mood(mood) => {
+                            if write_floating_mood {
+                                let display = tracker.active_display(now);
+                                let display_pair = display
+                                    .as_ref()
+                                    .map(|d| (d.label.clone(), d.ticket.clone()));
+                                if last_written_mood != Some(mood)
+                                    || last_written_display != display_pair
+                                {
+                                    let _ = pet::write_cli_mood_with_task(
+                                        &paths,
+                                        &provider,
+                                        mood,
+                                        None,
+                                        SpeechTone::Normal,
+                                        display.as_ref().map(|d| d.label.clone()),
+                                        display.and_then(|d| d.ticket),
+                                    );
+                                    last_written_mood = Some(mood);
+                                    last_written_display = display_pair;
+                                }
+                            }
+                        }
                         RewardQueueItem::Task(upd) => {
                             let (ctx, should_speak) = tracker.observe(&upd, now);
                             if config.hud.pet_speech
@@ -323,6 +368,9 @@ impl RewardWorker {
                                 if let Some(speech_ev) = ev {
                                     let (line, tone) = random_task_speech(speech_ev, ptype);
                                     let display = tracker.active_display(now);
+                                    let display_pair = display
+                                        .as_ref()
+                                        .map(|d| (d.label.clone(), d.ticket.clone()));
                                     if write_floating_mood {
                                         let _ = pet::write_cli_mood_with_task(
                                             &paths,
@@ -333,6 +381,8 @@ impl RewardWorker {
                                             display.as_ref().map(|d| d.label.clone()),
                                             display.and_then(|d| d.ticket),
                                         );
+                                        last_written_mood = Some(CompanionMood::Thinking);
+                                        last_written_display = display_pair;
                                     }
                                     let _ = outcome_tx.send(RewardOutcome::TaskToast {
                                         text: line,
@@ -379,7 +429,7 @@ impl RewardWorker {
                                         task_ctx.as_ref(),
                                         ptype,
                                         &pokedex,
-                                        &config,
+                                        &speech_config,
                                     );
                                     let is_milestone = res.leveled_up
                                         || res.pending_evolution.is_some()
@@ -394,6 +444,9 @@ impl RewardWorker {
                                     }
                                     let celebrating = mood == CompanionMood::Celebrating;
                                     let display = tracker.active_display(now);
+                                    let display_pair = display
+                                        .as_ref()
+                                        .map(|d| (d.label.clone(), d.ticket.clone()));
                                     if write_floating_mood {
                                         let _ = pet::write_cli_mood_with_task(
                                             &paths,
@@ -404,6 +457,8 @@ impl RewardWorker {
                                             display.as_ref().map(|d| d.label.clone()),
                                             display.and_then(|d| d.ticket),
                                         );
+                                        last_written_mood = Some(mood);
+                                        last_written_display = display_pair;
                                     }
                                     let _ = outcome_tx.send(RewardOutcome::Awarded {
                                         res: Box::new(res),
@@ -416,12 +471,21 @@ impl RewardWorker {
                                 Err(err) => {
                                     let msg = format!("Save error: {err}");
                                     if write_floating_mood {
-                                        let _ = pet::write_cli_mood(
+                                        let display = tracker.active_display(now);
+                                        let display_pair = display
+                                            .as_ref()
+                                            .map(|d| (d.label.clone(), d.ticket.clone()));
+                                        let _ = pet::write_cli_mood_with_task(
                                             &paths,
                                             &provider,
                                             CompanionMood::Idle,
                                             Some(msg.clone()),
+                                            SpeechTone::Normal,
+                                            display.as_ref().map(|d| d.label.clone()),
+                                            display.and_then(|d| d.ticket),
                                         );
+                                        last_written_mood = Some(CompanionMood::Idle);
+                                        last_written_display = display_pair;
                                     }
                                     let _ = outcome_tx.send(RewardOutcome::Error(msg));
                                 }
@@ -449,6 +513,12 @@ impl RewardWorker {
         self.enqueue_item(RewardQueueItem::Task(upd))
     }
 
+    /// Non-blocking enqueue of a companion mood transition so `RewardWorker` remains the sole
+    /// writer of `cli_mood.json`, off the PTY hot path and preserving active task context.
+    pub fn enqueue_mood(&self, mood: CompanionMood) -> bool {
+        self.enqueue_item(RewardQueueItem::Mood(mood))
+    }
+
     fn enqueue_item(&self, item: RewardQueueItem) -> bool {
         let (lock, cvar) = &*self.state;
         let Ok(mut st) = lock.lock() else {
@@ -456,6 +526,12 @@ impl RewardWorker {
         };
         if st.cancel || st.finish {
             return false;
+        }
+        // Coalesce consecutive mood updates so rapid transitions never crowd out reward signals.
+        if matches!(item, RewardQueueItem::Mood(_))
+            && matches!(st.queue.back(), Some(RewardQueueItem::Mood(_)))
+        {
+            st.queue.pop_back();
         }
         if st.queue.len() >= REWARD_QUEUE_CAPACITY {
             // Bounded drop of oldest redundant queue item only when reward DB is severely backed up.
@@ -685,6 +761,99 @@ where
     Ok((exit_code.unwrap_or(0), stats))
 }
 
+enum StdinWaitOutcome {
+    Ready,
+    Timeout,
+    Interrupted,
+    Error,
+}
+
+#[cfg(unix)]
+fn poll_fd_readable(fd: std::ffi::c_int, timeout_ms: std::ffi::c_int) -> StdinWaitOutcome {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    type NfdsT = std::ffi::c_uint;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    type NfdsT = std::ffi::c_ulong;
+
+    #[repr(C)]
+    struct PollFd {
+        fd: std::ffi::c_int,
+        events: std::ffi::c_short,
+        revents: std::ffi::c_short,
+    }
+
+    const POLLIN: std::ffi::c_short = 0x0001;
+
+    unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: NfdsT, timeout: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    let mut pfd = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid stack-allocated `PollFd` and `nfds` is 1.
+    let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+    if rc > 0 {
+        StdinWaitOutcome::Ready
+    } else if rc == 0 {
+        StdinWaitOutcome::Timeout
+    } else if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+        StdinWaitOutcome::Interrupted
+    } else {
+        StdinWaitOutcome::Error
+    }
+}
+
+fn pump_stdin_into_control<R, FWait>(
+    mut reader: R,
+    ctrl_in: &PassthroughControlQueue,
+    mut wait_readable: FWait,
+) where
+    R: Read,
+    FWait: FnMut(&R) -> StdinWaitOutcome,
+{
+    let mut buf = [0u8; 1024];
+    loop {
+        if ctrl_in.is_closed() {
+            break;
+        }
+        match wait_readable(&reader) {
+            StdinWaitOutcome::Ready => {}
+            StdinWaitOutcome::Timeout | StdinWaitOutcome::Interrupted => continue,
+            StdinWaitOutcome::Error => break,
+        }
+        if ctrl_in.is_closed() {
+            break;
+        }
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !ctrl_in.push(PassthroughControl::Stdin(buf[..n].to_vec())) {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 /// Runs the AI CLI at 100% full native terminal width & scrollback (transparent pass-through PTY)
 /// while the cross-platform native Rust floating Pokemon pet hovers over the desktop.
 #[allow(clippy::too_many_arguments)]
@@ -715,22 +884,23 @@ pub fn run_floating_pet_session(
     let control = PassthroughControlQueue::new(notifier.clone());
 
     // Stdin reader pushes directly onto the priority control queue (never blocked behind PTY output).
+    // On Unix, poll(2) with a 100 ms timeout lets the thread exit promptly when the session ends
+    // and retries EINTR so SIGWINCH resizes never terminate keyboard input.
     let ctrl_in = control.clone();
     thread::Builder::new()
         .name("poke-stdin-reader".to_string())
         .spawn(move || {
-            let mut stdin = io::stdin();
-            let mut buf = [0u8; 1024];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        if !ctrl_in.push(PassthroughControl::Stdin(buf[..n].to_vec())) {
-                            break;
-                        }
-                    }
+            let stdin = io::stdin();
+            pump_stdin_into_control(stdin, &ctrl_in, |_r| {
+                #[cfg(unix)]
+                {
+                    poll_fd_readable(_r.as_raw_fd(), 100)
                 }
-            }
+                #[cfg(not(unix))]
+                {
+                    StdinWaitOutcome::Ready
+                }
+            });
         })
         .ok();
 
@@ -822,7 +992,7 @@ pub fn run_floating_pet_session(
             None
         },
         |mood| {
-            let _ = pet::write_cli_mood(paths, provider, mood, None);
+            reward_worker.enqueue_mood(mood);
         },
     );
 
@@ -905,6 +1075,97 @@ enum SessionModal {
     BallPicker,
 }
 
+fn should_draw_wrapped_frame(
+    dirty: bool,
+    last_draw: Option<Instant>,
+    now: Instant,
+    hit_budget: bool,
+    has_pending_pty: bool,
+) -> bool {
+    dirty
+        && (last_draw
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(16))
+            || (!hit_budget && !has_pending_pty))
+}
+
+fn is_wild_encounter_due_to_expire(
+    snapshot: &crate::db::models::TrainerSnapshot,
+    pokedex: &Pokedex,
+) -> bool {
+    snapshot
+        .wild_encounter
+        .as_ref()
+        .is_some_and(|w| wild_remaining_secs(w, pokedex).is_some_and(|rem| rem <= 0))
+}
+
+fn sync_modal_with_snapshot(
+    modal: &mut SessionModal,
+    snapshot: &crate::db::models::TrainerSnapshot,
+) -> bool {
+    if snapshot.wild_encounter.is_none() && matches!(modal, SessionModal::BallPicker) {
+        *modal = SessionModal::None;
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn advance_evolution_commit(
+    evolution_anim: &mut Option<EvolutionAnimation>,
+    store: &mut Store,
+    pokedex: &Pokedex,
+    config: &AppConfig,
+    detector: &mut PtyTurnDetector,
+    snapshot: &mut crate::db::models::TrainerSnapshot,
+    known_revision: &mut i64,
+    toast: &mut Option<(String, Instant)>,
+) -> bool {
+    let mut changed = evolution_anim.is_some();
+    let mut clear_on_err = false;
+    if let Some(evo) = evolution_anim.as_mut()
+        && evo.ready_to_commit()
+    {
+        match GameEngine::complete_evolution(store, pokedex, &evo.pending) {
+            Ok(new_name) => {
+                evo.committed = true;
+                play_sfx(&config.audio, SfxKind::Evolution);
+                detector.trigger_celebration(6);
+                refresh_snapshot(store, snapshot, known_revision);
+                set_toast(toast, format!("Evolved into {new_name}!"), 5);
+            }
+            Err(err) => {
+                clear_on_err = true;
+                refresh_snapshot(store, snapshot, known_revision);
+                set_toast(toast, err.to_string(), 4);
+            }
+        }
+        changed = true;
+    }
+    if clear_on_err || evolution_anim.as_ref().is_some_and(|e| e.is_finished()) {
+        *evolution_anim = None;
+        changed = true;
+    }
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_reward_outcome(
+    outcome: RewardOutcome,
+    store: &Store,
+    pokedex: &Pokedex,
+    config: &AppConfig,
+    detector: &mut PtyTurnDetector,
+    toast: &mut Option<(String, Instant)>,
+    snapshot: &mut crate::db::models::TrainerSnapshot,
+    known_revision: &mut i64,
+) {
+    if matches!(outcome, RewardOutcome::Awarded { .. }) {
+        refresh_snapshot(store, snapshot, known_revision);
+    }
+    apply_reward_outcome(outcome, pokedex, config, detector, toast);
+}
+
 /// Runs an interactive AI CLI inside an embedded PTY alongside the clean sprite-free text HUD (`--tui`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_wrapped_session(
@@ -965,7 +1226,14 @@ pub fn run_wrapped_session(
     let mut snapshot = store.load_snapshot()?;
     let mut known_revision = snapshot.profile.revision;
     let mut last_db_poll = Instant::now();
-    let mut last_draw = Instant::now() - Duration::from_secs(1);
+    let mut last_draw: Option<Instant> = None;
+    let mut dirty = true;
+    let mut last_mood = detector.mood();
+    let mut displayed_wild_secs = snapshot
+        .wild_encounter
+        .as_ref()
+        .and_then(|w| wild_remaining_secs(w, pokedex))
+        .map(|s| s.max(0));
 
     let mut hud_focused = false;
     let mut modal = SessionModal::None;
@@ -984,6 +1252,9 @@ pub fn run_wrapped_session(
             SESSION_DRAIN_BYTE_BUDGET,
             SESSION_DRAIN_TIME_BUDGET,
         )?;
+        if drain.bytes_drained > 0 {
+            dirty = true;
+        }
         if let Some(code) = drain.exited {
             exit_code = code;
             break;
@@ -1001,49 +1272,55 @@ pub fn run_wrapped_session(
             reward_worker.enqueue(sig);
         }
         while let Some(outcome) = reward_worker.try_recv_outcome() {
-            apply_reward_outcome(
+            handle_reward_outcome(
                 outcome,
+                store,
                 pokedex,
                 config,
                 &mut detector,
                 &mut toast,
+                &mut snapshot,
+                &mut known_revision,
             );
+            dirty = true;
         }
 
         // 3. Advance Evolution & Catch animations
-        if let Some(ref mut evo) = evolution_anim
-            && evo.ready_to_commit()
-        {
-            match GameEngine::complete_evolution(store, pokedex, &evo.pending) {
-                Ok(new_name) => {
-                    evo.committed = true;
-                    play_sfx(&config.audio, SfxKind::Evolution);
-                    detector.trigger_celebration(6);
-                    refresh_snapshot(store, &mut snapshot, &mut known_revision);
-                    set_toast(&mut toast, format!("Evolved into {new_name}!"), 5);
-                }
-                Err(err) => {
-                    evo.committed = true;
-                    refresh_snapshot(store, &mut snapshot, &mut known_revision);
-                    set_toast(&mut toast, err.to_string(), 4);
-                }
+        if advance_evolution_commit(
+            &mut evolution_anim,
+            store,
+            pokedex,
+            config,
+            &mut detector,
+            &mut snapshot,
+            &mut known_revision,
+            &mut toast,
+        ) {
+            dirty = true;
+        }
+        if catch_anim.is_some() {
+            dirty = true;
+            if catch_anim.as_ref().is_some_and(|c| c.is_finished()) {
+                catch_anim = None;
             }
-        }
-        if evolution_anim.as_ref().is_some_and(|e| e.is_finished()) {
-            evolution_anim = None;
-        }
-        if catch_anim.as_ref().is_some_and(|c| c.is_finished()) {
-            catch_anim = None;
         }
 
         if toast.as_ref().is_some_and(|(_, exp)| Instant::now() >= *exp) {
             toast = None;
+            dirty = true;
         }
 
-        // 4. Multi-tab live sync via SQLite WAL revision check (~200ms) + wild encounter timeout
+        let cur_mood = detector.mood();
+        if cur_mood != last_mood {
+            last_mood = cur_mood;
+            dirty = true;
+        }
+
+        // 4. Multi-tab live sync via SQLite WAL revision check (~200ms) + gated wild encounter timeout
         if last_db_poll.elapsed() >= Duration::from_millis(200) {
             last_db_poll = Instant::now();
             if catch_anim.is_none()
+                && is_wild_encounter_due_to_expire(&snapshot, pokedex)
                 && let Ok(Some((_, fled_name, _))) =
                     GameEngine::expire_wild_encounter_if_needed(store, pokedex)
             {
@@ -1057,6 +1334,7 @@ pub fn run_wrapped_session(
                     random_speech(SpeechEvent::WildFled { name: &fled_name }, ptype),
                     5,
                 );
+                dirty = true;
             }
             if let Ok(rev) = store.revision()
                 && rev != known_revision
@@ -1064,14 +1342,35 @@ pub fn run_wrapped_session(
             {
                 known_revision = fresh.profile.revision;
                 snapshot = fresh;
+                dirty = true;
+            }
+            let cur_wild_secs = snapshot
+                .wild_encounter
+                .as_ref()
+                .and_then(|w| wild_remaining_secs(w, pokedex))
+                .map(|s| s.max(0));
+            if cur_wild_secs != displayed_wild_secs {
+                displayed_wild_secs = cur_wild_secs;
+                dirty = true;
             }
         }
 
-        // 5. Render TUI frame (coalescing redundant redraws to ~60fps during heavy PTY bursts
-        //    so throughput and input polling stay snappy without dropping terminal bytes).
-        let should_draw = !drain.hit_budget || last_draw.elapsed() >= Duration::from_millis(16);
+        if sync_modal_with_snapshot(&mut modal, &snapshot) {
+            dirty = true;
+        }
+
+        // 5. Render TUI frame ONLY when state is dirty (zero idle redraws), coalescing redundant
+        //    redraws to ~60fps during heavy PTY bursts so throughput and input stay snappy.
+        let now_draw = Instant::now();
+        let should_draw = should_draw_wrapped_frame(
+            dirty,
+            last_draw,
+            now_draw,
+            drain.hit_budget,
+            pty.rx.has_pending(),
+        );
         if should_draw {
-            last_draw = Instant::now();
+            last_draw = Some(now_draw);
             let term_size = guard.terminal.size()?;
             let full_area = Rect::new(0, 0, term_size.width, term_size.height);
             let (cli_rect, hud_rect, resolved) =
@@ -1185,6 +1484,7 @@ pub fn run_wrapped_session(
                     }
                 }
             })?;
+            dirty = false;
         }
 
         // 6. Poll input immediately (0ms wait when more PTY chunks are queued, ~16ms when idle)
@@ -1200,12 +1500,14 @@ pub fn run_wrapped_session(
                     let (new_cli, _, _) = compute_split(area, layout_mode, config, hud_focused);
                     emu.resize(new_cli.height, new_cli.width);
                     let _ = pty.resize(new_cli.height, new_cli.width);
+                    dirty = true;
                 }
                 Event::Paste(text) => {
                     if !hud_focused {
                         let encoded = encode_paste(&text, emu.screen().bracketed_paste());
                         let _ = pty.write_bytes(&encoded);
                         detector.on_user_key(false);
+                        dirty = true;
                     }
                 }
                 Event::Key(key) => {
@@ -1218,6 +1520,7 @@ pub fn run_wrapped_session(
                             modal = SessionModal::None;
                         }
                         hud_focused = !hud_focused;
+                        dirty = true;
                         continue;
                     }
 
@@ -1342,6 +1645,7 @@ pub fn run_wrapped_session(
                             },
                             SessionModal::None => {}
                         }
+                        dirty = true;
                         continue;
                     }
 
@@ -1361,9 +1665,11 @@ pub fn run_wrapped_session(
                                 "Evolution cancelled (Everstone held).".to_string(),
                                 4,
                             );
+                            dirty = true;
                             continue;
                         }
 
+                        let mut handled = true;
                         match key.code {
                             KeyCode::Esc => hud_focused = false,
                             KeyCode::Char('p') => {
@@ -1464,7 +1770,10 @@ pub fn run_wrapped_session(
                                     3,
                                 );
                             }
-                            _ => {}
+                            _ => handled = false,
+                        }
+                        if handled {
+                            dirty = true;
                         }
                         continue;
                     }
@@ -1473,17 +1782,20 @@ pub fn run_wrapped_session(
                         if key.code == KeyCode::PageUp {
                             let next = (emu.scrollback() + 8).min(2000);
                             emu.set_scrollback(next);
+                            dirty = true;
                             continue;
                         }
                         if key.code == KeyCode::PageDown {
                             let next = emu.scrollback().saturating_sub(8);
                             emu.set_scrollback(next);
+                            dirty = true;
                             continue;
                         }
                     }
 
                     if emu.scrollback() > 0 {
                         emu.set_scrollback(0);
+                        dirty = true;
                     }
                     let is_enter = key.code == KeyCode::Enter;
                     let bytes = encode_key_event(key, emu.screen().application_cursor());
@@ -1717,4 +2029,429 @@ fn refresh_snapshot(
 
 fn set_toast(toast: &mut Option<(String, Instant)>, msg: String, secs: u64) {
     *toast = Some((msg, Instant::now() + Duration::from_secs(secs)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::models::WildEncounter;
+    use crate::game::evolution::PendingEvolution;
+    use crate::signals::SignalSource;
+    use crate::signals::task_context::PinnedTask;
+    use chrono::{Duration as ChronoDuration, Utc};
+    use tempfile::TempDir;
+
+    fn test_paths(dir: &TempDir) -> AppPaths {
+        let root = dir.path().to_path_buf();
+        AppPaths {
+            config_dir: root.join("config"),
+            config_file: root.join("config").join("config.toml"),
+            data_dir: root.join("data"),
+            db_file: root.join("data").join("save.db"),
+            packs_dir: root.join("data").join("packs"),
+            runtime_dir: root.join("data").join("runtime"),
+        }
+    }
+
+    #[test]
+    fn c11_control_queue_is_closed_tracks_lifecycle() {
+        let notifier = PassthroughNotifier::new();
+        let queue = PassthroughControlQueue::new(notifier);
+        assert!(!queue.is_closed());
+        assert!(queue.push(PassthroughControl::Stdin(b"abc".to_vec())));
+        queue.close();
+        assert!(queue.is_closed());
+        assert!(!queue.push(PassthroughControl::Stdin(b"def".to_vec())));
+    }
+
+    #[test]
+    fn c11_stdin_reader_retries_eintr_on_poll_and_read_and_exits_on_close() {
+        struct FlakyReader {
+            steps: VecDeque<io::Result<Vec<u8>>>,
+        }
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                match self.steps.pop_front() {
+                    Some(Ok(bytes)) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        Ok(n)
+                    }
+                    Some(Err(err)) => Err(err),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        let notifier = PassthroughNotifier::new();
+        let queue = PassthroughControlQueue::new(notifier);
+
+        let reader = FlakyReader {
+            steps: VecDeque::from([
+                Err(io::Error::new(io::ErrorKind::Interrupted, "SIGWINCH")),
+                Ok(b"hello".to_vec()),
+                Err(io::Error::new(io::ErrorKind::Interrupted, "SIGWINCH2")),
+                Ok(b"world".to_vec()),
+            ]),
+        };
+
+        let mut wait_steps = VecDeque::from([
+            StdinWaitOutcome::Interrupted,
+            StdinWaitOutcome::Timeout,
+            StdinWaitOutcome::Ready,
+            StdinWaitOutcome::Ready,
+            StdinWaitOutcome::Interrupted,
+            StdinWaitOutcome::Ready,
+            StdinWaitOutcome::Ready,
+            StdinWaitOutcome::Timeout,
+        ]);
+        let q_for_wait = queue.clone();
+        pump_stdin_into_control(reader, &queue, |_| {
+            match wait_steps.pop_front() {
+                Some(outcome) => outcome,
+                None => {
+                    q_for_wait.close();
+                    StdinWaitOutcome::Timeout
+                }
+            }
+        });
+
+        let mut received = Vec::new();
+        while let Some((ev, _)) = queue.try_pop() {
+            if let PassthroughControl::Stdin(bytes) = ev {
+                received.extend_from_slice(&bytes);
+            }
+        }
+        assert_eq!(received, b"helloworld");
+        assert!(queue.is_closed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn c11_unix_poll_fd_readable_delivers_input_and_exits_promptly_on_close() {
+        use std::os::unix::net::UnixStream;
+
+        let (reader_end, mut writer_end) = UnixStream::pair().expect("UnixStream::pair");
+        let notifier = PassthroughNotifier::new();
+        let queue = PassthroughControlQueue::new(notifier);
+        let q_bg = queue.clone();
+
+        let handle = thread::spawn(move || {
+            pump_stdin_into_control(reader_end, &q_bg, |r| poll_fd_readable(r.as_raw_fd(), 25));
+        });
+
+        writer_end.write_all(b"ping").expect("write to unix pair");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got = Vec::new();
+        while Instant::now() < deadline && got != b"ping" {
+            if let Some((PassthroughControl::Stdin(bytes), _)) = queue.try_pop() {
+                got.extend_from_slice(&bytes);
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(got, b"ping");
+
+        // Keep `writer_end` open so a blocking read would hang forever; `poll` + `is_closed()`
+        // must allow the reader thread to exit promptly.
+        let t_close = Instant::now();
+        queue.close();
+        handle.join().expect("reader thread joined cleanly");
+        assert!(
+            t_close.elapsed() < Duration::from_secs(1),
+            "stdin reader failed to exit promptly after control.close()"
+        );
+        drop(writer_end);
+    }
+
+    #[test]
+    fn c7_c12_wrapped_redraw_gate_skips_idle_and_coalesces_bursts() {
+        let t0 = Instant::now();
+        // Idle (`dirty == false`) must NEVER draw, whether `last_draw` is None or old.
+        assert!(!should_draw_wrapped_frame(false, None, t0, false, false));
+        assert!(!should_draw_wrapped_frame(
+            false,
+            Some(t0),
+            t0 + Duration::from_secs(1),
+            false,
+            false
+        ));
+
+        // First dirty frame with `last_draw == None` draws immediately even under burst.
+        assert!(should_draw_wrapped_frame(true, None, t0, true, true));
+
+        // Non-burst dirty frame draws immediately without waiting 16ms.
+        assert!(should_draw_wrapped_frame(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(2),
+            false,
+            false
+        ));
+
+        // During a burst (`hit_budget` or `has_pending_pty`), coalesce redraws to >= 16ms.
+        assert!(!should_draw_wrapped_frame(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(5),
+            true,
+            false
+        ));
+        assert!(!should_draw_wrapped_frame(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(5),
+            false,
+            true
+        ));
+        assert!(should_draw_wrapped_frame(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(16),
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn h27_wild_expiry_gate_skips_absent_and_unexpired_encounters() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        paths.ensure_dirs().unwrap();
+        let dex = Pokedex::load(&[1]).unwrap();
+        let store = Store::open(&paths.db_file, "Red").unwrap();
+        let mut snap = store.load_snapshot().unwrap();
+
+        // No wild encounter -> gate returns false (zero SQLite write locks).
+        snap.wild_encounter = None;
+        assert!(!is_wild_encounter_due_to_expire(&snap, &dex));
+
+        // Fresh wild encounter -> gate returns false.
+        snap.wild_encounter = Some(WildEncounter {
+            encounter_id: 1,
+            species_id: 25,
+            level: 5,
+            is_shiny: false,
+            spawned_at: Utc::now().to_rfc3339(),
+            source_reason: "test".to_string(),
+        });
+        assert!(!is_wild_encounter_due_to_expire(&snap, &dex));
+
+        // Expired wild encounter (>8 min old for non-shiny non-legendary) -> gate returns true.
+        snap.wild_encounter.as_mut().unwrap().spawned_at =
+            (Utc::now() - ChronoDuration::seconds(9 * 60)).to_rfc3339();
+        assert!(is_wild_encounter_due_to_expire(&snap, &dex));
+    }
+
+    #[test]
+    fn h28_reward_worker_mutes_audio_in_split_tui_mode_only() {
+        let mut cfg = AppConfig::default();
+        cfg.audio.enabled = true;
+        cfg.audio.volume = 0.7;
+        cfg.hud.task_aware_speech = true;
+
+        let split_cfg = reward_worker_speech_config(&cfg, false);
+        assert!(!split_cfg.audio.enabled);
+        assert!(split_cfg.hud.task_aware_speech);
+
+        let floating_cfg = reward_worker_speech_config(&cfg, true);
+        assert!(floating_cfg.audio.enabled);
+        assert_eq!(floating_cfg.audio.volume, 0.7);
+    }
+
+    #[test]
+    fn h30_failed_evolution_clears_animation_instead_of_setting_committed() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        paths.ensure_dirs().unwrap();
+        let dex = Pokedex::load(&[1]).unwrap();
+        let cfg = AppConfig::default();
+        let mut store = Store::open(&paths.db_file, "Red").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 1, None, 32).unwrap();
+
+        let mut snap = store.load_snapshot().unwrap();
+        let mut known_rev = snap.profile.revision;
+        let partner = snap.active_partner.as_ref().unwrap();
+        // Level 5 Bulbasaur cannot legally evolve into Ivysaur (requires Lv.16), so complete_evolution returns Err.
+        let invalid_pending = PendingEvolution {
+            pokemon_id: partner.id,
+            from_species_id: 1,
+            to_species_id: 2,
+            consumed_item: None,
+        };
+        let mut anim = EvolutionAnimation::new(
+            invalid_pending,
+            "Bulbasaur".to_string(),
+            "Ivysaur".to_string(),
+        );
+        if let Some(past) = Instant::now().checked_sub(Duration::from_secs(3)) {
+            anim.started_at = past;
+        } else {
+            thread::sleep(Duration::from_millis(2350));
+        }
+
+        let mut evo_slot = Some(anim);
+        let mut detector = PtyTurnDetector::new("claude", 15);
+        let mut toast = None;
+
+        let changed = advance_evolution_commit(
+            &mut evo_slot,
+            &mut store,
+            &dex,
+            &cfg,
+            &mut detector,
+            &mut snap,
+            &mut known_rev,
+            &mut toast,
+        );
+        assert!(changed);
+        assert!(
+            evo_slot.is_none(),
+            "failed evolution must clear animation immediately instead of playing success reveal"
+        );
+        assert!(toast.is_some(), "error toast should be surfaced");
+    }
+
+    #[test]
+    fn h33_reward_worker_enqueue_mood_preserves_active_task_and_avoids_toast_clobber() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        paths.ensure_dirs().unwrap();
+        let dex = Pokedex::load(&[1]).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.audio.enabled = false;
+        cfg.hud.pet_speech = true;
+        cfg.hud.task_aware_speech = true;
+
+        let mut store = Store::open(&paths.db_file, "Red").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 32).unwrap();
+
+        let pinned = PinnedTask::from_input("PROJ-42 fix login flow", None, pet::now_ms()).unwrap();
+        pet::save_pinned_task(&paths, &pinned).unwrap();
+
+        let mut worker = RewardWorker::spawn_with_cwd(
+            paths.clone(),
+            dex.clone(),
+            cfg.clone(),
+            "claude".to_string(),
+            true,
+            None,
+        );
+
+        // 1. Task update writes mood=Thinking + speech toast + active task label/ticket.
+        assert!(worker.enqueue_task(TaskUpdate {
+            provider: "claude".to_string(),
+            session_key: None,
+            phase: TaskPhase::Starting,
+            ticket: Some("PROJ-42".to_string()),
+            topic: Some("fix login flow".to_string()),
+            action: None,
+            snag: None,
+            commit_subject: None,
+            cwd_hint: None,
+        }));
+
+        // Wait for the TaskToast outcome so we know cli_mood.json was written by Task.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut saw_task_toast = false;
+        while Instant::now() < deadline {
+            if let Some(RewardOutcome::TaskToast { .. }) = worker.try_recv_outcome() {
+                saw_task_toast = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_task_toast, "expected TaskToast outcome");
+
+        let after_task = pet::read_cli_mood(&paths).expect("cli_mood written after task");
+        assert!(after_task.toast_text.is_some());
+        assert_eq!(after_task.active_ticket.as_deref(), Some("PROJ-42"));
+        let expected_label = after_task.active_task_label.clone();
+        assert!(expected_label.is_some());
+
+        // 2. Redundant same-mood enqueue must NOT clobber the toast just written.
+        assert!(worker.enqueue_mood(CompanionMood::Thinking));
+        worker.shutdown(true);
+
+        let after_redundant =
+            pet::read_cli_mood(&paths).expect("cli_mood still present after same-mood enqueue");
+        assert_eq!(after_redundant.toast_text, after_task.toast_text);
+        assert_eq!(after_redundant.toast_id, after_task.toast_id);
+        assert_eq!(after_redundant.active_ticket.as_deref(), Some("PROJ-42"));
+        assert_eq!(after_redundant.active_task_label, expected_label);
+
+        // 3. Genuine mood transition updates mood AND preserves active_task_label & active_ticket.
+        let mut worker2 =
+            RewardWorker::spawn_with_cwd(paths.clone(), dex, cfg, "claude".to_string(), true, None);
+        assert!(worker2.enqueue_mood(CompanionMood::Idle));
+        worker2.shutdown(true);
+
+        let after_mood = pet::read_cli_mood(&paths).expect("cli_mood written after mood change");
+        assert_eq!(after_mood.mood, "idle");
+        assert_eq!(after_mood.active_ticket.as_deref(), Some("PROJ-42"));
+        assert_eq!(after_mood.active_task_label, expected_label);
+    }
+
+    #[test]
+    fn m11_awarded_outcome_refreshes_snapshot_immediately_and_ball_picker_closes_without_wild() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        paths.ensure_dirs().unwrap();
+        let dex = Pokedex::load(&[1]).unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.audio.enabled = false;
+
+        let mut store = Store::open(&paths.db_file, "Red").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 4, None, 32).unwrap();
+        let mut stale_snap = store.load_snapshot().unwrap();
+        let mut known_rev = stale_snap.profile.revision;
+
+        // Mutate DB via a signal award (simulating RewardWorker persisting to SQLite).
+        let sig = SignalEvent {
+            provider: "claude".to_string(),
+            source: SignalSource::Log,
+            kind: TaskSignalKind::AiTurn,
+            summary: "Completed turn".to_string(),
+            event_key: Some("m11-test-event".to_string()),
+            session_key: None,
+            task_update: None,
+        };
+        let award = GameEngine::award_signal_event(&mut store, &dex, &cfg, &sig).unwrap();
+        assert!(award.exp_gained > 0);
+        let exp_before = stale_snap.active_partner.as_ref().unwrap().exp;
+
+        let mut detector = PtyTurnDetector::new("claude", 15);
+        let mut toast = None;
+        handle_reward_outcome(
+            RewardOutcome::Awarded {
+                res: Box::new(award),
+                summary: sig.summary,
+                toast: None,
+                celebrating: false,
+            },
+            &store,
+            &dex,
+            &cfg,
+            &mut detector,
+            &mut toast,
+            &mut stale_snap,
+            &mut known_rev,
+        );
+        assert!(
+            stale_snap.active_partner.as_ref().unwrap().exp > exp_before,
+            "snapshot must refresh immediately on RewardOutcome::Awarded"
+        );
+        assert_eq!(known_rev, stale_snap.profile.revision);
+
+        // BallPicker closes automatically when wild_encounter is None.
+        stale_snap.wild_encounter = None;
+        let mut modal = SessionModal::BallPicker;
+        assert!(sync_modal_with_snapshot(&mut modal, &stale_snap));
+        assert!(matches!(modal, SessionModal::None));
+
+        // Non-BallPicker modals stay open when wild_encounter is None.
+        let mut box_modal = SessionModal::Box(BoxViewState::default());
+        assert!(!sync_modal_with_snapshot(&mut box_modal, &stale_snap));
+        assert!(matches!(box_modal, SessionModal::Box(_)));
+    }
 }

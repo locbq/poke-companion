@@ -352,9 +352,9 @@ impl SessionTaskTracker {
         // context; trivial replies ("yes", "continue") produce ticket=None & topic=None and retain prior context!
         if let Some(ref tk) = upd.ticket {
             state.prompt_ticket = Some(tk.clone());
-        } else if is_new_starting && upd.topic.is_some() && state.branch_ticket.is_some() {
-            // If user starts a brand-new topic with no ticket in the prompt, keep branch ticket
-            // as fallback rather than clinging to an unrelated earlier prompt's ticket.
+        } else if is_new_starting && upd.topic.is_some() {
+            // If user starts a brand-new topic with no ticket in the prompt, clear any prior
+            // prompt's ticket even on ticketless branches (branch ticket still applies as fallback).
             state.prompt_ticket = None;
         }
 
@@ -708,46 +708,95 @@ const SENSITIVE_KV_KEYS: &[&str] = &[
     "token",
 ];
 
-/// Removes or masks API keys, JWTs, bearer tokens, and `key=secret` assignments so sensitive
-/// values never leak into speech bubbles or runtime IPC files.
+/// Removes or masks API keys, JWTs, bearer tokens, URL credentials/query secrets, and
+/// `key=secret` / `key: secret` assignments so sensitive values never leak into speech bubbles or
+/// runtime IPC files.
 pub fn redact_secrets(input: &str) -> String {
-    let mut out = Vec::new();
+    let tokens: Vec<&str> = input.split_whitespace().collect();
+    let mut out = Vec::with_capacity(tokens.len());
     let mut redact_next = false;
 
-    for raw_tok in input.split_whitespace() {
-        let lower = raw_tok.to_ascii_lowercase();
+    for (i, &raw_tok) in tokens.iter().enumerate() {
+        let stripped = raw_tok.trim_matches(|c: char| {
+            matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
+        });
+        let stripped_lower = stripped.to_ascii_lowercase();
+
         if redact_next {
+            if stripped_lower == "bearer"
+                || stripped_lower == "basic"
+                || raw_tok == "="
+                || raw_tok == ":"
+            {
+                out.push(raw_tok.to_string());
+                continue;
+            }
             redact_next = false;
             out.push("[redacted]".to_string());
             continue;
         }
 
-        if lower == "bearer" || lower == "basic" || lower == "authorization:" {
+        if stripped_lower == "bearer"
+            || stripped_lower == "basic"
+            || stripped_lower == "authorization:"
+            || stripped_lower == "authorization="
+        {
             out.push(raw_tok.to_string());
             redact_next = true;
             continue;
         }
 
-        // Check `key=val` or `key:val`
+        // Redact URL credentials (`scheme://user:pass@host`) and sensitive query params BEFORE
+        // `key=val`/`key:val` splitting so `https:` does not match `:` and bypass URL redaction.
+        if raw_tok.contains("://") {
+            out.push(redact_url_token(raw_tok));
+            continue;
+        }
+
+        // Check `key=val`, `key:val`, and spaced `key: val` / `key= val`
         if let Some(sep_idx) = raw_tok.find(['=', ':']) {
-            let lhs = raw_tok[..sep_idx]
-                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .to_ascii_lowercase();
+            let lhs_raw = &raw_tok[..sep_idx];
+            let lhs_norm = normalize_kv_key(lhs_raw);
             let rhs = &raw_tok[sep_idx + 1..];
-            if !rhs.is_empty()
-                && SENSITIVE_KV_KEYS
-                    .iter()
-                    .any(|k| lhs == *k || lhs.ends_with(&format!("_{k}")))
-            {
-                let sep = &raw_tok[sep_idx..=sep_idx];
-                out.push(format!("{}{sep}[redacted]", &raw_tok[..sep_idx]));
+            if lhs_norm == "authorization" {
+                let rhs_lower = rhs
+                    .trim_matches(|c: char| {
+                        matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
+                    })
+                    .to_ascii_lowercase();
+                if rhs.is_empty() || rhs_lower == "bearer" || rhs_lower == "basic" {
+                    out.push(raw_tok.to_string());
+                    redact_next = true;
+                } else {
+                    let sep = &raw_tok[sep_idx..=sep_idx];
+                    out.push(format!("{lhs_raw}{sep}[redacted]"));
+                }
+                continue;
+            }
+            if is_sensitive_kv_key(lhs_raw) {
+                if rhs.is_empty() {
+                    out.push(raw_tok.to_string());
+                    redact_next = true;
+                } else {
+                    let sep = &raw_tok[sep_idx..=sep_idx];
+                    out.push(format!("{lhs_raw}{sep}[redacted]"));
+                }
                 continue;
             }
         }
 
-        let stripped = raw_tok.trim_matches(|c: char| {
-            matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}')
-        });
+        // Check spaced `key = val` or `key : val` where the next token is standalone `=` or `:`
+        if tokens
+            .get(i + 1)
+            .is_some_and(|&next| next == "=" || next == ":")
+        {
+            let norm = normalize_kv_key(raw_tok);
+            if norm == "authorization" || is_sensitive_kv_key(raw_tok) {
+                out.push(raw_tok.to_string());
+                redact_next = true;
+                continue;
+            }
+        }
 
         if is_secret_token(stripped) {
             out.push("[redacted]".to_string());
@@ -757,6 +806,130 @@ pub fn redact_secrets(input: &str) -> String {
     }
 
     out.join(" ")
+}
+
+fn normalize_kv_key(raw: &str) -> String {
+    raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .chars()
+        .map(|c| if c == '-' { '_' } else { c.to_ascii_lowercase() })
+        .collect()
+}
+
+fn is_sensitive_kv_key(raw: &str) -> bool {
+    let normalized = normalize_kv_key(raw);
+    if normalized.is_empty() {
+        return false;
+    }
+    SENSITIVE_KV_KEYS.iter().any(|k| {
+        if normalized == *k || normalized.ends_with(&format!("_{k}")) {
+            return true;
+        }
+        if k.contains('_') {
+            let compact = k.replace('_', "");
+            normalized == compact || normalized.ends_with(&compact)
+        } else {
+            false
+        }
+    })
+}
+
+fn redact_url_token(raw_tok: &str) -> String {
+    let Some(scheme_sep) = raw_tok.find("://") else {
+        return raw_tok.to_string();
+    };
+    let prefix = &raw_tok[..scheme_sep];
+    if let Some(sep_idx) = prefix.find(['=', ':']) {
+        let lhs_raw = &raw_tok[..sep_idx];
+        let sep = &raw_tok[sep_idx..=sep_idx];
+        let rhs = &raw_tok[sep_idx + 1..];
+        if is_sensitive_kv_key(lhs_raw) || normalize_kv_key(lhs_raw) == "authorization" {
+            return format!("{lhs_raw}{sep}[redacted]");
+        }
+        return format!("{lhs_raw}{sep}{}", redact_url_core(rhs));
+    }
+    redact_url_core(raw_tok)
+}
+
+fn redact_url_core(raw: &str) -> String {
+    let lead_end = raw
+        .find(|c: char| !matches!(c, '"' | '\'' | '`' | '(' | '[' | '{' | '<'))
+        .unwrap_or(raw.len());
+    let lead = &raw[..lead_end];
+    let after_lead = &raw[lead_end..];
+    let trail_trimmed = after_lead
+        .trim_end_matches(|c: char| {
+            matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | ']' | '}' | '>' | '.')
+        });
+    let trail = &after_lead[trail_trimmed.len()..];
+    let core = trail_trimmed;
+
+    let Some(scheme_idx) = core.find("://") else {
+        return raw.to_string();
+    };
+    let scheme_end = scheme_idx + 3;
+    let scheme_prefix = &core[..scheme_end];
+    let rest = &core[scheme_end..];
+
+    let (before_frag, frag_opt) = match rest.find('#') {
+        Some(i) => (&rest[..i], Some(&rest[i + 1..])),
+        None => (rest, None),
+    };
+    let (auth_and_path, query_opt) = match before_frag.find('?') {
+        Some(i) => (&before_frag[..i], Some(&before_frag[i + 1..])),
+        None => (before_frag, None),
+    };
+
+    let path_start = auth_and_path.find('/').unwrap_or(auth_and_path.len());
+    let authority = &auth_and_path[..path_start];
+    let path = &auth_and_path[path_start..];
+
+    let redacted_auth = if let Some(at_idx) = authority.rfind('@') {
+        let userinfo = &authority[..at_idx];
+        let host = &authority[at_idx + 1..];
+        if let Some(colon_idx) = userinfo.find(':') {
+            let user = &userinfo[..colon_idx];
+            if is_secret_token(user) {
+                format!("[redacted]:[redacted]@{host}")
+            } else {
+                format!("{user}:[redacted]@{host}")
+            }
+        } else if is_secret_token(userinfo) {
+            format!("[redacted]@{host}")
+        } else {
+            authority.to_string()
+        }
+    } else {
+        authority.to_string()
+    };
+
+    let redacted_query = match query_opt {
+        Some(q) => format!("?{}", redact_query_params(q)),
+        None => String::new(),
+    };
+    let redacted_frag = match frag_opt {
+        Some(frag) if frag.contains('=') => format!("#{}", redact_query_params(frag)),
+        Some(frag) => format!("#{frag}"),
+        None => String::new(),
+    };
+
+    format!("{lead}{scheme_prefix}{redacted_auth}{path}{redacted_query}{redacted_frag}{trail}")
+}
+
+fn redact_query_params(query: &str) -> String {
+    query
+        .split('&')
+        .map(|pair| {
+            if let Some(eq_idx) = pair.find('=') {
+                let key = &pair[..eq_idx];
+                let val = &pair[eq_idx + 1..];
+                if !val.is_empty() && (is_sensitive_kv_key(key) || is_secret_token(val)) {
+                    return format!("{key}=[redacted]");
+                }
+            }
+            pair.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn is_secret_token(tok: &str) -> bool {
@@ -1057,6 +1230,14 @@ fn is_word_byte(b: u8) -> bool {
 // ============================================================================
 
 #[derive(Debug, Clone)]
+enum ClassItem {
+    Range(char, char),
+    Digit(bool),
+    Word(bool),
+    Space(bool),
+}
+
+#[derive(Debug, Clone)]
 enum RxAtom {
     Any,
     Literal(char),
@@ -1064,7 +1245,7 @@ enum RxAtom {
     Word(bool),
     Space(bool),
     WordBoundary,
-    Class { negated: bool, ranges: Vec<(char, char)> },
+    Class { negated: bool, items: Vec<ClassItem> },
     Group(Vec<Vec<RxNode>>),
 }
 
@@ -1073,6 +1254,13 @@ struct RxNode {
     atom: RxAtom,
     min: usize,
     max: Option<usize>,
+}
+
+struct RxCtx<'a> {
+    hay: &'a [char],
+    ci: bool,
+    steps: usize,
+    max_steps: usize,
 }
 
 /// Validates whether a user-supplied custom ticket pattern can be compiled cleanly.
@@ -1105,14 +1293,19 @@ pub fn match_custom_ticket(text: &str, pattern: &str) -> Option<String> {
     }
 
     let hay: Vec<char> = text.chars().collect();
-    let mut steps = 0usize;
     const MAX_STEPS: usize = 8_000;
+    let mut ctx = RxCtx {
+        hay: &hay,
+        ci: case_insensitive,
+        steps: 0,
+        max_steps: MAX_STEPS,
+    };
 
     for start in 0..hay.len() {
-        if steps >= MAX_STEPS {
+        if ctx.steps >= ctx.max_steps {
             break;
         }
-        if let Some(end) = match_rx_branches(&branches, &hay, start, case_insensitive, &mut steps, MAX_STEPS)
+        if let Some(end) = match_rx_branches(&branches, start, &mut ctx)
             && end > start
             && end - start <= 32
         {
@@ -1124,6 +1317,18 @@ pub fn match_custom_ticket(text: &str, pattern: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn parse_class_literal(chars: &[char], pos: &mut usize) -> Result<char, ()> {
+    let c = *chars.get(*pos).ok_or(())?;
+    *pos += 1;
+    if c == '\\' {
+        let esc = *chars.get(*pos).ok_or(())?;
+        *pos += 1;
+        Ok(esc)
+    } else {
+        Ok(c)
+    }
 }
 
 fn parse_rx_branches(chars: &[char], pos: &mut usize, in_group: bool) -> Result<Vec<Vec<RxNode>>, ()> {
@@ -1171,7 +1376,7 @@ fn parse_rx_branches(chars: &[char], pos: &mut usize, in_group: bool) -> Result<
                     } else {
                         false
                     };
-                    let mut ranges = Vec::new();
+                    let mut items = Vec::new();
                     let mut closed = false;
                     while *pos < chars.len() {
                         if chars[*pos] == ']' {
@@ -1179,31 +1384,87 @@ fn parse_rx_branches(chars: &[char], pos: &mut usize, in_group: bool) -> Result<
                             closed = true;
                             break;
                         }
-                        let ch = if chars[*pos] == '\\' {
+                        if chars[*pos] == '\\' {
                             *pos += 1;
-                            *chars.get(*pos).ok_or(())?
-                        } else {
-                            chars[*pos]
-                        };
+                            let esc = *chars.get(*pos).ok_or(())?;
+                            *pos += 1;
+                            match esc {
+                                'd' => {
+                                    items.push(ClassItem::Digit(false));
+                                    continue;
+                                }
+                                'D' => {
+                                    items.push(ClassItem::Digit(true));
+                                    continue;
+                                }
+                                'w' => {
+                                    items.push(ClassItem::Word(false));
+                                    continue;
+                                }
+                                'W' => {
+                                    items.push(ClassItem::Word(true));
+                                    continue;
+                                }
+                                's' => {
+                                    items.push(ClassItem::Space(false));
+                                    continue;
+                                }
+                                'S' => {
+                                    items.push(ClassItem::Space(true));
+                                    continue;
+                                }
+                                other => {
+                                    if chars.get(*pos) == Some(&'-')
+                                        && chars.get(*pos + 1).is_some_and(|&n| n != ']')
+                                    {
+                                        if chars.get(*pos + 1) == Some(&'\\')
+                                            && matches!(
+                                                chars.get(*pos + 2),
+                                                Some('d' | 'D' | 'w' | 'W' | 's' | 'S')
+                                            )
+                                        {
+                                            items.push(ClassItem::Range(other, other));
+                                            items.push(ClassItem::Range('-', '-'));
+                                            *pos += 1;
+                                        } else {
+                                            *pos += 1;
+                                            let end_ch = parse_class_literal(chars, pos)?;
+                                            items.push(ClassItem::Range(other, end_ch));
+                                        }
+                                    } else {
+                                        items.push(ClassItem::Range(other, other));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        let ch = chars[*pos];
                         *pos += 1;
-                        if chars.get(*pos) == Some(&'-') && chars.get(*pos + 1).is_some_and(|&n| n != ']') {
-                            *pos += 1;
-                            let end_ch = if chars[*pos] == '\\' {
+                        if chars.get(*pos) == Some(&'-')
+                            && chars.get(*pos + 1).is_some_and(|&n| n != ']')
+                        {
+                            if chars.get(*pos + 1) == Some(&'\\')
+                                && matches!(
+                                    chars.get(*pos + 2),
+                                    Some('d' | 'D' | 'w' | 'W' | 's' | 'S')
+                                )
+                            {
+                                items.push(ClassItem::Range(ch, ch));
+                                items.push(ClassItem::Range('-', '-'));
                                 *pos += 1;
-                                *chars.get(*pos).ok_or(())?
                             } else {
-                                chars[*pos]
-                            };
-                            *pos += 1;
-                            ranges.push((ch, end_ch));
+                                *pos += 1;
+                                let end_ch = parse_class_literal(chars, pos)?;
+                                items.push(ClassItem::Range(ch, end_ch));
+                            }
                         } else {
-                            ranges.push((ch, ch));
+                            items.push(ClassItem::Range(ch, ch));
                         }
                     }
                     if !closed {
                         return Err(());
                     }
-                    RxAtom::Class { negated, ranges }
+                    RxAtom::Class { negated, items }
                 }
                 '(' => {
                     *pos += 1;
@@ -1289,17 +1550,14 @@ fn parse_rx_brace_quantifier(chars: &[char], pos: &mut usize) -> Result<(usize, 
 
 fn match_rx_branches(
     branches: &[Vec<RxNode>],
-    hay: &[char],
     start: usize,
-    ci: bool,
-    steps: &mut usize,
-    max_steps: usize,
+    ctx: &mut RxCtx<'_>,
 ) -> Option<usize> {
     for seq in branches {
-        if let Some(end) = match_rx_seq(seq, 0, hay, start, ci, steps, max_steps) {
+        if let Some(end) = match_rx_seq(seq, 0, start, ctx) {
             return Some(end);
         }
-        if *steps >= max_steps {
+        if ctx.steps >= ctx.max_steps {
             return None;
         }
     }
@@ -1309,16 +1567,13 @@ fn match_rx_branches(
 fn match_rx_seq(
     seq: &[RxNode],
     idx: usize,
-    hay: &[char],
     pos: usize,
-    ci: bool,
-    steps: &mut usize,
-    max_steps: usize,
+    ctx: &mut RxCtx<'_>,
 ) -> Option<usize> {
-    if *steps >= max_steps {
+    if ctx.steps >= ctx.max_steps {
         return None;
     }
-    *steps += 1;
+    ctx.steps += 1;
     if idx >= seq.len() {
         return Some(pos);
     }
@@ -1326,76 +1581,190 @@ fn match_rx_seq(
     let limit = node.max.unwrap_or(32);
 
     if matches!(node.atom, RxAtom::WordBoundary) {
-        let before = pos > 0 && is_rx_word(hay[pos - 1]);
-        let after = pos < hay.len() && is_rx_word(hay[pos]);
+        let before = pos > 0 && is_rx_word(ctx.hay[pos - 1]);
+        let after = pos < ctx.hay.len() && is_rx_word(ctx.hay[pos]);
         if before != after {
-            return match_rx_seq(seq, idx + 1, hay, pos, ci, steps, max_steps);
+            return match_rx_seq(seq, idx + 1, pos, ctx);
         }
         return None;
     }
 
-    // Collect valid repetition end offsets greedily, then backtrack from longest to shortest
+    if let RxAtom::Group(ref branches) = node.atom {
+        let mut group_ends = Vec::new();
+        collect_group_rep_ends(branches, (node.min, limit), 0, pos, ctx, &mut group_ends);
+        for end_pos in group_ends {
+            if ctx.steps >= ctx.max_steps {
+                return None;
+            }
+            if let Some(end) = match_rx_seq(seq, idx + 1, end_pos, ctx) {
+                return Some(end);
+            }
+        }
+        return None;
+    }
+
+    // Collect valid single-char repetition end offsets greedily, then backtrack longest -> shortest.
     let mut positions = vec![pos];
     let mut cur = pos;
     for _ in 0..limit {
-        let next = match_rx_atom(&node.atom, hay, cur, ci, steps, max_steps);
-        match next {
-            Some(n) if n > cur => {
-                positions.push(n);
-                cur = n;
-            }
-            _ => break,
+        let Some(&ch) = ctx.hay.get(cur) else {
+            break;
+        };
+        if match_rx_char_atom(&node.atom, ch, ctx.ci) {
+            cur += 1;
+            positions.push(cur);
+        } else {
+            break;
         }
     }
 
     for count in (node.min..positions.len()).rev() {
-        if let Some(end) = match_rx_seq(seq, idx + 1, hay, positions[count], ci, steps, max_steps) {
+        if let Some(end) = match_rx_seq(seq, idx + 1, positions[count], ctx) {
             return Some(end);
         }
     }
     None
 }
 
-fn match_rx_atom(
-    atom: &RxAtom,
-    hay: &[char],
+fn collect_rx_branches_ends(
+    branches: &[Vec<RxNode>],
     pos: usize,
-    ci: bool,
-    steps: &mut usize,
-    max_steps: usize,
-) -> Option<usize> {
+    ctx: &mut RxCtx<'_>,
+    out: &mut Vec<usize>,
+) {
+    for seq in branches {
+        if ctx.steps >= ctx.max_steps {
+            return;
+        }
+        collect_rx_seq_ends(seq, 0, pos, ctx, out);
+    }
+}
+
+fn collect_rx_seq_ends(
+    seq: &[RxNode],
+    idx: usize,
+    pos: usize,
+    ctx: &mut RxCtx<'_>,
+    out: &mut Vec<usize>,
+) {
+    if ctx.steps >= ctx.max_steps {
+        return;
+    }
+    ctx.steps += 1;
+    if idx >= seq.len() {
+        if !out.contains(&pos) {
+            out.push(pos);
+        }
+        return;
+    }
+    let node = &seq[idx];
+    let limit = node.max.unwrap_or(32);
+
+    if matches!(node.atom, RxAtom::WordBoundary) {
+        let before = pos > 0 && is_rx_word(ctx.hay[pos - 1]);
+        let after = pos < ctx.hay.len() && is_rx_word(ctx.hay[pos]);
+        if before != after {
+            collect_rx_seq_ends(seq, idx + 1, pos, ctx, out);
+        }
+        return;
+    }
+
+    if let RxAtom::Group(ref branches) = node.atom {
+        let mut group_ends = Vec::new();
+        collect_group_rep_ends(branches, (node.min, limit), 0, pos, ctx, &mut group_ends);
+        for end_pos in group_ends {
+            if ctx.steps >= ctx.max_steps {
+                return;
+            }
+            collect_rx_seq_ends(seq, idx + 1, end_pos, ctx, out);
+        }
+        return;
+    }
+
+    let mut positions = vec![pos];
+    let mut cur = pos;
+    for _ in 0..limit {
+        let Some(&ch) = ctx.hay.get(cur) else {
+            break;
+        };
+        if match_rx_char_atom(&node.atom, ch, ctx.ci) {
+            cur += 1;
+            positions.push(cur);
+        } else {
+            break;
+        }
+    }
+
+    for count in (node.min..positions.len()).rev() {
+        if ctx.steps >= ctx.max_steps {
+            return;
+        }
+        collect_rx_seq_ends(seq, idx + 1, positions[count], ctx, out);
+    }
+}
+
+fn collect_group_rep_ends(
+    branches: &[Vec<RxNode>],
+    bounds: (usize, usize),
+    rep: usize,
+    pos: usize,
+    ctx: &mut RxCtx<'_>,
+    out: &mut Vec<usize>,
+) {
+    let (min, max) = bounds;
+    if ctx.steps >= ctx.max_steps {
+        return;
+    }
+    ctx.steps += 1;
+    if rep < max {
+        let mut one_ends = Vec::new();
+        collect_rx_branches_ends(branches, pos, ctx, &mut one_ends);
+        for next_pos in one_ends {
+            if ctx.steps >= ctx.max_steps {
+                return;
+            }
+            if next_pos > pos {
+                collect_group_rep_ends(branches, bounds, rep + 1, next_pos, ctx, out);
+            } else if rep + 1 >= min && !out.contains(&pos) {
+                out.push(pos);
+            }
+        }
+    }
+    if rep >= min && !out.contains(&pos) {
+        out.push(pos);
+    }
+}
+
+fn match_rx_char_atom(atom: &RxAtom, ch: char, ci: bool) -> bool {
     match atom {
-        RxAtom::Group(branches) => match_rx_branches(branches, hay, pos, ci, steps, max_steps),
-        RxAtom::WordBoundary => Some(pos),
-        _ => {
-            let ch = *hay.get(pos)?;
-            let matched = match atom {
-                RxAtom::Any => ch != '\n',
-                RxAtom::Literal(lit) => {
+        RxAtom::Any => ch != '\n',
+        RxAtom::Literal(lit) => {
+            if ci {
+                ch.eq_ignore_ascii_case(lit)
+            } else {
+                ch == *lit
+            }
+        }
+        RxAtom::Digit(neg) => ch.is_ascii_digit() ^ *neg,
+        RxAtom::Word(neg) => is_rx_word(ch) ^ *neg,
+        RxAtom::Space(neg) => ch.is_whitespace() ^ *neg,
+        RxAtom::Class { negated, items } => {
+            let hit = items.iter().any(|item| match *item {
+                ClassItem::Range(lo, hi) => {
                     if ci {
-                        ch.eq_ignore_ascii_case(lit)
+                        let c = ch.to_ascii_lowercase();
+                        c >= lo.to_ascii_lowercase() && c <= hi.to_ascii_lowercase()
                     } else {
-                        ch == *lit
+                        ch >= lo && ch <= hi
                     }
                 }
-                RxAtom::Digit(neg) => ch.is_ascii_digit() ^ *neg,
-                RxAtom::Word(neg) => is_rx_word(ch) ^ *neg,
-                RxAtom::Space(neg) => ch.is_whitespace() ^ *neg,
-                RxAtom::Class { negated, ranges } => {
-                    let hit = ranges.iter().any(|&(lo, hi)| {
-                        if ci {
-                            let c = ch.to_ascii_lowercase();
-                            c >= lo.to_ascii_lowercase() && c <= hi.to_ascii_lowercase()
-                        } else {
-                            ch >= lo && ch <= hi
-                        }
-                    });
-                    hit ^ *negated
-                }
-                RxAtom::Group(_) | RxAtom::WordBoundary => unreachable!(),
-            };
-            if matched { Some(pos + 1) } else { None }
+                ClassItem::Digit(neg) => ch.is_ascii_digit() ^ neg,
+                ClassItem::Word(neg) => is_rx_word(ch) ^ neg,
+                ClassItem::Space(neg) => ch.is_whitespace() ^ neg,
+            });
+            hit ^ *negated
         }
+        RxAtom::Group(_) | RxAtom::WordBoundary => false,
     }
 }
 
@@ -1576,21 +1945,43 @@ fn extract_topic_inner(
 
     let lower_clean = collapsed.to_ascii_lowercase();
     if collapsed.is_empty()
-        || (!allow_short && (collapsed.len() < 4 || TRIVIAL_PROMPTS.contains(&lower_clean.as_str())))
+        || (!allow_short
+            && (collapsed.chars().count() < 4
+                || TRIVIAL_PROMPTS.contains(&lower_clean.as_str())))
     {
         return None;
     }
 
-    // Keep strictly printable ASCII + clean length so it never spills bubbles or breaks egui glyphs
+    // Preserve printable Unicode (e.g. accented Latin / Vietnamese) while stripping controls and
+    // invisible bidi / zero-width formatting characters.
     let safe: String = collapsed
         .chars()
-        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .filter(|&c| is_safe_display_char(c))
         .collect();
     let trimmed = safe.trim();
     if trimmed.is_empty() {
         return None;
     }
     Some(truncate_words(trimmed, 40))
+}
+
+fn is_bidi_or_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
+fn is_safe_display_char(c: char) -> bool {
+    !c.is_control() && !is_bidi_or_zero_width(c)
 }
 
 fn strip_ticket_occurrence(text: &str, ticket: &str) -> String {
@@ -1644,7 +2035,7 @@ pub fn sanitize_commit_subject(raw: &str, ticket: Option<&str>) -> Option<String
     };
     let safe: String = body
         .chars()
-        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .filter(|&c| is_safe_display_char(c))
         .collect();
     let clean = safe.trim();
     if clean.is_empty() {
@@ -2049,5 +2440,204 @@ fn capitalize_first(s: &str) -> String {
     match chars.next() {
         None => String::new(),
         Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn h16_redact_secrets_handles_auth_headers_spaced_kv_and_urls() {
+        // Authorization: Bearer / Basic keeps scheme word and redacts the actual token.
+        assert_eq!(
+            redact_secrets("Authorization: Bearer my-super-secret-token"),
+            "Authorization: Bearer [redacted]"
+        );
+        assert_eq!(
+            redact_secrets("Authorization: Basic dXNlcjpwYXNz"),
+            "Authorization: Basic [redacted]"
+        );
+        assert_eq!(
+            redact_secrets("Authorization: raw-secret-token"),
+            "Authorization: [redacted]"
+        );
+        assert_eq!(
+            redact_secrets("curl -H 'Authorization: Bearer tok123' https://api.example.com/v1"),
+            "curl -H 'Authorization: Bearer [redacted] https://api.example.com/v1"
+        );
+
+        // Spaced `key: val` and `key = val` assignments.
+        assert_eq!(redact_secrets("password: hunter2"), "password: [redacted]");
+        assert_eq!(redact_secrets("password = hunter2"), "password = [redacted]");
+        assert_eq!(redact_secrets("api_key : supersecret"), "api_key : [redacted]");
+        assert_eq!(redact_secrets("X-API-Key: topsecret"), "X-API-Key: [redacted]");
+        assert_eq!(redact_secrets("\"token\": \"abc123\""), "\"token\": [redacted]");
+
+        // URL credentials and sensitive query parameters (checked before `:`/`=` split!).
+        assert_eq!(
+            redact_secrets("https://alice:s3cr3t@example.com/v1/items"),
+            "https://alice:[redacted]@example.com/v1/items"
+        );
+        assert_eq!(
+            redact_secrets("https://example.com/api?api_key=secret&page=2&token=abc"),
+            "https://example.com/api?api_key=[redacted]&page=2&token=[redacted]"
+        );
+        assert_eq!(
+            redact_secrets(
+                "DATABASE_URL=postgres://admin:p4ss@db.local:5432/prod?password=pw2&sslmode=require"
+            ),
+            "DATABASE_URL=postgres://admin:[redacted]@db.local:5432/prod?password=[redacted]&sslmode=require"
+        );
+        assert_eq!(
+            redact_secrets("https://example.com/cb#access_token=oauthsecret&state=ok"),
+            "https://example.com/cb#access_token=[redacted]&state=ok"
+        );
+
+        // Non-sensitive prose and normal URLs remain intact.
+        assert_eq!(
+            redact_secrets("fix OAuth token refresh"),
+            "fix OAuth token refresh"
+        );
+        assert_eq!(
+            redact_secrets("https://example.com/docs?tab=overview#intro"),
+            "https://example.com/docs?tab=overview#intro"
+        );
+    }
+
+    #[test]
+    fn h24_custom_regex_supports_class_shorthands_and_group_alternation_backtracking() {
+        // Character class shorthands: \d, \D, \w, \W, \s, \S inside [...]
+        assert!(is_valid_custom_ticket_pattern(r"[A-Z\d]+-\d+"));
+        assert_eq!(
+            match_custom_ticket("deploy A1B2-409 soon", r"[A-Z\d]+-\d+").as_deref(),
+            Some("A1B2-409")
+        );
+        // Must NOT match literal 'd' as a digit inside [A-Z\d]
+        assert_eq!(match_custom_ticket("Ad-409", r"[A-Z\d]+-\d+"), None);
+        assert_eq!(
+            match_custom_ticket("99-abc", r"[^\d]+").as_deref(),
+            Some("-abc")
+        );
+        assert_eq!(
+            match_custom_ticket("123XYZ", r"[\D]+").as_deref(),
+            Some("XYZ")
+        );
+        assert_eq!(
+            match_custom_ticket("item_12-3", r"[\w]+-\d+").as_deref(),
+            Some("item_12-3")
+        );
+        assert_eq!(
+            match_custom_ticket("foo---bar", r"[\W]+").as_deref(),
+            Some("---")
+        );
+        assert_eq!(
+            match_custom_ticket("foo\tbar", r"foo[\s]bar").as_deref(),
+            Some("foo\tbar")
+        );
+        assert_eq!(
+            match_custom_ticket("   XY-9", r"[\S]+").as_deref(),
+            Some("XY-9")
+        );
+
+        // Group alternation backtracking: (ENG|ENGR)-\d+ must match "ENGR-123"!
+        assert_eq!(
+            match_custom_ticket("fix ENGR-123 auth flow", r"(ENG|ENGR)-\d+").as_deref(),
+            Some("ENGR-123")
+        );
+        assert_eq!(
+            match_custom_ticket("fix ENG-45 auth flow", r"(ENG|ENGR)-\d+").as_deref(),
+            Some("ENG-45")
+        );
+        assert_eq!(
+            match_custom_ticket("fix ENGR-99", r"(?:ENG|ENGR)-\d+").as_deref(),
+            Some("ENGR-99")
+        );
+        // Quantified group backtracking
+        assert_eq!(
+            match_custom_ticket("ABABC", r"(A|AB)+C").as_deref(),
+            Some("ABABC")
+        );
+        // Bounded step budget protects against catastrophic backtracking
+        assert_eq!(
+            match_custom_ticket("aaaaaaaaaaaaaaaaaaaaaaaaaaaaac", r"(a+)+b"),
+            None
+        );
+    }
+
+    #[test]
+    fn m29_clears_stale_prompt_ticket_on_ticketless_branch_and_preserves_unicode() {
+        let t0 = Instant::now();
+        let mut tracker = SessionTaskTracker::default();
+
+        // 1. Start a ticketed task on a ticketless branch (no branch_ticket).
+        let (ctx1, speak1) = tracker.observe(
+            &TaskUpdate {
+                provider: "claude_code".to_string(),
+                session_key: Some("claude:main".to_string()),
+                phase: TaskPhase::Starting,
+                ticket: Some("PROJ-123".to_string()),
+                topic: Some("fix login".to_string()),
+                action: None,
+                snag: None,
+                commit_subject: None,
+                cwd_hint: None,
+            },
+            t0,
+        );
+        assert!(speak1);
+        assert_eq!(ctx1.ticket.as_deref(), Some("PROJ-123"));
+
+        // 2. Trivial reply (ticket=None, topic=None) retains PROJ-123.
+        let (ctx2, speak2) = tracker.observe(
+            &TaskUpdate {
+                provider: "claude_code".to_string(),
+                session_key: Some("claude:main".to_string()),
+                phase: TaskPhase::Starting,
+                ticket: None,
+                topic: None,
+                action: None,
+                snag: None,
+                commit_subject: None,
+                cwd_hint: None,
+            },
+            t0 + Duration::from_secs(5),
+        );
+        assert!(!speak2);
+        assert_eq!(ctx2.ticket.as_deref(), Some("PROJ-123"));
+
+        // 3. Brand-new topic without a ticket on a ticketless branch clears stale PROJ-123!
+        let (ctx3, speak3) = tracker.observe(
+            &TaskUpdate {
+                provider: "claude_code".to_string(),
+                session_key: Some("claude:main".to_string()),
+                phase: TaskPhase::Starting,
+                ticket: None,
+                topic: Some("refactor navbar layout".to_string()),
+                action: None,
+                snag: None,
+                commit_subject: None,
+                cwd_hint: None,
+            },
+            t0 + Duration::from_secs(15),
+        );
+        assert!(speak3);
+        assert_eq!(ctx3.ticket, None);
+        assert_eq!(ctx3.topic.as_deref(), Some("refactor navbar layout"));
+
+        // 4. Printable Unicode (accented Latin / Vietnamese) is preserved, while control/bidi/ZWSP are stripped.
+        assert_eq!(
+            extract_topic("Sửa lỗi đăng nhập café", None).as_deref(),
+            Some("Sửa lỗi đăng nhập café")
+        );
+        assert_eq!(
+            extract_topic("café\u{200B}\u{202E}\x1bmenu", None).as_deref(),
+            Some("cafémenu")
+        );
+        assert_eq!(
+            sanitize_commit_subject("PROJ-42: Sửa lỗi hiển thị café\u{200B}", Some("PROJ-42"))
+                .as_deref(),
+            Some("Sửa lỗi hiển thị café")
+        );
     }
 }

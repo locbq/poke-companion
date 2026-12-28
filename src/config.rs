@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -343,7 +345,7 @@ impl AppConfig {
     pub fn save(&self, paths: &AppPaths) -> Result<()> {
         paths.ensure_dirs()?;
         let body = toml::to_string_pretty(self).context("Failed to serialize config")?;
-        fs::write(&paths.config_file, body)
+        write_atomic(&paths.config_file, body.as_bytes())
             .with_context(|| format!("Failed to write {}", paths.config_file.display()))?;
         Ok(())
     }
@@ -353,5 +355,183 @@ impl AppConfig {
             .get(adapter)
             .cloned()
             .unwrap_or_else(|| adapter.to_string())
+    }
+}
+
+static CONFIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_atomic(dest: &Path, data: &[u8]) -> Result<()> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .with_context(|| format!("Failed to create {}", parent.display()))?;
+
+    let fname = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.toml");
+    let pid = std::process::id();
+
+    let (mut file, tmp_path) = {
+        let mut created = None;
+        let mut last_err = None;
+        for _ in 0..64 {
+            let seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{fname}.{pid}.{seq}.tmp"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    created = Some((f, candidate));
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("Failed to create temp file {}", candidate.display())
+                    });
+                }
+            }
+        }
+        match created {
+            Some(pair) => pair,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "Exhausted unique temp file attempts",
+                    )
+                }))
+                .context("Failed to allocate unique temp config file");
+            }
+        }
+    };
+
+    if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| format!("Failed to write temp file {}", tmp_path.display()));
+    }
+    drop(file);
+
+    if let Err(rename_err) = fs::rename(&tmp_path, dest) {
+        #[cfg(target_os = "windows")]
+        {
+            if dest.exists() {
+                let backup_seq = CONFIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let backup_path = parent.join(format!(".{fname}.{pid}.{backup_seq}.bak"));
+                if fs::rename(dest, &backup_path).is_ok() {
+                    match fs::rename(&tmp_path, dest) {
+                        Ok(()) => {
+                            let _ = fs::remove_file(&backup_path);
+                            return Ok(());
+                        }
+                        Err(second_err) => {
+                            let _ = fs::rename(&backup_path, dest);
+                            let _ = fs::remove_file(&tmp_path);
+                            return Err(second_err).with_context(|| {
+                                format!(
+                                    "Failed to replace {} with {}",
+                                    dest.display(),
+                                    tmp_path.display()
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(rename_err).with_context(|| {
+            format!(
+                "Failed to rename {} to {}",
+                tmp_path.display(),
+                dest.display()
+            )
+        });
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn paths_in(dir: &Path) -> AppPaths {
+        AppPaths {
+            config_dir: dir.join("cfg"),
+            config_file: dir.join("cfg").join("config.toml"),
+            data_dir: dir.join("data"),
+            db_file: dir.join("data").join("save.db"),
+            packs_dir: dir.join("data").join("packs"),
+            runtime_dir: dir.join("data").join("runtime"),
+        }
+    }
+
+    #[test]
+    fn app_config_save_is_atomic_valid_toml_and_leaves_no_tmp_files() {
+        let tmp = TempDir::new().unwrap();
+        let paths = paths_in(tmp.path());
+
+        let mut cfg = AppConfig {
+            trainer_name: "Cynthia".to_string(),
+            ..AppConfig::default()
+        };
+        cfg.gameplay.pacing = PacingPreset::Fast;
+        cfg.hud.pet_size = "large".to_string();
+        cfg.save(&paths).unwrap();
+
+        let raw = fs::read_to_string(&paths.config_file).unwrap();
+        let parsed: AppConfig = toml::from_str(&raw).expect("saved config must be valid TOML");
+        assert_eq!(parsed.trainer_name, "Cynthia");
+        assert_eq!(parsed.gameplay.pacing, PacingPreset::Fast);
+        assert_eq!(parsed.hud.pet_size, "large");
+
+        // Overwriting existing config atomically updates content without leaving temp files.
+        cfg.trainer_name = "Lance".to_string();
+        cfg.gameplay.pacing = PacingPreset::Slow;
+        cfg.save(&paths).unwrap();
+
+        let reloaded = AppConfig::load_or_create(&paths).unwrap();
+        assert_eq!(reloaded.trainer_name, "Lance");
+        assert_eq!(reloaded.gameplay.pacing, PacingPreset::Slow);
+
+        let leftover_tmps: Vec<_> = fs::read_dir(&paths.config_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp") || name.ends_with(".bak"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "expected no stale temp files in config_dir, found: {leftover_tmps:?}"
+        );
+
+        // Even when rename fails (destination is a directory), temp file is cleaned up.
+        let bad_dir = tmp.path().join("bad_dest");
+        fs::create_dir_all(&bad_dir).unwrap();
+        let mut bad_paths = paths_in(tmp.path());
+        bad_paths.config_dir = tmp.path().to_path_buf();
+        bad_paths.config_file = bad_dir;
+        assert!(cfg.save(&bad_paths).is_err());
+
+        let leftover_after_err: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_after_err.is_empty(),
+            "expected temp file cleanup on rename error, found: {leftover_after_err:?}"
+        );
     }
 }

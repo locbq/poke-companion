@@ -26,21 +26,45 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-fn main() -> Result<()> {
+const MAX_HOOK_STDIN_BYTES: u64 = 2 * 1024 * 1024;
+const HOOK_STDIN_TIMEOUT: Duration = Duration::from_millis(200);
+
+fn main() {
+    let code = match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("Error: {err:?}");
+            1
+        }
+    };
+    if code != 0 {
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+        std::process::exit(code);
+    }
+}
+
+#[cfg(any(feature = "desktop", test))]
+fn should_launch_desktop_gui(cli: &Cli) -> bool {
+    cli.command.is_none() && !cli.cli && !cli.tui
+}
+
+fn run() -> Result<i32> {
     let cli = Cli::parse_from_env();
 
     // Pure stdout commands that don't require reading or creating config files
     if let Some(Command::Init { shell }) = &cli.command {
         println!("{}", render_shell_init(*shell));
-        return Ok(());
+        return Ok(0);
     }
 
-    // Bare `poke` (without `--cli`) opens the native GUI in desktop builds;
+    // Bare `poke` (without `--cli` or `--tui`) opens the native GUI in desktop builds;
     // in CLI-only builds (`--no-default-features`), bare `poke` defaults to the terminal launcher.
     if matches!(cli.command, Some(Command::GuiInternal)) {
         #[cfg(feature = "desktop")]
         {
-            return poke_core::run_gui_app();
+            poke_core::run_gui_app()?;
+            return Ok(0);
         }
         #[cfg(not(feature = "desktop"))]
         {
@@ -51,8 +75,36 @@ fn main() -> Result<()> {
     }
 
     #[cfg(feature = "desktop")]
-    if cli.command.is_none() && !cli.cli {
-        return poke_core::run_gui_app();
+    if should_launch_desktop_gui(&cli) {
+        poke_core::run_gui_app()?;
+        return Ok(0);
+    }
+
+    // Internal fast hook endpoint (`poke hook-emit --provider claude --event stop`).
+    // When `--json-ack` is set (e.g. Antigravity IDE hooks), never fail the host IDE hook:
+    // always print `{}` and exit 0 even if config, Pokedex, or SQLite initialization errors.
+    if let Some(Command::HookEmit {
+        provider,
+        event,
+        detail,
+        auto_launch,
+        json_ack,
+        payload,
+    }) = cli.command
+    {
+        let res = handle_hook_emit(
+            &provider,
+            &event,
+            detail.as_deref(),
+            auto_launch,
+            payload.as_deref(),
+        );
+        if json_ack {
+            println!("{{}}");
+            return Ok(0);
+        }
+        res?;
+        return Ok(0);
     }
 
     let paths = AppPaths::resolve()?;
@@ -77,7 +129,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        return Ok(());
+        return Ok(0);
     }
 
     // Launch or stop the native floating desktop pet & Menu Bar / System Tray GUI
@@ -95,7 +147,7 @@ fn main() -> Result<()> {
                 "Native Poke Companion GUI launched! Look for the floating Pokemon pet and Menu Bar / System Tray icon."
             );
         }
-        return Ok(());
+        return Ok(0);
     }
 
     let mut config = AppConfig::load_or_create(&paths)?;
@@ -107,160 +159,29 @@ fn main() -> Result<()> {
                 HooksAction::Install { provider } => install_integrations(provider.as_deref())?,
                 HooksAction::Uninstall { provider } => uninstall_integrations(provider.as_deref())?,
             }
-            return Ok(());
+            return Ok(0);
         }
         Some(Command::Packs { action }) => {
-            return handle_packs_command(action, &mut config, &paths);
+            handle_packs_command(action, &mut config, &paths)?;
+            return Ok(0);
         }
         Some(Command::Task { clear, text }) => {
-            return handle_task_command(*clear, text, &config, &paths);
-        }
-        Some(Command::HookEmit {
-            event,
-            auto_launch,
-            json_ack,
-            ..
-        }) if event == "session-start" => {
-            if *auto_launch
-                && config.connections.auto_launch_on_ai_session
-                && !auto_launch_disabled_by_env()
-            {
-                let _ = pet::launch_gui_detached_if_not_running(&paths);
-            }
-            if *json_ack {
-                println!("{{}}");
-            }
-            return Ok(());
+            handle_task_command(*clear, text, &config, &paths)?;
+            return Ok(0);
         }
         _ => {}
     }
 
-    let pokedex = Pokedex::load(&config.gameplay.enabled_generations)?;
+    let mut pokedex = Pokedex::load(&config.gameplay.enabled_generations)?;
     let mut store = Store::open(&paths.db_file, &config.trainer_name)?;
 
-    // Internal fast hook endpoint (`poke hook-emit --provider claude --event stop`)
-    if let Some(Command::HookEmit {
-        provider,
-        event,
-        detail,
-        auto_launch,
-        json_ack,
-        payload,
+    // Reset Everything (`poke reset [--all] [--yes] [--cli]`)
+    if let Some(Command::Reset {
+        all,
+        yes,
+        cli: reset_cli,
     }) = cli.command
     {
-        let stdin_payload = if payload.is_none() {
-            read_optional_hook_stdin()
-        } else {
-            None
-        };
-        let cwd = std::env::current_dir().ok();
-        let Some(sig) = poke_core::signals::hooks::resolve_hook_emit_with_context(
-            &provider,
-            &event,
-            detail.as_deref(),
-            payload.as_deref(),
-            stdin_payload.as_deref(),
-            cwd.as_deref(),
-            config.hud.custom_ticket_pattern.as_deref(),
-        ) else {
-            if json_ack {
-                println!("{{}}");
-            }
-            return Ok(());
-        };
-
-        // Optional fallback auto-launch (e.g. Codex `notify` first turn of a new thread).
-        // Deduplicated per privacy-safe hashed session key so closing the pet mid-thread stays closed.
-        if auto_launch
-            && config.connections.auto_launch_on_ai_session
-            && !auto_launch_disabled_by_env()
-        {
-            let should_launch = sig
-                .session_key
-                .as_deref()
-                .map(|sk| pet::record_auto_launch_session_if_new(&paths, sk))
-                .unwrap_or(true);
-            if should_launch {
-                let _ = pet::launch_gui_detached_if_not_running(&paths);
-            }
-        }
-
-        let now = Instant::now();
-        let mut tracker = SessionTaskTracker::new(config.hud.custom_ticket_pattern.clone());
-        tracker.set_pinned_task(pet::load_pinned_task(&paths));
-
-        // Non-EXP prompt/snag hook events update ephemeral speech without inflating EXP.
-        if event == "prompt" || event == "snag" {
-            if config.hud.pet_speech
-                && config.hud.task_aware_speech
-                && let Some(ref upd) = sig.task_update
-            {
-                let (task_ctx, should_speak) = tracker.observe(upd, now);
-                if should_speak {
-                    let ptype = store
-                        .load_snapshot()
-                        .ok()
-                        .and_then(|s| s.active_partner)
-                        .and_then(|p| pokedex.get(p.species_id))
-                        .map(|sp| sp.primary_type());
-                    let speech_ev = if upd.phase == TaskPhase::HitSnag {
-                        TaskSpeechEvent::HitSnag { ctx: &task_ctx }
-                    } else {
-                        TaskSpeechEvent::Starting { ctx: &task_ctx }
-                    };
-                    let (line, tone) = random_task_speech(speech_ev, ptype);
-                    let display = tracker.active_display(now);
-                    let _ = pet::write_cli_mood_with_task(
-                        &paths,
-                        &provider,
-                        CompanionMood::Thinking,
-                        Some(line),
-                        tone,
-                        display.as_ref().map(|d| d.label.clone()),
-                        display.and_then(|d| d.ticket),
-                    );
-                }
-            }
-            if json_ack {
-                println!("{{}}");
-            }
-            return Ok(());
-        }
-
-        let res = GameEngine::award_signal_event(&mut store, &pokedex, &config, &sig)?;
-        if res.exp_gained > 0 {
-            let ptype = res
-                .partner_species_id
-                .and_then(|id| pokedex.get(id))
-                .map(|s| s.primary_type());
-            let task_ctx = sig.task_update.as_ref().map(|upd| tracker.observe(upd, now).0);
-            let (toast, mood, tone) = pet::speech_from_award_with_task(
-                &res,
-                Some(sig.kind),
-                task_ctx.as_ref(),
-                ptype,
-                &pokedex,
-                &config,
-            );
-            let display = tracker.active_display(now);
-            let _ = pet::write_cli_mood_with_task(
-                &paths,
-                &provider,
-                mood,
-                toast,
-                tone,
-                display.as_ref().map(|d| d.label.clone()),
-                display.and_then(|d| d.ticket),
-            );
-        }
-        if json_ack {
-            println!("{{}}");
-        }
-        return Ok(());
-    }
-
-    // Reset Everything (`poke reset [--all] [--yes]`)
-    if let Some(Command::Reset { all, yes }) = cli.command {
         if !yes {
             if all {
                 println!(
@@ -279,31 +200,32 @@ fn main() -> Result<()> {
             let ans = input.trim().to_ascii_lowercase();
             if ans != "y" && ans != "yes" {
                 println!("Reset cancelled.");
-                return Ok(());
+                return Ok(0);
             }
         }
         GameEngine::reset_save(&mut store, &paths, &mut config, all)?;
         println!("Save reset complete! Ready to choose a brand new starter.");
-        if cli.cli {
-            let _ = run_starter_picker(&mut store, &pokedex, &config)?;
+        if cli.cli || reset_cli {
+            let fresh_dex = Pokedex::load(&config.gameplay.enabled_generations)?;
+            let _ = run_starter_picker(&mut store, &fresh_dex, &config)?;
         }
-        return Ok(());
+        return Ok(0);
     }
 
     // Non-interactive inspection commands
     match &cli.command {
         Some(Command::Status) => {
             print_status(&mut store, &pokedex, &paths)?;
-            return Ok(());
+            return Ok(0);
         }
         Some(Command::Log { limit }) => {
             print_activity_log(&store, *limit)?;
-            return Ok(());
+            return Ok(0);
         }
         Some(Command::Card) => {
             let snap = store.load_snapshot()?;
             print!("{}", render_trainer_card_ansi(&snap, &pokedex, &config));
-            return Ok(());
+            return Ok(0);
         }
         _ => {}
     }
@@ -312,45 +234,42 @@ fn main() -> Result<()> {
     if !store.has_active_partner()? {
         let chosen = run_starter_picker(&mut store, &pokedex, &config)?;
         if !chosen {
-            return Ok(());
+            return Ok(0);
         }
     }
 
     let cwd = std::env::current_dir().context("Failed to get current working directory")?;
     let use_floating = !cli.tui && config.hud.use_floating_pet && pet::is_floating_supported();
 
-    let mut run_cli = |provider: &str, program_override: Option<&str>, args: &[String]| -> Result<()> {
-        let program = program_override
-            .map(String::from)
-            .unwrap_or_else(|| config.resolve_cli_bin(provider));
-        let code = if use_floating {
-            run_floating_pet_session(
-                provider,
-                &program,
-                args,
-                cwd.clone(),
-                &mut store,
-                &pokedex,
-                &config,
-                &paths,
-            )?
-        } else {
-            run_wrapped_session(
-                provider,
-                &program,
-                args,
-                cwd.clone(),
-                &mut store,
-                &pokedex,
-                &mut config,
-                &paths,
-            )?
+    let mut run_cli =
+        |provider: &str, program_override: Option<&str>, args: &[String]| -> Result<i32> {
+            let program = program_override
+                .map(String::from)
+                .unwrap_or_else(|| config.resolve_cli_bin(provider));
+            if use_floating {
+                run_floating_pet_session(
+                    provider,
+                    &program,
+                    args,
+                    cwd.clone(),
+                    &mut store,
+                    &pokedex,
+                    &config,
+                    &paths,
+                )
+            } else {
+                run_wrapped_session(
+                    provider,
+                    &program,
+                    args,
+                    cwd.clone(),
+                    &mut store,
+                    &pokedex,
+                    &mut config,
+                    &paths,
+                )
+            }
         };
-        if code != 0 {
-            std::process::exit(code);
-        }
-        Ok(())
-    };
 
     match cli.command {
         None => loop {
@@ -359,14 +278,17 @@ fn main() -> Result<()> {
                     drop(store);
                     #[cfg(feature = "desktop")]
                     {
-                        return poke_core::run_gui_app();
+                        poke_core::run_gui_app()?;
+                        return Ok(0);
                     }
                     #[cfg(not(feature = "desktop"))]
                     {
-                        return pet::ensure_gui_running(&paths);
+                        pet::ensure_gui_running(&paths)?;
+                        return Ok(0);
                     }
                 }
                 LauncherChoice::ResetRequested => {
+                    pokedex = Pokedex::load(&config.gameplay.enabled_generations)?;
                     let chosen = run_starter_picker(&mut store, &pokedex, &config)?;
                     if !chosen {
                         break;
@@ -403,10 +325,7 @@ fn main() -> Result<()> {
                             &paths,
                         )?
                     };
-                    if code != 0 {
-                        std::process::exit(code);
-                    }
-                    break;
+                    return Ok(code);
                 }
                 LauncherChoice::PrintCard => {
                     let snap = store.load_snapshot()?;
@@ -416,11 +335,11 @@ fn main() -> Result<()> {
                 LauncherChoice::Quit => break,
             }
         },
-        Some(Command::Claude { args }) => run_cli("claude", None, &args)?,
-        Some(Command::Codex { args }) => run_cli("codex", None, &args)?,
-        Some(Command::Agy { args }) => run_cli("agy", None, &args)?,
-        Some(Command::Gemini { args }) => run_cli("gemini", None, &args)?,
-        Some(Command::Run { cmd, args }) => run_cli(&cmd, Some(&cmd), &args)?,
+        Some(Command::Claude { args }) => return run_cli("claude", None, &args),
+        Some(Command::Codex { args }) => return run_cli("codex", None, &args),
+        Some(Command::Agy { args }) => return run_cli("agy", None, &args),
+        Some(Command::Gemini { args }) => return run_cli("gemini", None, &args),
+        Some(Command::Run { cmd, args }) => return run_cli(&cmd, Some(&cmd), &args),
         Some(Command::Box) => run_standalone_box(&mut store, &pokedex, &config)?,
         Some(Command::Dex) => run_standalone_dex(&mut store, &pokedex)?,
         Some(Command::Mart) => run_standalone_mart(&mut store, &config)?,
@@ -441,6 +360,131 @@ fn main() -> Result<()> {
         ) => unreachable!(),
     }
 
+    Ok(0)
+}
+
+fn handle_hook_emit(
+    provider: &str,
+    event: &str,
+    detail: Option<&str>,
+    auto_launch: bool,
+    payload: Option<&str>,
+) -> Result<()> {
+    let paths = AppPaths::resolve()?;
+    let config = AppConfig::load_or_create(&paths)?;
+
+    if event == "session-start" {
+        if auto_launch
+            && config.connections.auto_launch_on_ai_session
+            && !auto_launch_disabled_by_env()
+        {
+            let _ = pet::launch_gui_detached_if_not_running(&paths);
+        }
+        return Ok(());
+    }
+
+    let pokedex = Pokedex::load(&config.gameplay.enabled_generations)?;
+    let mut store = Store::open(&paths.db_file, &config.trainer_name)?;
+
+    let stdin_payload = if payload.is_none() {
+        read_optional_hook_stdin()
+    } else {
+        None
+    };
+    let cwd = std::env::current_dir().ok();
+    let Some(sig) = poke_core::signals::hooks::resolve_hook_emit_with_context(
+        provider,
+        event,
+        detail,
+        payload,
+        stdin_payload.as_deref(),
+        cwd.as_deref(),
+        config.hud.custom_ticket_pattern.as_deref(),
+    ) else {
+        return Ok(());
+    };
+
+    // Optional fallback auto-launch (e.g. Codex `notify` first turn of a new thread).
+    // Deduplicated per privacy-safe hashed session key so closing the pet mid-thread stays closed.
+    if auto_launch
+        && config.connections.auto_launch_on_ai_session
+        && !auto_launch_disabled_by_env()
+    {
+        let should_launch = sig
+            .session_key
+            .as_deref()
+            .map(|sk| pet::record_auto_launch_session_if_new(&paths, sk))
+            .unwrap_or(true);
+        if should_launch {
+            let _ = pet::launch_gui_detached_if_not_running(&paths);
+        }
+    }
+
+    let now = Instant::now();
+    let mut tracker = SessionTaskTracker::new(config.hud.custom_ticket_pattern.clone());
+    tracker.set_pinned_task(pet::load_pinned_task(&paths));
+
+    // Non-EXP prompt/snag hook events update ephemeral speech without inflating EXP.
+    if event == "prompt" || event == "snag" {
+        if config.hud.pet_speech
+            && config.hud.task_aware_speech
+            && let Some(ref upd) = sig.task_update
+        {
+            let (task_ctx, should_speak) = tracker.observe(upd, now);
+            if should_speak {
+                let ptype = store
+                    .load_snapshot()
+                    .ok()
+                    .and_then(|s| s.active_partner)
+                    .and_then(|p| pokedex.get(p.species_id))
+                    .map(|sp| sp.primary_type());
+                let speech_ev = if upd.phase == TaskPhase::HitSnag {
+                    TaskSpeechEvent::HitSnag { ctx: &task_ctx }
+                } else {
+                    TaskSpeechEvent::Starting { ctx: &task_ctx }
+                };
+                let (line, tone) = random_task_speech(speech_ev, ptype);
+                let display = tracker.active_display(now);
+                let _ = pet::write_cli_mood_with_task(
+                    &paths,
+                    provider,
+                    CompanionMood::Thinking,
+                    Some(line),
+                    tone,
+                    display.as_ref().map(|d| d.label.clone()),
+                    display.and_then(|d| d.ticket),
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    let res = GameEngine::award_signal_event(&mut store, &pokedex, &config, &sig)?;
+    if res.exp_gained > 0 {
+        let ptype = res
+            .partner_species_id
+            .and_then(|id| pokedex.get(id))
+            .map(|s| s.primary_type());
+        let task_ctx = sig.task_update.as_ref().map(|upd| tracker.observe(upd, now).0);
+        let (toast, mood, tone) = pet::speech_from_award_with_task(
+            &res,
+            Some(sig.kind),
+            task_ctx.as_ref(),
+            ptype,
+            &pokedex,
+            &config,
+        );
+        let display = tracker.active_display(now);
+        let _ = pet::write_cli_mood_with_task(
+            &paths,
+            provider,
+            mood,
+            toast,
+            tone,
+            display.as_ref().map(|d| d.label.clone()),
+            display.and_then(|d| d.ticket),
+        );
+    }
     Ok(())
 }
 
@@ -543,21 +587,33 @@ fn print_activity_log(store: &Store, limit: usize) -> Result<()> {
     Ok(())
 }
 
+fn read_hook_payload_from_reader<R: Read>(reader: R) -> Option<String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(MAX_HOOK_STDIN_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let trimmed = text.trim();
+    if trimmed.starts_with('{') {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
 fn read_optional_hook_stdin() -> Option<String> {
     if io::stdin().is_terminal() {
         return None;
     }
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut buf = String::new();
-        if io::stdin().take(65_536).read_to_string(&mut buf).is_ok() {
-            let _ = tx.send(buf);
-        }
+        let _ = tx.send(read_hook_payload_from_reader(io::stdin()));
     });
-    rx.recv_timeout(Duration::from_millis(50))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| s.starts_with('{'))
+    rx.recv_timeout(HOOK_STDIN_TIMEOUT).ok().flatten()
 }
 
 fn handle_task_command(
@@ -706,4 +762,56 @@ fn auto_launch_disabled_by_env() -> bool {
     std::env::var("POKE_DISABLE_AUTO_LAUNCH")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hook_stdin_reads_over_64kib_json_without_truncation() {
+        let padding = "a".repeat(80_000);
+        let json = format!(r#"{{"tool_name":"Write","body":"{padding}","is_error":true}}"#);
+        let got = read_hook_payload_from_reader(json.as_bytes()).expect("payload read");
+        assert_eq!(got.len(), json.len());
+        let parsed: serde_json::Value = serde_json::from_str(&got).expect("valid JSON");
+        assert_eq!(parsed["is_error"], true);
+    }
+
+    #[test]
+    fn hook_stdin_handles_multibyte_utf8_across_2mib_cap() {
+        let prefix = r#"{"msg":""#;
+        let cap = MAX_HOOK_STDIN_BYTES as usize;
+        let mut raw = Vec::with_capacity(cap + 16);
+        raw.extend_from_slice(prefix.as_bytes());
+        // Position a 4-byte UTF-8 emoji ('🚀' = F0 9F 9A 80) straddling the 2 MiB boundary.
+        let filler_len = cap - raw.len() - 2;
+        raw.resize(raw.len() + filler_len, b'x');
+        raw.extend_from_slice("🚀\"}".as_bytes());
+        assert!(raw.len() > cap);
+
+        let got = read_hook_payload_from_reader(raw.as_slice())
+            .expect("multibyte boundary at 2 MiB must not fail UTF-8 decoding");
+        assert!(got.starts_with(prefix));
+        assert!(got.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn hook_stdin_rejects_empty_or_non_json() {
+        assert!(read_hook_payload_from_reader(&b""[..]).is_none());
+        assert!(read_hook_payload_from_reader(&b"   \n\t "[..]).is_none());
+        assert!(read_hook_payload_from_reader(&b"not json"[..]).is_none());
+    }
+
+    #[test]
+    fn desktop_gui_launch_gate_respects_cli_and_tui_flags() {
+        let bare = Cli::try_parse_sanitized(["poke"]).unwrap();
+        assert!(should_launch_desktop_gui(&bare));
+
+        let with_cli = Cli::try_parse_sanitized(["poke", "--cli"]).unwrap();
+        assert!(!should_launch_desktop_gui(&with_cli));
+
+        let with_tui = Cli::try_parse_sanitized(["poke", "--tui"]).unwrap();
+        assert!(!should_launch_desktop_gui(&with_tui));
+    }
 }

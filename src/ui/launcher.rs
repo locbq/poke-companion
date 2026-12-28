@@ -98,7 +98,8 @@ impl LauncherController {
         let displayed_wild_secs = snapshot
             .wild_encounter
             .as_ref()
-            .and_then(|w| wild_remaining_secs(w, pokedex));
+            .and_then(|w| wild_remaining_secs(w, pokedex))
+            .map(|s| s.max(0));
         let pet_running = pet::is_pet_running(paths);
 
         let mut metrics = LauncherMetrics {
@@ -197,7 +198,8 @@ impl LauncherController {
             .snapshot
             .wild_encounter
             .as_ref()
-            .and_then(|w| wild_remaining_secs(w, pokedex));
+            .and_then(|w| wild_remaining_secs(w, pokedex))
+            .map(|s| s.max(0));
         self.metrics.snapshot_loads += 1;
         self.dirty = true;
         Ok(())
@@ -242,7 +244,8 @@ impl LauncherController {
                 .snapshot
                 .wild_encounter
                 .as_ref()
-                .and_then(|w| wild_remaining_secs(w, pokedex));
+                .and_then(|w| wild_remaining_secs(w, pokedex))
+                .map(|s| s.max(0));
             if cur_secs != self.displayed_wild_secs {
                 self.displayed_wild_secs = cur_secs;
                 self.dirty = true;
@@ -250,6 +253,45 @@ impl LauncherController {
         }
 
         Ok(self.dirty)
+    }
+
+    /// Expires the active wild encounter in SQLite once its countdown reaches `0` (or remaining
+    /// seconds `<= 0`), reloading the snapshot and marking the launcher dirty.
+    /// Avoids opening any SQLite write transaction when no wild encounter is due.
+    pub fn expire_wild_if_due(&mut self, store: &mut Store, pokedex: &Pokedex) -> Result<bool> {
+        let Some(ref wild) = self.snapshot.wild_encounter else {
+            return Ok(false);
+        };
+        let due = self.displayed_wild_secs == Some(0)
+            || wild_remaining_secs(wild, pokedex).is_some_and(|rem| rem <= 0);
+        if !due {
+            return Ok(false);
+        }
+
+        if let Some((_, fled_name, _)) =
+            GameEngine::expire_wild_encounter_if_needed(store, pokedex)?
+        {
+            self.reload_snapshot(store, pokedex)?;
+            self.status_msg = Some(format!("Wild {fled_name} wandered off!"));
+            return Ok(true);
+        }
+
+        if store.revision()? != self.known_revision {
+            self.reload_snapshot(store, pokedex)?;
+            return Ok(true);
+        }
+
+        let cur_secs = self
+            .snapshot
+            .wild_encounter
+            .as_ref()
+            .and_then(|w| wild_remaining_secs(w, pokedex))
+            .map(|s| s.max(0));
+        if cur_secs != self.displayed_wild_secs {
+            self.displayed_wild_secs = cur_secs;
+            self.dirty = true;
+        }
+        Ok(false)
     }
 
     /// Computes how long `event::poll` should wait before the next due timer boundary.
@@ -730,7 +772,7 @@ impl LauncherController {
                     .unwrap_or("Wild");
                 let rem = self
                     .displayed_wild_secs
-                    .or_else(|| wild_remaining_secs(wild, pokedex));
+                    .or_else(|| wild_remaining_secs(wild, pokedex).map(|s| s.max(0)));
                 let text = match rem {
                     Some(secs) => format!(
                         "Wild {wname} (Lv.{}) waiting in tall grass! ({} left)",
@@ -888,6 +930,7 @@ pub fn run_launcher(
     let active_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let mut ctrl =
         LauncherController::new(store, pokedex, config, paths, active_cwd, Instant::now())?;
+    ctrl.expire_wild_if_due(store, pokedex)?;
 
     loop {
         if ctrl.dirty {
@@ -905,6 +948,7 @@ pub fn run_launcher(
         }
 
         ctrl.tick(Instant::now(), store, pokedex, config, paths)?;
+        ctrl.expire_wild_if_due(store, pokedex)?;
     }
 }
 
@@ -918,4 +962,183 @@ fn expand_tilde(raw: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::encounter::WILD_TIMEOUT_NORMAL_SECS;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use tempfile::TempDir;
+
+    fn test_paths(root: &std::path::Path) -> AppPaths {
+        let paths = AppPaths {
+            config_dir: root.join("cfg"),
+            config_file: root.join("cfg").join("config.toml"),
+            data_dir: root.join("data"),
+            db_file: root.join("data").join("save.db"),
+            packs_dir: root.join("data").join("packs"),
+            runtime_dir: root.join("data").join("runtime"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.runtime_dir).unwrap();
+        paths
+    }
+
+    fn insert_wild(store: &mut Store, encounter_id: i64, spawned_secs_ago: i64) {
+        let ts = (chrono::Utc::now() - chrono::Duration::seconds(spawned_secs_ago)).to_rfc3339();
+        store
+            .transact(|tx| {
+                tx.execute(
+                    "INSERT OR REPLACE INTO wild_encounter
+                     (id, encounter_id, species_id, level, is_shiny, spawned_at, source_reason)
+                     VALUES (1, ?1, 16, 4, 0, ?2, 'test')",
+                    rusqlite::params![encounter_id, ts],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn launcher_expired_wild_countdown_clamps_at_zero_and_stops_idle_redraws() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(tmp.path());
+        let dex = Pokedex::load(&[1]).unwrap();
+        let cfg = AppConfig::default();
+        let mut store = Store::open(&paths.db_file, "Red").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
+
+        // Spawn an encounter well past the normal 8-minute timeout
+        insert_wild(&mut store, 1, WILD_TIMEOUT_NORMAL_SECS + 120);
+
+        let start = Instant::now();
+        let mut ctrl =
+            LauncherController::new(&store, &dex, &cfg, &paths, tmp.path().to_path_buf(), start)
+                .unwrap();
+
+        // Clamped to 0 on load instead of negative
+        assert_eq!(ctrl.displayed_wild_secs, Some(0));
+
+        let mut term = Terminal::new(TestBackend::new(100, 32)).unwrap();
+        term.draw(|f| ctrl.draw(f, &dex, &cfg)).unwrap();
+        assert!(!ctrl.dirty);
+        assert_eq!(ctrl.metrics.redraws, 1);
+
+        // Simulate transitioning from 1s -> 0s on tick: marks dirty once and clamps at 0
+        ctrl.displayed_wild_secs = Some(1);
+        let t1 = start + Duration::from_secs(1);
+        assert!(ctrl.tick(t1, &store, &dex, &cfg, &paths).unwrap());
+        assert_eq!(ctrl.displayed_wild_secs, Some(0));
+        term.draw(|f| ctrl.draw(f, &dex, &cfg)).unwrap();
+        assert_eq!(ctrl.metrics.redraws, 2);
+
+        // Subsequent 1s ticks must remain clamped at 0 and NEVER force 1 Hz idle redraws
+        for step in 2..=10u64 {
+            let now = start + Duration::from_secs(step);
+            assert!(
+                !ctrl.tick(now, &store, &dex, &cfg, &paths).unwrap(),
+                "expired wild countdown must not trigger idle redraw at step {step}"
+            );
+            assert_eq!(ctrl.displayed_wild_secs, Some(0));
+            assert!(!ctrl.dirty);
+        }
+        assert_eq!(ctrl.metrics.redraws, 2);
+    }
+
+    #[test]
+    fn launcher_expire_wild_if_due_expires_overdue_and_ignores_fresh_encounter() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(tmp.path());
+        let dex = Pokedex::load(&[1]).unwrap();
+        let cfg = AppConfig::default();
+        let mut store = Store::open(&paths.db_file, "Red").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
+
+        let start = Instant::now();
+        let mut ctrl =
+            LauncherController::new(&store, &dex, &cfg, &paths, tmp.path().to_path_buf(), start)
+                .unwrap();
+        ctrl.dirty = false;
+
+        // 1. No wild encounter -> no-op, no DB write
+        let rev_before = store.revision().unwrap();
+        assert!(!ctrl.expire_wild_if_due(&mut store, &dex).unwrap());
+        assert_eq!(store.revision().unwrap(), rev_before);
+        assert!(!ctrl.dirty);
+
+        // 2. Fresh wild encounter -> not expired, no DB write
+        insert_wild(&mut store, 1, 10);
+        ctrl.reload_snapshot(&store, &dex).unwrap();
+        ctrl.dirty = false;
+        let rev_fresh = store.revision().unwrap();
+        assert!(ctrl.displayed_wild_secs.is_some_and(|s| s > 0));
+        assert!(!ctrl.expire_wild_if_due(&mut store, &dex).unwrap());
+        assert_eq!(store.revision().unwrap(), rev_fresh);
+        assert!(ctrl.snapshot.wild_encounter.is_some());
+        assert!(!ctrl.dirty);
+
+        // 3. Overdue wild encounter -> expired in SQLite, snapshot reloaded, dirty set
+        insert_wild(&mut store, 2, WILD_TIMEOUT_NORMAL_SECS + 30);
+        ctrl.reload_snapshot(&store, &dex).unwrap();
+        assert_eq!(ctrl.displayed_wild_secs, Some(0));
+        ctrl.dirty = false;
+
+        assert!(ctrl.expire_wild_if_due(&mut store, &dex).unwrap());
+        assert!(ctrl.dirty);
+        assert!(ctrl.snapshot.wild_encounter.is_none());
+        assert_eq!(ctrl.displayed_wild_secs, None);
+        assert!(
+            ctrl.status_msg
+                .as_deref()
+                .is_some_and(|m| m.contains("wandered off")),
+            "expected status message about fled wild encounter, got {:?}",
+            ctrl.status_msg
+        );
+        assert!(store.load_snapshot().unwrap().wild_encounter.is_none());
+
+        // 4. Subsequent call is a clean no-op
+        ctrl.dirty = false;
+        assert!(!ctrl.expire_wild_if_due(&mut store, &dex).unwrap());
+        assert!(!ctrl.dirty);
+    }
+
+    #[test]
+    fn launcher_expire_wild_if_due_syncs_concurrent_external_expiry() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(tmp.path());
+        let dex = Pokedex::load(&[1]).unwrap();
+        let cfg = AppConfig::default();
+        let mut store = Store::open(&paths.db_file, "Red").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
+
+        insert_wild(&mut store, 1, WILD_TIMEOUT_NORMAL_SECS + 30);
+        let mut ctrl = LauncherController::new(
+            &store,
+            &dex,
+            &cfg,
+            &paths,
+            tmp.path().to_path_buf(),
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(ctrl.displayed_wild_secs, Some(0));
+        ctrl.dirty = false;
+
+        // Another process expires the encounter first
+        let mut external = Store::open(&paths.db_file, "Red").unwrap();
+        assert!(
+            GameEngine::expire_wild_encounter_if_needed(&mut external, &dex)
+                .unwrap()
+                .is_some()
+        );
+
+        // Launcher notices revision changed and reloads cleanly without spinning
+        assert!(ctrl.expire_wild_if_due(&mut store, &dex).unwrap());
+        assert!(ctrl.dirty);
+        assert!(ctrl.snapshot.wild_encounter.is_none());
+        assert_eq!(ctrl.displayed_wild_secs, None);
+    }
 }

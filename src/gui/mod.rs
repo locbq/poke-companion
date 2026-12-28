@@ -139,6 +139,74 @@ pub struct RepaintScheduleInput {
 
 pub const DB_POLL_VISIBLE_INTERVAL: Duration = Duration::from_millis(250);
 pub const DB_POLL_HIDDEN_INTERVAL: Duration = Duration::from_millis(500);
+pub const NAPPING_IDLE_SECS: u64 = 300;
+const CATCH_ANIM_SETTLE_DURATION: Duration = Duration::from_millis(1200);
+
+fn clear_expired_deadlines(
+    now: Instant,
+    hover_active_until: &mut Option<Instant>,
+    celebrating_until: &mut Option<Instant>,
+    cli_thinking_until: &mut Option<Instant>,
+    catch_anim_settled_at: &mut Option<Instant>,
+) {
+    if hover_active_until.is_some_and(|u| now >= u) {
+        *hover_active_until = None;
+    }
+    if celebrating_until.is_some_and(|u| now >= u) {
+        *celebrating_until = None;
+    }
+    if cli_thinking_until.is_some_and(|u| now >= u) {
+        *cli_thinking_until = None;
+    }
+    if catch_anim_settled_at.is_some_and(|t| now >= t + CATCH_ANIM_SETTLE_DURATION) {
+        *catch_anim_settled_at = None;
+    }
+}
+
+fn compute_mood(
+    now: Instant,
+    active_app: Option<&str>,
+    celebrating_until: Option<Instant>,
+    cli_thinking_until: Option<Instant>,
+    last_activity_at: Instant,
+) -> CompanionMood {
+    if celebrating_until.is_some_and(|u| now < u) {
+        return CompanionMood::Celebrating;
+    }
+    if active_app.is_some() || cli_thinking_until.is_some_and(|u| now < u) {
+        return CompanionMood::Thinking;
+    }
+    if now.saturating_duration_since(last_activity_at) >= Duration::from_secs(NAPPING_IDLE_SECS) {
+        return CompanionMood::Napping;
+    }
+    CompanionMood::Idle
+}
+
+fn compute_napping_at(mood: CompanionMood, last_activity_at: Instant) -> Option<Instant> {
+    if mood == CompanionMood::Idle {
+        Some(last_activity_at + Duration::from_secs(NAPPING_IDLE_SECS))
+    } else {
+        None
+    }
+}
+
+fn apply_ceremony_commit_result(
+    ceremony: &mut Option<EvolutionCeremony>,
+    result: Result<String>,
+) -> std::result::Result<String, String> {
+    match result {
+        Ok(new_name) => {
+            if let Some(c) = ceremony.as_mut() {
+                c.committed = true;
+            }
+            Ok(new_name)
+        }
+        Err(err) => {
+            *ceremony = None;
+            Err(err.to_string())
+        }
+    }
+}
 
 /// Computes the exact delay until the next repaint is genuinely needed (next GIF frame boundary,
 /// motion/roaming/ceremony tick, hover/toast/mood/countdown expiry, or cross-process DB sync).
@@ -191,7 +259,9 @@ pub fn compute_next_repaint_delay(input: &RepaintScheduleInput) -> Duration {
     .into_iter()
     .flatten()
     {
-        delay = cap(delay, deadline.saturating_duration_since(input.now));
+        if deadline > input.now {
+            delay = cap(delay, deadline.duration_since(input.now));
+        }
     }
 
     if let Some(wild_ms) = input.wild_next_second_ms {
@@ -388,19 +458,24 @@ impl PokeGuiApp {
             .sync_generations(&self.config.gameplay.enabled_generations, &keep_ids);
     }
 
-    fn current_mood(&self) -> CompanionMood {
-        if self.celebrating_until.is_some_and(|u| Instant::now() < u) {
-            return CompanionMood::Celebrating;
-        }
-        if self.active_app.is_some()
-            || self.cli_thinking_until.is_some_and(|u| Instant::now() < u)
-        {
-            return CompanionMood::Thinking;
-        }
-        if self.last_activity_at.elapsed() >= Duration::from_secs(300) {
-            return CompanionMood::Napping;
-        }
-        CompanionMood::Idle
+    fn clear_expired_deadlines(&mut self, now: Instant) {
+        clear_expired_deadlines(
+            now,
+            &mut self.hover_active_until,
+            &mut self.celebrating_until,
+            &mut self.cli_thinking_until,
+            &mut self.catch_anim_settled_at,
+        );
+    }
+
+    fn current_mood(&self, now: Instant) -> CompanionMood {
+        compute_mood(
+            now,
+            self.active_app,
+            self.celebrating_until,
+            self.cli_thinking_until,
+            self.last_activity_at,
+        )
     }
 
     fn partner_primary_type(&self) -> Option<PokemonType> {
@@ -527,7 +602,7 @@ impl PokeGuiApp {
         }
         // Give a brief 1.2s beat after the throw animation finishes so the trainer sees "Broke free!"
         if let Some(settled_at) = self.catch_anim_settled_at
-            && settled_at.elapsed() < Duration::from_millis(1200)
+            && settled_at.elapsed() < CATCH_ANIM_SETTLE_DURATION
             && rem > -THROW_RESULT_GRACE_SECS
         {
             return;
@@ -1252,6 +1327,7 @@ impl eframe::App for PokeGuiApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.clear_expired_deadlines(Instant::now());
         self.poll_background_events(ctx);
 
         // Pin active partner and active evolution ceremony species so cold LRU evictions
@@ -1360,7 +1436,7 @@ impl eframe::App for PokeGuiApp {
 
         // Event-driven mood transition speech (entering Thinking or Napping)
         let now_frame = Instant::now();
-        let mood = self.current_mood();
+        let mood = self.current_mood(now_frame);
         if mood != self.prev_mood {
             match mood {
                 CompanionMood::Thinking => {
@@ -1509,13 +1585,13 @@ impl eframe::App for PokeGuiApp {
             );
             match ceremony.tick_outcome() {
                 CeremonyOutcome::CommitNow => {
-                    match GameEngine::complete_evolution(
+                    let result = GameEngine::complete_evolution(
                         &mut self.store,
                         &self.pokedex,
                         &ceremony.pending,
-                    ) {
+                    );
+                    match apply_ceremony_commit_result(&mut self.ceremony, result) {
                         Ok(new_name) => {
-                            ceremony.committed = true;
                             play_sfx(&self.config.audio, SfxKind::Evolution);
                             self.celebrating_until =
                                 Some(Instant::now() + Duration::from_secs(6));
@@ -1527,10 +1603,10 @@ impl eframe::App for PokeGuiApp {
                             ));
                             self.reload_snapshot();
                         }
-                        Err(err) => {
-                            ceremony.committed = true;
+                        Err(msg) => {
                             self.reload_snapshot();
-                            self.set_toast(err.to_string());
+                            self.set_toast(msg);
+                            ctx.request_repaint();
                         }
                     }
                 }
@@ -1580,6 +1656,8 @@ impl eframe::App for PokeGuiApp {
         // Event-driven repaint scheduling based on next actual GIF frame, motion, hover, toast,
         // countdown, mood transition, and cross-process DB sync deadlines.
         let now = Instant::now();
+        self.clear_expired_deadlines(now);
+        let schedule_mood = self.current_mood(now);
         let db_poll_interval = if self.pet_visible || self.hub_open {
             DB_POLL_VISIBLE_INTERVAL
         } else {
@@ -1595,11 +1673,7 @@ impl eframe::App for PokeGuiApp {
             .active_partner
             .as_ref()
             .is_some_and(|p| p.is_shiny);
-        let napping_at = if mood == CompanionMood::Idle {
-            Some(self.last_activity_at + Duration::from_secs(120))
-        } else {
-            None
-        };
+        let napping_at = compute_napping_at(schedule_mood, self.last_activity_at);
         let wild_next_second_ms = self.snapshot.wild_encounter.as_ref().map(|_| {
             let subsec = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1619,7 +1693,7 @@ impl eframe::App for PokeGuiApp {
             has_pack_job: false,
             has_pending_gif_uploads: self.textures.has_pending_uploads(),
             next_gif_frame_ms: self.textures.frame_next_anim_delay_ms(),
-            mood,
+            mood: schedule_mood,
             partner_is_shiny,
             has_ready_evolutions,
             hover_active_until: self.hover_active_until,
@@ -1635,7 +1709,7 @@ impl eframe::App for PokeGuiApp {
             wild_next_second_ms,
             catch_settled_until: self
                 .catch_anim_settled_at
-                .map(|t| t + Duration::from_millis(1200)),
+                .map(|t| t + CATCH_ANIM_SETTLE_DURATION),
             pos_save_at,
             next_db_poll_at: self.last_db_poll + db_poll_interval,
             elapsed_ms,
@@ -1731,4 +1805,253 @@ pub fn run_native_gui() -> Result<()> {
         anyhow::bail!("Native GUI exited with error: {err}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn idle_schedule(now: Instant, pet_visible: bool) -> RepaintScheduleInput {
+        let db_interval = if pet_visible {
+            DB_POLL_VISIBLE_INTERVAL
+        } else {
+            DB_POLL_HIDDEN_INTERVAL
+        };
+        RepaintScheduleInput {
+            now,
+            pet_visible,
+            hub_open: false,
+            is_dragging: false,
+            gentle_roam_active: false,
+            has_ceremony: false,
+            has_catch_anim: false,
+            has_hearts: false,
+            has_pack_job: false,
+            has_pending_gif_uploads: false,
+            next_gif_frame_ms: None,
+            mood: CompanionMood::Idle,
+            partner_is_shiny: false,
+            has_ready_evolutions: false,
+            hover_active_until: None,
+            toast_expires_at: None,
+            celebrating_until: None,
+            cli_thinking_until: None,
+            napping_at: None,
+            wild_next_second_ms: None,
+            catch_settled_until: None,
+            pos_save_at: None,
+            next_db_poll_at: now + db_interval,
+            elapsed_ms: 0,
+        }
+    }
+
+    #[test]
+    fn compute_next_repaint_delay_ignores_past_and_equal_deadlines() {
+        let origin = Instant::now();
+        let now = origin + Duration::from_secs(600);
+        let past = origin + Duration::from_secs(595);
+        let future = now + Duration::from_millis(80);
+
+        for (pet_visible, expected_idle) in [
+            (true, DB_POLL_VISIBLE_INTERVAL),
+            (false, DB_POLL_HIDDEN_INTERVAL),
+        ] {
+            let base = idle_schedule(now, pet_visible);
+            assert_eq!(compute_next_repaint_delay(&base), expected_idle);
+
+            // Past and exact-now values for each deadline field must NOT clamp to 16ms.
+            let setters: [fn(&mut RepaintScheduleInput, Option<Instant>); 7] = [
+                |s, t| s.hover_active_until = t,
+                |s, t| s.toast_expires_at = t,
+                |s, t| s.celebrating_until = t,
+                |s, t| s.cli_thinking_until = t,
+                |s, t| s.napping_at = t,
+                |s, t| s.catch_settled_until = t,
+                |s, t| s.pos_save_at = t,
+            ];
+
+            for set_deadline in setters {
+                let mut past_in = base.clone();
+                set_deadline(&mut past_in, Some(past));
+                assert_eq!(compute_next_repaint_delay(&past_in), expected_idle);
+
+                let mut eq_in = base.clone();
+                set_deadline(&mut eq_in, Some(now));
+                assert_eq!(compute_next_repaint_delay(&eq_in), expected_idle);
+
+                let mut future_in = base.clone();
+                set_deadline(&mut future_in, Some(future));
+                assert_eq!(
+                    compute_next_repaint_delay(&future_in),
+                    Duration::from_millis(80)
+                );
+            }
+
+            // All deadlines expired simultaneously still yields idle delay, not 16ms.
+            let mut all_expired = base;
+            all_expired.hover_active_until = Some(past);
+            all_expired.toast_expires_at = Some(now);
+            all_expired.celebrating_until = Some(past);
+            all_expired.cli_thinking_until = Some(past);
+            all_expired.napping_at = Some(past);
+            all_expired.catch_settled_until = Some(past);
+            all_expired.pos_save_at = Some(now);
+            assert_eq!(compute_next_repaint_delay(&all_expired), expected_idle);
+        }
+    }
+
+    #[test]
+    fn napping_threshold_matches_current_mood_at_300s_without_idle_spin() {
+        assert_eq!(NAPPING_IDLE_SECS, 300);
+        let last_activity = Instant::now();
+
+        // At 120s (previous mismatch threshold), pet is still Idle and napping_at is 180s away.
+        let at_120s = last_activity + Duration::from_secs(120);
+        let mood_120s = compute_mood(at_120s, None, None, None, last_activity);
+        assert_eq!(mood_120s, CompanionMood::Idle);
+        let nap_120s = compute_napping_at(mood_120s, last_activity);
+        assert_eq!(nap_120s, Some(last_activity + Duration::from_secs(300)));
+        let mut sched_120s = idle_schedule(at_120s, true);
+        sched_120s.mood = mood_120s;
+        sched_120s.napping_at = nap_120s;
+        assert_eq!(
+            compute_next_repaint_delay(&sched_120s),
+            DB_POLL_VISIBLE_INTERVAL
+        );
+
+        // Just before 300s, scheduler wakes precisely for the nap transition.
+        let at_299_9s = last_activity + Duration::from_millis(299_900);
+        let mood_299_9s = compute_mood(at_299_9s, None, None, None, last_activity);
+        assert_eq!(mood_299_9s, CompanionMood::Idle);
+        let mut sched_299_9s = idle_schedule(at_299_9s, true);
+        sched_299_9s.mood = mood_299_9s;
+        sched_299_9s.napping_at = compute_napping_at(mood_299_9s, last_activity);
+        assert_eq!(
+            compute_next_repaint_delay(&sched_299_9s),
+            Duration::from_millis(100)
+        );
+
+        // At 300s, mood transitions to Napping, napping_at is None, and repaint returns idle delay.
+        let at_300s = last_activity + Duration::from_secs(NAPPING_IDLE_SECS);
+        let mood_300s = compute_mood(at_300s, None, None, None, last_activity);
+        assert_eq!(mood_300s, CompanionMood::Napping);
+        let nap_300s = compute_napping_at(mood_300s, last_activity);
+        assert_eq!(nap_300s, None);
+        let mut sched_300s_visible = idle_schedule(at_300s, true);
+        sched_300s_visible.mood = mood_300s;
+        sched_300s_visible.napping_at = nap_300s;
+        assert_eq!(
+            compute_next_repaint_delay(&sched_300s_visible),
+            DB_POLL_VISIBLE_INTERVAL
+        );
+
+        let mut sched_300s_hidden = idle_schedule(at_300s, false);
+        sched_300s_hidden.mood = mood_300s;
+        sched_300s_hidden.napping_at = nap_300s;
+        assert_eq!(
+            compute_next_repaint_delay(&sched_300s_hidden),
+            DB_POLL_HIDDEN_INTERVAL
+        );
+    }
+
+    #[test]
+    fn clear_expired_deadlines_clears_expired_fields_and_restores_idle_delay() {
+        let t0 = Instant::now();
+        let mut hover_active_until = Some(t0 + Duration::from_millis(340));
+        let mut celebrating_until = Some(t0 + Duration::from_secs(5));
+        let mut cli_thinking_until = Some(t0 + Duration::from_secs(6));
+        let mut catch_anim_settled_at = Some(t0);
+
+        // Before any deadline expires, all fields remain populated.
+        clear_expired_deadlines(
+            t0 + Duration::from_millis(339),
+            &mut hover_active_until,
+            &mut celebrating_until,
+            &mut cli_thinking_until,
+            &mut catch_anim_settled_at,
+        );
+        assert!(hover_active_until.is_some());
+        assert!(celebrating_until.is_some());
+        assert!(cli_thinking_until.is_some());
+        assert!(catch_anim_settled_at.is_some());
+
+        // At 1199ms, hover expired; catch_anim_settled_at still within 1200ms settle window.
+        clear_expired_deadlines(
+            t0 + Duration::from_millis(1199),
+            &mut hover_active_until,
+            &mut celebrating_until,
+            &mut cli_thinking_until,
+            &mut catch_anim_settled_at,
+        );
+        assert!(hover_active_until.is_none());
+        assert!(celebrating_until.is_some());
+        assert!(cli_thinking_until.is_some());
+        assert!(catch_anim_settled_at.is_some());
+
+        // At 1200ms, catch_anim_settled_at expires.
+        clear_expired_deadlines(
+            t0 + CATCH_ANIM_SETTLE_DURATION,
+            &mut hover_active_until,
+            &mut celebrating_until,
+            &mut cli_thinking_until,
+            &mut catch_anim_settled_at,
+        );
+        assert!(catch_anim_settled_at.is_none());
+        assert!(celebrating_until.is_some());
+        assert!(cli_thinking_until.is_some());
+
+        // At 6s, all four expired fields are cleared to None and repaint delay is idle (not 16ms).
+        let t_idle = t0 + Duration::from_secs(6);
+        clear_expired_deadlines(
+            t_idle,
+            &mut hover_active_until,
+            &mut celebrating_until,
+            &mut cli_thinking_until,
+            &mut catch_anim_settled_at,
+        );
+        assert!(hover_active_until.is_none());
+        assert!(celebrating_until.is_none());
+        assert!(cli_thinking_until.is_none());
+        assert!(catch_anim_settled_at.is_none());
+
+        let mut sched = idle_schedule(t_idle, true);
+        sched.hover_active_until = hover_active_until;
+        sched.celebrating_until = celebrating_until;
+        sched.cli_thinking_until = cli_thinking_until;
+        sched.catch_settled_until = catch_anim_settled_at.map(|t| t + CATCH_ANIM_SETTLE_DURATION);
+        assert_eq!(
+            compute_next_repaint_delay(&sched),
+            DB_POLL_VISIBLE_INTERVAL
+        );
+    }
+
+    #[test]
+    fn failed_evolution_commit_clears_ceremony_instead_of_marking_committed() {
+        let pokedex = Pokedex::load(&[1]).expect("gen1 pokedex loads");
+        let pending = PendingEvolution {
+            pokemon_id: 1,
+            from_species_id: 1,
+            to_species_id: 2,
+            consumed_item: None,
+        };
+
+        let mut ceremony = Some(EvolutionCeremony::new(pending.clone(), &pokedex, false));
+        let err = apply_ceremony_commit_result(
+            &mut ceremony,
+            Err(anyhow::anyhow!("Evolution item no longer in bag")),
+        );
+        assert_eq!(err, Err("Evolution item no longer in bag".to_string()));
+        assert!(
+            ceremony.is_none(),
+            "failed evolution must clear ceremony instead of playing success reveal"
+        );
+
+        let mut ceremony_ok = Some(EvolutionCeremony::new(pending, &pokedex, false));
+        let ok = apply_ceremony_commit_result(&mut ceremony_ok, Ok("Ivysaur".to_string()));
+        assert_eq!(ok, Ok("Ivysaur".to_string()));
+        assert!(
+            ceremony_ok.as_ref().is_some_and(|c| c.committed),
+            "successful evolution must mark ceremony committed for reveal"
+        );
+    }
 }

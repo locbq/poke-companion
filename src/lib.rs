@@ -9,6 +9,7 @@ pub mod gui;
 pub mod pet;
 pub mod pty;
 pub mod signals;
+#[cfg(feature = "desktop")]
 pub mod sprites;
 pub mod startup;
 pub mod ui;

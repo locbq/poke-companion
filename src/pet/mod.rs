@@ -14,10 +14,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -443,8 +443,16 @@ where
     }
 
     cleanup_stale_gui_state_if_unlocked(paths);
-    let spawned = spawn_child(paths)?.is_some();
-    Ok(spawned)
+    match spawn_child(paths)? {
+        Some(child) => {
+            #[cfg(unix)]
+            spawn_child_reaper(child);
+            #[cfg(not(unix))]
+            drop(child);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
 }
 
 /// Records a privacy-safe hashed session key so repeat events in the same AI thread (e.g., Codex `notify`)
@@ -546,10 +554,14 @@ where
             && resp.ok
             && resp.ready
         {
+            #[cfg(unix)]
+            spawn_child_reaper(child);
             return Ok(());
         }
 
         if Instant::now() >= deadline {
+            #[cfg(unix)]
+            spawn_child_reaper(child);
             bail!(
                 "Timed out after {}ms waiting for native Poke Companion GUI to finish initializing",
                 ready_timeout.as_millis()
@@ -557,6 +569,15 @@ where
         }
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+#[cfg(unix)]
+fn spawn_child_reaper(mut child: Child) {
+    let _ = thread::Builder::new()
+        .name("poke-gui-reaper".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
 }
 
 fn spawn_default_gui_child(_paths: &AppPaths) -> Result<Option<Child>> {
@@ -750,24 +771,33 @@ fn random_hex_token(bytes_len: usize) -> String {
     out
 }
 
+const MAX_CONTROL_LINE_BYTES: usize = 4096;
+const CONTROL_ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
 fn bind_control_listener(
     paths: &AppPaths,
     instance_id: &str,
 ) -> Result<(ControlServerListener, String, Option<PathBuf>)> {
     #[cfg(unix)]
     {
-        let sock_path = paths.runtime_dir.join(format!("gui-{instance_id}.sock"));
-        // macOS SUN_LEN is 104 bytes; fall back to authenticated loopback TCP if runtime_dir path is long.
+        // Keep the socket filename compact so macOS `Application Support` and `TMPDIR`
+        // paths stay well under macOS's 104-byte `SUN_LEN` limit; full 128-bit `instance_id`
+        // and `auth_token` are still verified inside every `ControlRequest`.
+        let short_id = &instance_id[..instance_id.len().min(8)];
+        let sock_path = paths.runtime_dir.join(format!("gui-{short_id}.sock"));
         if sock_path.as_os_str().len() < 95 {
             let _ = fs::remove_file(&sock_path);
             if let Ok(listener) = UnixListener::bind(&sock_path) {
                 set_owner_only_file(&sock_path);
-                let endpoint = format!("unix:{}", sock_path.display());
-                return Ok((
-                    ControlServerListener::Unix(listener),
-                    endpoint,
-                    Some(sock_path),
-                ));
+                if listener.set_nonblocking(true).is_ok() {
+                    let endpoint = format!("unix:{}", sock_path.display());
+                    return Ok((
+                        ControlServerListener::Unix(listener),
+                        endpoint,
+                        Some(sock_path),
+                    ));
+                }
+                let _ = fs::remove_file(&sock_path);
             }
         }
     }
@@ -775,6 +805,9 @@ fn bind_control_listener(
     let _ = (paths, instance_id);
     let listener = TcpListener::bind("127.0.0.1:0")
         .context("Failed to bind loopback GUI control channel")?;
+    listener
+        .set_nonblocking(true)
+        .context("Failed to configure non-blocking loopback GUI control channel")?;
     let addr = listener.local_addr()?;
     let endpoint = format!("tcp:{addr}");
     Ok((ControlServerListener::Tcp(listener), endpoint, None))
@@ -792,46 +825,101 @@ fn run_control_server(
     match listener {
         #[cfg(unix)]
         ControlServerListener::Unix(listener) => {
-            for stream in listener.incoming() {
-                if stop.load(Ordering::Acquire) {
-                    break;
+            let _ = listener.set_nonblocking(true);
+            while !stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        handle_control_stream(
+                            stream,
+                            &expected_id,
+                            &expected_token,
+                            &ready,
+                            &wakeup,
+                            &cmd_tx,
+                        );
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(CONTROL_ACCEPT_POLL_INTERVAL);
+                    }
+                    Err(_) => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(CONTROL_ACCEPT_POLL_INTERVAL);
+                    }
                 }
-                let Ok(stream) = stream else {
-                    continue;
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                handle_control_stream(
-                    stream,
-                    &expected_id,
-                    &expected_token,
-                    &ready,
-                    &wakeup,
-                    &cmd_tx,
-                );
             }
         }
         ControlServerListener::Tcp(listener) => {
-            for stream in listener.incoming() {
-                if stop.load(Ordering::Acquire) {
-                    break;
+            let _ = listener.set_nonblocking(true);
+            while !stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        handle_control_stream(
+                            stream,
+                            &expected_id,
+                            &expected_token,
+                            &ready,
+                            &wakeup,
+                            &cmd_tx,
+                        );
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(CONTROL_ACCEPT_POLL_INTERVAL);
+                    }
+                    Err(_) => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        thread::sleep(CONTROL_ACCEPT_POLL_INTERVAL);
+                    }
                 }
-                let Ok(stream) = stream else {
-                    continue;
-                };
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                handle_control_stream(
-                    stream,
-                    &expected_id,
-                    &expected_token,
-                    &ready,
-                    &wakeup,
-                    &cmd_tx,
-                );
             }
         }
     }
+}
+
+fn read_bounded_control_line<R: Read>(reader: R) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut limited = BufReader::with_capacity(
+        MAX_CONTROL_LINE_BYTES,
+        reader.take(MAX_CONTROL_LINE_BYTES as u64),
+    );
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() == MAX_CONTROL_LINE_BYTES && !buf.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "control message exceeds 4096-byte limit",
+        ));
+    }
+    let line = String::from_utf8(buf).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid UTF-8 in control message",
+        )
+    })?;
+    Ok(Some(line))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -853,11 +941,24 @@ fn handle_control_stream<S: Read + Write>(
     wakeup: &Mutex<Option<WakeupCallback>>,
     cmd_tx: &Sender<GuiControlCommand>,
 ) {
-    let mut line = String::new();
-    let mut reader = BufReader::new(&mut stream);
-    if reader.read_line(&mut line).is_err() || line.trim().is_empty() {
-        return;
-    }
+    let line = match read_bounded_control_line(&mut stream) {
+        Ok(Some(line)) if !line.trim().is_empty() => line,
+        Ok(_) => return,
+        Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+            let resp = ControlResponse {
+                ok: false,
+                ready: false,
+                error: Some(err.to_string()),
+            };
+            if let Ok(mut payload) = serde_json::to_string(&resp) {
+                payload.push('\n');
+                let _ = stream.write_all(payload.as_bytes());
+                let _ = stream.flush();
+            }
+            return;
+        }
+        Err(_) => return,
+    };
     let resp = match serde_json::from_str::<ControlRequest>(line.trim()) {
         Ok(req) => {
             if !constant_time_eq(req.instance_id.as_bytes(), expected_id.as_bytes())
@@ -944,7 +1045,7 @@ fn wake_control_endpoint(endpoint: &str) {
     if let Some(addr_str) = endpoint.strip_prefix("tcp:")
         && let Ok(addr) = addr_str.parse::<SocketAddr>()
     {
-        let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        let _ = TcpStream::connect_timeout(&addr, CONTROL_ACCEPT_POLL_INTERVAL);
     }
 }
 
@@ -986,9 +1087,9 @@ fn send_control_request(state: &GuiInstanceState, cmd: &str) -> Result<ControlRe
 fn exchange_control_json<S: Read + Write>(mut stream: S, payload: &str) -> Result<ControlResponse> {
     stream.write_all(payload.as_bytes())?;
     stream.flush()?;
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line)?;
+    let line = read_bounded_control_line(&mut stream)
+        .context("Failed to read response from GUI control channel")?
+        .ok_or_else(|| anyhow!("Empty response from GUI control channel"))?;
     let resp: ControlResponse =
         serde_json::from_str(line.trim()).context("Invalid response from GUI control channel")?;
     Ok(resp)
@@ -1287,7 +1388,7 @@ pub fn toast_from_award(
 /// and the GUI know how many terminal sessions are actively connected without spawning `kill`/`tasklist`.
 pub struct SessionLease {
     lock_path: PathBuf,
-    _lock_file: File,
+    lock_file: Option<File>,
 }
 
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1305,7 +1406,7 @@ impl SessionLease {
             .map_err(|e| anyhow!("Failed to acquire session lease lock: {e:?}"))?;
         Ok(Self {
             lock_path,
-            _lock_file: lock_file,
+            lock_file: Some(lock_file),
         })
     }
 
@@ -1325,6 +1426,7 @@ impl SessionLease {
                     match file.try_lock() {
                         Err(TryLockError::WouldBlock) => count += 1,
                         Ok(()) => {
+                            let _ = file.unlock();
                             drop(file);
                             let _ = fs::remove_file(&path);
                         }
@@ -1342,6 +1444,10 @@ impl SessionLease {
 
 impl Drop for SessionLease {
     fn drop(&mut self) {
+        if let Some(file) = self.lock_file.take() {
+            let _ = file.unlock();
+            drop(file);
+        }
         let _ = fs::remove_file(&self.lock_path);
     }
 }
@@ -1365,19 +1471,84 @@ fn write_json_atomic_inner<T: Serialize>(path: &Path, val: &T, private: bool) ->
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let fname = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("state");
-    let tmp = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
     let data = serde_json::to_vec(val)?;
-    fs::write(&tmp, data)?;
-    if private {
-        set_owner_only_file(&tmp);
+
+    #[cfg(not(unix))]
+    let _ = private;
+
+    let mut created_tmp: Option<PathBuf> = None;
+    let mut file_opt: Option<File> = None;
+    for _ in 0..16 {
+        let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                created_tmp = Some(candidate);
+                file_opt = Some(file);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("Failed to create temporary file {}", candidate.display())
+                });
+            }
+        }
     }
-    fs::rename(&tmp, path)?;
-    Ok(())
+
+    let (tmp, mut file) = match (created_tmp, file_opt) {
+        (Some(tmp), Some(file)) => (tmp, file),
+        _ => bail!(
+            "Failed to allocate unique temporary file for {}",
+            path.display()
+        ),
+    };
+
+    let write_res = (|| -> Result<()> {
+        #[cfg(unix)]
+        if private {
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(&data)?;
+        file.sync_all()?;
+        drop(file);
+        replace_file_from_tmp(&tmp, path)
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+fn replace_file_from_tmp(tmp: &Path, dst: &Path) -> Result<()> {
+    match fs::rename(tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            #[cfg(target_os = "windows")]
+            {
+                if dst.exists() {
+                    let _ = fs::remove_file(dst);
+                    if fs::rename(tmp, dst).is_ok() {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(first_err).with_context(|| {
+                format!("Failed to replace {} from {}", dst.display(), tmp.display())
+            })
+        }
+    }
 }
 
 fn set_owner_only_dir(path: &Path) {
@@ -1399,5 +1570,376 @@ fn set_owner_only_file(path: &Path) {
     #[cfg(not(unix))]
     {
         let _ = path;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use tempfile::TempDir;
+
+    fn make_test_paths(root: &Path) -> AppPaths {
+        let paths = AppPaths {
+            config_dir: root.join("cfg"),
+            config_file: root.join("cfg").join("config.toml"),
+            data_dir: root.join("data"),
+            db_file: root.join("data").join("save.db"),
+            packs_dir: root.join("data").join("packs"),
+            runtime_dir: root.join("rt"),
+        };
+        paths.ensure_dirs().unwrap();
+        paths
+    }
+
+    struct MockControlStream {
+        reader: Cursor<Vec<u8>>,
+        bytes_read: usize,
+        written: Vec<u8>,
+    }
+
+    impl MockControlStream {
+        fn new(input: Vec<u8>) -> Self {
+            Self {
+                reader: Cursor::new(input),
+                bytes_read: 0,
+                written: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for MockControlStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.reader.read(buf)?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for MockControlStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn c1_gui_instance_guard_drop_and_control_server_stop_promptly_without_wakeup() {
+        let tmp = TempDir::new().unwrap();
+        let paths = make_test_paths(tmp.path());
+
+        // 1. Acquire GuiInstanceGuard, unlink its Unix socket (if any) so wake_control_endpoint
+        // fails, and verify Drop still finishes promptly without deadlocking.
+        let guard = match GuiInstanceGuard::try_acquire(&paths).unwrap() {
+            GuiAcquireOutcome::Acquired(g) => g,
+            GuiAcquireOutcome::AlreadyRunning => panic!("expected fresh guard acquisition"),
+        };
+        if let Some(ref sock) = guard.socket_path {
+            let _ = fs::remove_file(sock);
+        }
+        let started = Instant::now();
+        drop(guard);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "GuiInstanceGuard::drop took too long: {:?}",
+            started.elapsed()
+        );
+
+        // 2. Direct non-blocking TcpListener stop WITHOUT any wake_control_endpoint call.
+        if let Ok(tcp_listener) = TcpListener::bind("127.0.0.1:0") {
+            let stop = Arc::new(AtomicBool::new(false));
+            let ready = Arc::new(AtomicBool::new(true));
+            let wakeup: Arc<Mutex<Option<WakeupCallback>>> = Arc::new(Mutex::new(None));
+            let (tx, _rx) = mpsc::channel();
+            let thread_stop = Arc::clone(&stop);
+            let handle = thread::spawn(move || {
+                run_control_server(
+                    ControlServerListener::Tcp(tcp_listener),
+                    "id".to_string(),
+                    "tok".to_string(),
+                    ready,
+                    thread_stop,
+                    wakeup,
+                    tx,
+                );
+            });
+            thread::sleep(Duration::from_millis(15));
+            let stop_at = Instant::now();
+            stop.store(true, Ordering::SeqCst);
+            handle.join().unwrap();
+            assert!(
+                stop_at.elapsed() < Duration::from_millis(500),
+                "TCP control server took too long to stop: {:?}",
+                stop_at.elapsed()
+            );
+        }
+
+        // 3. Direct non-blocking UnixListener stop after socket unlink WITHOUT wakeup.
+        #[cfg(unix)]
+        {
+            let sock_path = tmp.path().join("c1.sock");
+            if sock_path.as_os_str().len() < 95
+                && let Ok(unix_listener) = UnixListener::bind(&sock_path)
+            {
+                let stop = Arc::new(AtomicBool::new(false));
+                let ready = Arc::new(AtomicBool::new(true));
+                let wakeup: Arc<Mutex<Option<WakeupCallback>>> = Arc::new(Mutex::new(None));
+                let (tx, _rx) = mpsc::channel();
+                let thread_stop = Arc::clone(&stop);
+                let handle = thread::spawn(move || {
+                    run_control_server(
+                        ControlServerListener::Unix(unix_listener),
+                        "id".to_string(),
+                        "tok".to_string(),
+                        ready,
+                        thread_stop,
+                        wakeup,
+                        tx,
+                    );
+                });
+                thread::sleep(Duration::from_millis(15));
+                let _ = fs::remove_file(&sock_path);
+                let stop_at = Instant::now();
+                stop.store(true, Ordering::SeqCst);
+                handle.join().unwrap();
+                assert!(
+                    stop_at.elapsed() < Duration::from_millis(500),
+                    "Unix control server took too long to stop: {:?}",
+                    stop_at.elapsed()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn h1_control_channel_caps_reads_at_4096_bytes_server_and_client() {
+        let ready = AtomicBool::new(true);
+        let woke = Arc::new(AtomicBool::new(false));
+        let woke_clone = Arc::clone(&woke);
+        let wakeup: Mutex<Option<WakeupCallback>> = Mutex::new(Some(Arc::new(move || {
+            woke_clone.store(true, Ordering::SeqCst);
+        })));
+        let (tx, rx) = mpsc::channel();
+
+        // 1. Server rejects huge unterminated stream without reading past 4096 bytes.
+        let mut huge_stream = MockControlStream::new(vec![b'a'; 65_536]);
+        handle_control_stream(&mut huge_stream, "inst", "secret", &ready, &wakeup, &tx);
+        assert!(huge_stream.bytes_read <= MAX_CONTROL_LINE_BYTES);
+        assert!(rx.try_recv().is_err());
+        let resp: ControlResponse =
+            serde_json::from_slice(&huge_stream.written).expect("structured rejection response");
+        assert!(!resp.ok);
+
+        // 2. Server rejects valid JSON padded beyond 4096 bytes (must not accept truncated prefix).
+        let mut padded =
+            br#"{"instance_id":"inst","auth_token":"secret","cmd":"focus"}"#.to_vec();
+        padded.extend(std::iter::repeat_n(b' ', 5000));
+        padded.push(b'\n');
+        let mut padded_stream = MockControlStream::new(padded);
+        handle_control_stream(&mut padded_stream, "inst", "secret", &ready, &wakeup, &tx);
+        assert!(padded_stream.bytes_read <= MAX_CONTROL_LINE_BYTES);
+        assert!(rx.try_recv().is_err());
+        assert!(!woke.load(Ordering::SeqCst));
+        let padded_resp: ControlResponse =
+            serde_json::from_slice(&padded_stream.written).expect("structured rejection response");
+        assert!(!padded_resp.ok);
+
+        // 3. Server accepts normal valid request.
+        let valid_req =
+            br#"{"instance_id":"inst","auth_token":"secret","cmd":"focus"}"#.to_vec();
+        let mut valid_with_nl = valid_req;
+        valid_with_nl.push(b'\n');
+        let mut ok_stream = MockControlStream::new(valid_with_nl);
+        handle_control_stream(&mut ok_stream, "inst", "secret", &ready, &wakeup, &tx);
+        let ok_resp: ControlResponse =
+            serde_json::from_slice(&ok_stream.written).expect("valid response");
+        assert!(ok_resp.ok && ok_resp.ready);
+        assert_eq!(rx.try_recv().unwrap(), GuiControlCommand::Focus);
+        assert!(woke.load(Ordering::SeqCst));
+
+        // 4. Client rejects oversized response without reading past 4096 bytes.
+        let mut huge_resp = br#"{"ok":true,"ready":true,"error":null}"#.to_vec();
+        huge_resp.extend(std::iter::repeat_n(b' ', 5000));
+        huge_resp.push(b'\n');
+        let mut client_oversized = MockControlStream::new(huge_resp);
+        assert!(exchange_control_json(&mut client_oversized, "{}\n").is_err());
+        assert!(client_oversized.bytes_read <= MAX_CONTROL_LINE_BYTES);
+
+        // 5. Client accepts normal valid response.
+        let mut client_ok =
+            MockControlStream::new(br#"{"ok":true,"ready":true,"error":null}"#.to_vec());
+        let parsed = exchange_control_json(&mut client_ok, "{}\n").unwrap();
+        assert!(parsed.ok && parsed.ready);
+    }
+
+    #[test]
+    fn h5_session_lease_drop_unlocks_before_unlink_and_unix_reaper_reaps_children() {
+        let tmp = TempDir::new().unwrap();
+        let paths = make_test_paths(tmp.path());
+
+        let lease = SessionLease::acquire(&paths).unwrap();
+        assert!(lease.lock_file.is_some());
+        let lock_path = lease.lock_path.clone();
+        assert!(lock_path.exists());
+        assert_eq!(SessionLease::active_count(&paths), 1);
+        drop(lease);
+        assert!(!lock_path.exists());
+        assert_eq!(SessionLease::active_count(&paths), 0);
+
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            let pid_in_process_table = |pid: u32| -> bool { unsafe { kill(pid as i32, 0) == 0 } };
+
+            // 1. launch_gui_detached_with_spawner reaps its spawned child via poke-gui-reaper
+            // so the child does not linger as a <defunct> zombie.
+            let detached_pid = Arc::new(Mutex::new(None::<u32>));
+            let pid_slot = Arc::clone(&detached_pid);
+            let launched = launch_gui_detached_with_spawner(&paths, move |_| {
+                let child = Command::new("sh")
+                    .args(["-c", "sleep 0.04"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+                *pid_slot.lock().unwrap() = Some(child.id());
+                Ok(Some(child))
+            })
+            .unwrap();
+            assert!(launched);
+            let pid = detached_pid.lock().unwrap().expect("captured child pid");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while pid_in_process_table(pid) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !pid_in_process_table(pid),
+                "detached child pid {pid} should have been reaped (not left zombie)"
+            );
+
+            // 2. ensure_gui_running_with_spawner reaps a still-alive spawned child on Ok(()).
+            let ensured_pid = Arc::new(Mutex::new(None::<u32>));
+            let ensured_slot = Arc::clone(&ensured_pid);
+            let (ready_tx, ready_rx) = mpsc::channel::<()>();
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            let owner_paths = paths.clone();
+            let owner_thread = thread::spawn(move || {
+                // Wait until spawner has started the child, then acquire and mark ready.
+                let _ = ready_rx.recv_timeout(Duration::from_secs(2));
+                if let Ok(GuiAcquireOutcome::Acquired(guard)) =
+                    GuiInstanceGuard::try_acquire(&owner_paths)
+                {
+                    let _ = guard.mark_ready();
+                    let _ = done_rx.recv_timeout(Duration::from_secs(3));
+                    drop(guard);
+                }
+            });
+
+            let res = ensure_gui_running_with_spawner(
+                &paths,
+                move |_| {
+                    let child = Command::new("sh")
+                        .args(["-c", "sleep 0.4"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()?;
+                    *ensured_slot.lock().unwrap() = Some(child.id());
+                    let _ = ready_tx.send(());
+                    Ok(Some(child))
+                },
+                Duration::from_millis(150),
+            );
+            let pid2 = ensured_pid.lock().unwrap().expect("captured ensured child pid");
+            // Outside restricted sandboxes, `res` is Ok(()) once the ready owner responds;
+            // inside sandboxes where socket connect() returns EPERM, `res` times out while
+            // the child is still running. In both cases the child is still alive on return
+            // and must be reaped asynchronously by `poke-gui-reaper`.
+            if let Err(ref err) = res {
+                assert!(
+                    err.to_string().contains("Timed out"),
+                    "unexpected ensure_gui_running error: {err}"
+                );
+            }
+            assert!(
+                pid_in_process_table(pid2),
+                "child pid {pid2} should still be running when ensure_gui_running returns"
+            );
+            let _ = done_tx.send(());
+            owner_thread.join().unwrap();
+
+            let deadline2 = Instant::now() + Duration::from_secs(3);
+            while pid_in_process_table(pid2) && Instant::now() < deadline2 {
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !pid_in_process_table(pid2),
+                "ensured child pid {pid2} should have been reaped (not left zombie)"
+            );
+        }
+    }
+
+    #[test]
+    fn m33_write_json_atomic_private_enforces_0600_and_cleans_tmp_on_error() {
+        let tmp = TempDir::new().unwrap();
+        let target = tmp.path().join("gui.instance.json");
+        let state = GuiInstanceState {
+            instance_id: "inst-123".to_string(),
+            pid: 42,
+            control_endpoint: "unix:/tmp/fake.sock".to_string(),
+            auth_token: "super-secret-token".to_string(),
+            ready: false,
+            started_at_ms: 12345,
+        };
+
+        write_json_atomic_private(&target, &state).unwrap();
+        let parsed: GuiInstanceState =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(parsed.auth_token, "super-secret-token");
+
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "private JSON file must be owner-only 0600");
+        }
+
+        // Overwriting preserves atomic replacement and 0600 permissions.
+        let mut updated = state.clone();
+        updated.ready = true;
+        write_json_atomic_private(&target, &updated).unwrap();
+        let parsed2: GuiInstanceState =
+            serde_json::from_str(&fs::read_to_string(&target).unwrap()).unwrap();
+        assert!(parsed2.ready);
+        #[cfg(unix)]
+        {
+            let mode2 = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode2, 0o600);
+        }
+
+        // When rename fails (destination is a directory), temp file must be cleaned up.
+        let dir_target = tmp.path().join("blocked_dir");
+        fs::create_dir(&dir_target).unwrap();
+        assert!(write_json_atomic_private(&dir_target, &state).is_err());
+
+        let leftover_tmps: Vec<PathBuf> = fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".tmp"))
+            })
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "no stale .tmp files should remain after error: {leftover_tmps:?}"
+        );
     }
 }

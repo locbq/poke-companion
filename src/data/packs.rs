@@ -88,15 +88,25 @@ const GEN7_POKEDEX_JSON: &str = include_str!("../../assets/gen7_pokedex.json");
 const GEN8_POKEDEX_JSON: &str = include_str!("../../assets/gen8_pokedex.json");
 const GEN9_POKEDEX_JSON: &str = include_str!("../../assets/gen9_pokedex.json");
 
+#[cfg(feature = "desktop")]
 const GEN1_SPRITES_BIN: &[u8] = include_bytes!("../../assets/gen1_sprites.bin");
+#[cfg(feature = "desktop")]
 const GEN2_SPRITES_BIN: &[u8] = include_bytes!("../../assets/gen2_sprites.bin");
+#[cfg(feature = "desktop")]
 const GEN3_SPRITES_BIN: &[u8] = include_bytes!("../../assets/gen3_sprites.bin");
+#[cfg(feature = "desktop")]
 const GEN4_SPRITES_BIN: &[u8] = include_bytes!("../../assets/gen4_sprites.bin");
+#[cfg(feature = "desktop")]
 const GEN5_SPRITES_BIN: &[u8] = include_bytes!("../../assets/gen5_sprites.bin");
+#[cfg(feature = "desktop")]
 const GEN6_SPRITES_BIN: &[u8] = include_bytes!("../../assets/gen6_sprites.bin");
+#[cfg(feature = "desktop")]
 const GEN7_SPRITES_BIN: &[u8] = include_bytes!("../../assets/gen7_sprites.bin");
+#[cfg(feature = "desktop")]
 const GEN8_SPRITES_BIN: &[u8] = include_bytes!("../../assets/gen8_sprites.bin");
+#[cfg(feature = "desktop")]
 const GEN9_SPRITES_BIN: &[u8] = include_bytes!("../../assets/gen9_sprites.bin");
+#[cfg(feature = "desktop")]
 const ITEMS_SPRITES_BIN: &[u8] = include_bytes!("../../assets/items_sprites.bin");
 
 pub fn gen_info(gen_num: u8) -> Option<&'static GenerationInfo> {
@@ -125,6 +135,7 @@ pub fn bundled_pokedex_json(gen_num: u8) -> Option<&'static str> {
     }
 }
 
+#[cfg(feature = "desktop")]
 pub fn bundled_sprites_bin(gen_num: u8) -> Option<&'static [u8]> {
     match gen_num {
         1 => Some(GEN1_SPRITES_BIN),
@@ -141,6 +152,7 @@ pub fn bundled_sprites_bin(gen_num: u8) -> Option<&'static [u8]> {
 }
 
 /// Returns the bundled offline `PKSP` sprite pack containing official PokéAPI PokéMart item sprites.
+#[cfg(feature = "desktop")]
 pub fn bundled_items_sprites_bin() -> &'static [u8] {
     ITEMS_SPRITES_BIN
 }

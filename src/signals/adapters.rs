@@ -122,10 +122,14 @@ pub fn count_gemini_json_str(raw: &str) -> (usize, usize) {
 
 fn log_roots_for_provider(provider: &str) -> Option<Vec<PathBuf>> {
     let home = dirs::home_dir()?;
+    log_roots_for_provider_in(&home, provider)
+}
+
+fn log_roots_for_provider_in(home: &Path, provider: &str) -> Option<Vec<PathBuf>> {
     let paths = match provider {
-        "claude" => vec![home.join(".claude").join("projects")],
+        "claude" | "claude_code" => vec![home.join(".claude").join("projects")],
         "codex" => vec![home.join(".codex").join("sessions")],
-        "agy" => vec![home.join(".gemini").join("antigravity").join("brain")],
+        "agy" | "antigravity" => vec![home.join(".gemini").join("antigravity").join("brain")],
         "gemini" => vec![home.join(".gemini").join("tmp")],
         _ => return None,
     };
@@ -152,16 +156,17 @@ pub fn parse_log_line_details(
     }
 
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
-        let parsed = match adapter_key {
-            "claude" => parse_claude_json(&map, provider_id, session_key.clone(), custom_ticket_pattern),
-            "codex" => parse_codex_json(&map, provider_id, session_key.clone(), custom_ticket_pattern),
-            "agy" => parse_agy_json(&map, provider_id, session_key.clone(), custom_ticket_pattern),
-            "gemini" => parse_gemini_jsonl(&map, provider_id, session_key.clone(), custom_ticket_pattern),
+        return match adapter_key {
+            "claude" => {
+                parse_claude_json(&map, provider_id, session_key, custom_ticket_pattern)
+            }
+            "codex" => parse_codex_json(&map, provider_id, session_key, custom_ticket_pattern),
+            "agy" => parse_agy_json(&map, provider_id, session_key, custom_ticket_pattern),
+            "gemini" => {
+                parse_gemini_jsonl(&map, provider_id, session_key, custom_ticket_pattern)
+            }
             _ => LogLineParsed::default(),
         };
-        if parsed.signal.is_some() || parsed.task_update.is_some() {
-            return parsed;
-        }
     }
 
     // Legacy substring fallback for minimal or partial synthetic lines
@@ -446,11 +451,14 @@ fn parse_codex_json(
             .get("output")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let nonzero_exit = effective_obj
+        let nonzero_exit = match effective_obj
             .get("exit_code")
+            .or_else(|| map.get("exit_code"))
             .and_then(Value::as_i64)
-            .is_some_and(|c| c != 0)
-            || has_nonzero_exit_in_text(output);
+        {
+            Some(code) => code != 0,
+            None => has_nonzero_exit_in_text(output),
+        };
         if nonzero_exit {
             return LogLineParsed {
                 signal: None,
@@ -676,11 +684,9 @@ fn parse_gemini_jsonl(
         return LogLineParsed::default();
     }
 
-    if let Some(tc_val) = map.get("toolCalls").or_else(|| map.get("functionCall")) {
-        let call = tc_val
-            .as_array()
-            .and_then(|arr| arr.last())
-            .unwrap_or(tc_val);
+    if let Some(call) = extract_gemini_tool_call(map.get("toolCalls"))
+        .or_else(|| extract_gemini_tool_call(map.get("functionCall")))
+    {
         let name = call.get("name").and_then(Value::as_str).unwrap_or("tool");
         let args = call.get("args").or_else(|| call.get("arguments"));
         let (action, tool_cwd) = classify_tool_call(name, args, None);
@@ -819,6 +825,14 @@ fn extract_text_from_value(val: Option<&Value>) -> Option<String> {
     }
 }
 
+fn extract_gemini_tool_call(val: Option<&Value>) -> Option<&Value> {
+    match val? {
+        Value::Array(arr) if !arr.is_empty() => arr.last(),
+        Value::Object(_) => val,
+        _ => None,
+    }
+}
+
 fn has_nonzero_exit_in_text(output: &str) -> bool {
     for needle in [
         "Process exited with code ",
@@ -826,20 +840,49 @@ fn has_nonzero_exit_in_text(output: &str) -> bool {
         "exit code ",
         "Exit code: ",
     ] {
-        if let Some(idx) = output.find(needle) {
-            let rest = &output[idx + needle.len()..];
-            let code_str: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_digit() || *c == '-')
-                .collect();
+        let mut cursor = output;
+        while let Some(idx) = cursor.find(needle) {
+            let rest = &cursor[idx + needle.len()..];
+            let mut chars = rest.chars().peekable();
+            let mut code_str = String::new();
+            if chars.peek() == Some(&'-') {
+                code_str.push('-');
+                chars.next();
+            }
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_digit() {
+                    code_str.push(c);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
             if let Ok(code) = code_str.parse::<i32>()
                 && code != 0
             {
                 return true;
             }
+            cursor = rest;
         }
     }
     false
+}
+
+fn is_executable_file(path: &Path, use_pathext: bool) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    if !use_pathext {
+        use std::os::unix::fs::PermissionsExt;
+        return meta.permissions().mode() & 0o111 != 0;
+    }
+    #[cfg(not(unix))]
+    let _ = use_pathext;
+    true
 }
 
 /// Checks if a binary name exists on the user's PATH (resolving Windows `PATHEXT` extensions
@@ -889,7 +932,7 @@ pub fn is_cli_available_with_env(
     };
 
     let candidate_exists = |base: &Path| -> bool {
-        if base.is_file() {
+        if is_executable_file(base, use_pathext) {
             return true;
         }
         if !use_pathext || base.extension().is_some() {
@@ -899,9 +942,15 @@ pub fn is_cli_available_with_env(
             return false;
         };
         pathext_list.iter().any(|ext| {
-            Path::new(&format!("{base_str}{ext}")).is_file()
-                || Path::new(&format!("{base_str}{}", ext.to_ascii_lowercase())).is_file()
-                || Path::new(&format!("{base_str}{}", ext.to_ascii_uppercase())).is_file()
+            is_executable_file(Path::new(&format!("{base_str}{ext}")), use_pathext)
+                || is_executable_file(
+                    Path::new(&format!("{base_str}{}", ext.to_ascii_lowercase())),
+                    use_pathext,
+                )
+                || is_executable_file(
+                    Path::new(&format!("{base_str}{}", ext.to_ascii_uppercase())),
+                    use_pathext,
+                )
         })
     };
 
@@ -910,12 +959,228 @@ pub fn is_cli_available_with_env(
     if has_path_sep || direct.is_absolute() {
         return candidate_exists(direct);
     }
-    if candidate_exists(direct) {
-        return true;
-    }
 
     let Some(path_var) = path_var else {
         return false;
     };
     std::env::split_paths(path_var).any(|dir| candidate_exists(&dir.join(trimmed)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn h13_valid_json_objects_never_fall_through_to_legacy_substring_classifier() {
+        // Claude tool_result mentioning `"tool_use"` and `"assistant"` must NOT award EXP.
+        let claude_tr = parse_log_line_details(
+            "claude",
+            "claude_code",
+            Some("s1".into()),
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"docs mention \"tool_use\" and \"type\":\"assistant\" \"stop_reason\""}]}}"#,
+            None,
+        );
+        assert!(claude_tr.signal.is_none());
+        assert!(claude_tr.task_update.is_none());
+
+        // Codex tool output mentioning `"task_complete"` and `"function_call"` must NOT award EXP.
+        let codex_out = parse_log_line_details(
+            "codex",
+            "codex",
+            Some("s2".into()),
+            r#"{"type":"function_call_output","exit_code":0,"output":"matched \"task_complete\" and \"function_call\""}"#,
+            None,
+        );
+        assert!(codex_out.signal.is_none());
+        assert!(codex_out.task_update.is_none());
+
+        // Antigravity GENERIC success record mentioning `"tool_calls"` / `"assistant"` must NOT award EXP.
+        let agy_out = parse_log_line_details(
+            "agy",
+            "antigravity",
+            Some("s3".into()),
+            r#"{"type":"GENERIC","exit_code":0,"content":"grep hit \"tool_calls\" and \"assistant\""}"#,
+            None,
+        );
+        assert!(agy_out.signal.is_none());
+        assert!(agy_out.task_update.is_none());
+
+        // Gemini metadata JSON mentioning `"model"` / `"toolCalls"` must NOT award EXP.
+        let gemini_meta = parse_log_line_details(
+            "gemini",
+            "gemini",
+            Some("s4".into()),
+            r#"{"type":"meta","note":"mentions \"model\" and \"toolCalls\""}"#,
+            None,
+        );
+        assert!(gemini_meta.signal.is_none());
+        assert!(gemini_meta.task_update.is_none());
+
+        // Malformed / non-JSON synthetic lines still fall back to legacy classifier.
+        let malformed = parse_log_line_details(
+            "claude",
+            "claude_code",
+            Some("s5".into()),
+            r#"{"type":"assistant","stop_reason":"end_turn""#,
+            None,
+        );
+        assert_eq!(
+            malformed.signal.map(|(k, _)| k),
+            Some(TaskSignalKind::AiTurn)
+        );
+    }
+
+    #[test]
+    fn h23_gemini_jsonl_ignores_empty_or_null_tool_calls_and_function_call() {
+        let empty_tc = parse_log_line_details(
+            "gemini",
+            "gemini",
+            Some("g1".into()),
+            r#"{"role":"model","content":"All set","toolCalls":[]}"#,
+            None,
+        );
+        assert_eq!(
+            empty_tc.signal.map(|(k, _)| k),
+            Some(TaskSignalKind::AiTurn)
+        );
+        assert_eq!(empty_tc.task_update.unwrap().phase, TaskPhase::Finished);
+
+        let null_fc = parse_log_line_details(
+            "gemini",
+            "gemini",
+            Some("g1".into()),
+            r#"{"type":"gemini","content":"Done","toolCalls":null,"functionCall":null}"#,
+            None,
+        );
+        assert_eq!(null_fc.signal.map(|(k, _)| k), Some(TaskSignalKind::AiTurn));
+
+        let empty_meta = parse_log_line_details(
+            "gemini",
+            "gemini",
+            Some("g1".into()),
+            r#"{"type":"meta","toolCalls":[],"functionCall":[]}"#,
+            None,
+        );
+        assert!(empty_meta.signal.is_none());
+        assert!(empty_meta.task_update.is_none());
+
+        // Empty toolCalls alongside valid functionCall still triggers ToolBurst.
+        let fallback_fc = parse_log_line_details(
+            "gemini",
+            "gemini",
+            Some("g1".into()),
+            r#"{"role":"model","toolCalls":[],"functionCall":{"name":"read_file","args":{"path":"/repo/main.rs"}}}"#,
+            None,
+        );
+        assert_eq!(
+            fallback_fc.signal.map(|(k, _)| k),
+            Some(TaskSignalKind::ToolBurst)
+        );
+    }
+
+    #[test]
+    fn m27_codex_exit_code_takes_precedence_and_text_scans_all_occurrences() {
+        // Explicit exit_code == 0 suppresses text fallback even if output says "exit code 1".
+        let ok_rec = parse_log_line_details(
+            "codex",
+            "codex",
+            Some("x1".into()),
+            r#"{"type":"function_call_output","exit_code":0,"output":"Process exited with code 1\nexit code 1"}"#,
+            None,
+        );
+        assert!(ok_rec.signal.is_none());
+        assert!(ok_rec.task_update.is_none());
+
+        // Explicit exit_code != 0 triggers HitSnag even if output says "exit code 0".
+        let err_rec = parse_log_line_details(
+            "codex",
+            "codex",
+            Some("x1".into()),
+            r#"{"type":"function_call_output","exit_code":2,"output":"exit code 0"}"#,
+            None,
+        );
+        assert_eq!(err_rec.task_update.unwrap().phase, TaskPhase::HitSnag);
+
+        // Missing exit_code scans ALL occurrences of each needle, not just the first.
+        let later_nonzero = parse_log_line_details(
+            "codex",
+            "codex",
+            Some("x1".into()),
+            r#"{"type":"function_call_output","output":"step 1: exit code 0\nstep 2: exit code 101"}"#,
+            None,
+        );
+        assert_eq!(later_nonzero.task_update.unwrap().phase, TaskPhase::HitSnag);
+
+        assert!(!has_nonzero_exit_in_text(
+            "Process exited with code 0\nexit code 0\nExit code: 0"
+        ));
+        assert!(has_nonzero_exit_in_text(
+            "Process exited with code 0\nProcess exited with code 1"
+        ));
+        assert!(has_nonzero_exit_in_text("exit code ok\nexit code -1"));
+    }
+
+    #[test]
+    fn m31_provider_root_aliases_and_cli_availability_checks() {
+        let home = Path::new("/fake/home");
+        assert_eq!(
+            log_roots_for_provider_in(home, "claude_code"),
+            log_roots_for_provider_in(home, "claude")
+        );
+        assert_eq!(
+            log_roots_for_provider_in(home, "antigravity"),
+            log_roots_for_provider_in(home, "agy")
+        );
+        assert!(log_roots_for_provider_in(home, "claude_code").is_some());
+        assert!(log_roots_for_provider_in(home, "antigravity").is_some());
+        assert!(log_roots_for_provider_in(home, "unknown").is_none());
+
+        // Bare command names must NOT resolve from CWD when absent from PATH.
+        // Cargo.toml exists in the repo CWD, so checking it with empty PATH must return false!
+        assert!(!is_cli_available_with_env("Cargo.toml", None, None, false));
+        assert!(!is_cli_available_with_env("Cargo.toml", None, None, true));
+
+        let tmp = TempDir::new().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let path_var = std::env::join_paths([&bin_dir]).unwrap();
+
+        let non_exec = bin_dir.join("non_exec_tool");
+        fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!is_cli_available_with_env(
+                "non_exec_tool",
+                Some(&path_var),
+                None,
+                false
+            ));
+            assert!(!is_cli_available_with_env(
+                non_exec.to_str().unwrap(),
+                None,
+                None,
+                false
+            ));
+
+            let exec_bin = bin_dir.join("exec_tool");
+            fs::write(&exec_bin, b"#!/bin/sh\n").unwrap();
+            fs::set_permissions(&exec_bin, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(is_cli_available_with_env(
+                "exec_tool",
+                Some(&path_var),
+                None,
+                false
+            ));
+            assert!(is_cli_available_with_env(
+                exec_bin.to_str().unwrap(),
+                None,
+                None,
+                false
+            ));
+        }
+    }
 }

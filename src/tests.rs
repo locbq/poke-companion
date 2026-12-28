@@ -22,11 +22,13 @@ use crate::signals::hooks::{
     has_marker, install_hooks_in, is_hook_installed_in, render_shell_init, uninstall_hooks_in,
 };
 use crate::signals::pty_detector::{PtyTurnDetector, count_visible_non_ansi_bytes};
+#[cfg(feature = "desktop")]
 use crate::sprites::{SpriteBank, decode_sprite_pack, encode_sprite_pack};
 use crate::ui::box_view::{BoxAction, BoxViewState};
 use crate::ui::card::render_trainer_card_ansi;
 use crate::ui::dex_view::DexViewState;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+#[cfg(feature = "desktop")]
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -75,6 +77,7 @@ fn gen1_pokedex_has_151_species_and_all_first_stage_starters() {
     }
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn gen1_sprites_pack_loads_all_302_full_native_pixel_assets() {
     let bank = SpriteBank::load(&[1]).unwrap();
@@ -107,13 +110,18 @@ fn all_9_generations_bundled_offline_special_exclusions_cross_gen_evos_and_balls
     let dex = Pokedex::load(&ALL_GENERATIONS).unwrap();
     assert_eq!(dex.count(), 1025);
 
+    #[cfg(feature = "desktop")]
     let bank = SpriteBank::load(&ALL_GENERATIONS).unwrap();
+    #[cfg(feature = "desktop")]
     assert_eq!(bank.count(), 2050); // 1,025 normal + 1,025 shiny
 
     // Spot-check Gen 6-9 sprites & Showdown slugs
     for pid in [656u16, 722, 810, 906, 1025] {
-        assert!(bank.has(pid, false), "missing normal sprite #{pid}");
-        assert!(bank.has(pid, true), "missing shiny sprite #{pid}");
+        #[cfg(feature = "desktop")]
+        {
+            assert!(bank.has(pid, false), "missing normal sprite #{pid}");
+            assert!(bank.has(pid, true), "missing shiny sprite #{pid}");
+        }
         let sp = dex.get(pid).unwrap();
         assert!(!sp.showdown_slug().is_empty());
     }
@@ -194,44 +202,47 @@ fn all_9_generations_bundled_offline_special_exclusions_cross_gen_evos_and_balls
     assert!(dex_toggle.disable_generation(2));
     assert!(!dex_toggle.is_species_enabled(197)); // Umbreon filtered out of active dex/wild
     assert_eq!(dex_toggle.get(197).unwrap().name, "Umbreon");
-    let mut bank_toggle = SpriteBank::load(&[1]).unwrap();
-    bank_toggle.sync_generations(&[1], &[197]).unwrap();
-    assert!(bank_toggle.has(197, false));
+    #[cfg(feature = "desktop")]
+    {
+        let mut bank_toggle = SpriteBank::load(&[1]).unwrap();
+        bank_toggle.sync_generations(&[1], &[197]).unwrap();
+        assert!(bank_toggle.has(197, false));
 
-    // Official PokéAPI item sprites bundled offline for all 12 PokéMart items (including authentic Ultra & Great Ball!)
-    for item in crate::game::shop::SHOP_CATALOG {
-        let sp = bank
-            .item_sprite(item.key)
-            .unwrap_or_else(|| panic!("missing official bundled item sprite for {}", item.key));
-        assert!(sp.width > 0 && sp.height > 0 && !sp.palette.is_empty());
+        // Official PokéAPI item sprites bundled offline for all 12 PokéMart items (including authentic Ultra & Great Ball!)
+        for item in crate::game::shop::SHOP_CATALOG {
+            let sp = bank
+                .item_sprite(item.key)
+                .unwrap_or_else(|| panic!("missing official bundled item sprite for {}", item.key));
+            assert!(sp.width > 0 && sp.height > 0 && !sp.palette.is_empty());
+        }
+        let poke = bank.pokeball_for("poke_ball");
+        let great = bank.pokeball_for("great_ball");
+        let ultra = bank.pokeball_for("ultra_ball");
+        assert_ne!(poke, great);
+        assert_ne!(poke, ultra);
+        assert_ne!(great, ultra);
+        assert!(
+            ultra
+                .palette
+                .iter()
+                .any(|&(r, g, b)| r > 180 && g > 140 && b < 110),
+            "Official Ultra Ball sprite must contain golden-yellow stripe pixels"
+        );
+        assert!(
+            great
+                .palette
+                .iter()
+                .any(|&(r, g, b)| r > 160 && g < 100 && b < 100),
+            "Official Great Ball sprite must contain red accent pixels"
+        );
+        assert!(
+            great
+                .palette
+                .iter()
+                .any(|&(r, _g, b)| b > 150 && r < 120),
+            "Official Great Ball sprite must contain blue dome pixels"
+        );
     }
-    let poke = bank.pokeball_for("poke_ball");
-    let great = bank.pokeball_for("great_ball");
-    let ultra = bank.pokeball_for("ultra_ball");
-    assert_ne!(poke, great);
-    assert_ne!(poke, ultra);
-    assert_ne!(great, ultra);
-    assert!(
-        ultra
-            .palette
-            .iter()
-            .any(|&(r, g, b)| r > 180 && g > 140 && b < 110),
-        "Official Ultra Ball sprite must contain golden-yellow stripe pixels"
-    );
-    assert!(
-        great
-            .palette
-            .iter()
-            .any(|&(r, g, b)| r > 160 && g < 100 && b < 100),
-        "Official Great Ball sprite must contain red accent pixels"
-    );
-    assert!(
-        great
-            .palette
-            .iter()
-            .any(|&(r, _g, b)| b > 150 && r < 120),
-        "Official Great Ball sprite must contain blue dome pixels"
-    );
 }
 
 #[test]
@@ -2224,7 +2235,13 @@ fn windows_pathext_cli_availability_resolution() {
     std::fs::write(bin_dir.join("claude.CMD"), b"@echo off\r\n").unwrap();
     std::fs::write(bin_dir.join("codex.exe"), b"MZ").unwrap();
     std::fs::write(bin_dir.join("gemini.bat"), b"@echo off\r\n").unwrap();
-    std::fs::write(bin_dir.join("plain_unix"), b"#!/bin/sh\n").unwrap();
+    let plain_unix = bin_dir.join("plain_unix");
+    std::fs::write(&plain_unix, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&plain_unix, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let path_var = std::env::join_paths([&bin_dir]).unwrap();
     let pathext = OsStr::new(".COM;.EXE;.BAT;.CMD");
@@ -2421,6 +2438,11 @@ fn launcher_responds_to_input_resize_external_updates_countdown_and_cli_recheck(
     let checks_before = ctrl.metrics.cli_checks;
     let fake_bin = tmp.path().join("my_claude_bin");
     std::fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     cfg.cli_bins
         .insert("claude".to_string(), fake_bin.display().to_string());
     let t4 = t3 + Duration::from_millis(100);
@@ -3196,6 +3218,7 @@ fn issue_6_animated_gif_pool_retry_corrupt_deletion_oversized_and_shutdown() {
         while !stop_srv.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
                     let mut req_buf = [0u8; 2048];
                     let n = stream.read(&mut req_buf).unwrap_or(0);
@@ -4715,6 +4738,449 @@ fn gui_control_show_pet_and_detached_autolaunch_dedup() {
     // 4. Backward-compatible ConnectionsConfig defaults auto_launch_on_ai_session = true
     let legacy_conn: ConnectionsConfig = toml::from_str("antigravity = true\n").unwrap();
     assert!(legacy_conn.auto_launch_on_ai_session);
+}
+
+#[test]
+fn wave1_m31_non_exec_and_cwd_shadow_checks() {
+    use crate::signals::adapters::is_cli_available_with_env;
+
+    let tmp = TempDir::new().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let non_exec = bin_dir.join("not_exec_cli");
+    std::fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
+    let path_var = std::env::join_paths([&bin_dir]).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            !is_cli_available_with_env("not_exec_cli", Some(&path_var), None, false),
+            "Unix PATH lookup must reject non-executable files"
+        );
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            is_cli_available_with_env("not_exec_cli", Some(&path_var), None, false),
+            "Unix PATH lookup must accept executable files"
+        );
+    }
+
+    // Bare filenames existing only in CWD (e.g. Cargo.toml) must never shadow PATH
+    assert!(
+        !is_cli_available_with_env("Cargo.toml", Some(&path_var), None, false),
+        "bare command names must not resolve from CWD when absent from PATH"
+    );
+}
+
+#[test]
+fn wave1_c1_h5_m33_unlinked_socket_drop_lease_and_atomic_config() {
+    use crate::pet::{GuiAcquireOutcome, GuiInstanceGuard, SessionLease, gui_instance_path};
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+
+    // C1 + M33: Acquire GUI guard, verify private permissions, unlink control socket, and ensure
+    // Drop completes promptly without deadlocking even when wakeup cannot reach the socket.
+    let guard = match GuiInstanceGuard::try_acquire(&paths).unwrap() {
+        GuiAcquireOutcome::Acquired(g) => g,
+        GuiAcquireOutcome::AlreadyRunning => panic!("expected fresh GUI lock"),
+    };
+    let inst_path = gui_instance_path(&paths);
+    assert!(inst_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&inst_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "gui-instance.json must have 0600 permissions");
+    }
+    for entry in std::fs::read_dir(&paths.runtime_dir).unwrap().flatten() {
+        if entry.path().extension().and_then(|e| e.to_str()) == Some("sock") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let drop_start = Instant::now();
+    drop(guard);
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(2),
+        "GuiInstanceGuard::drop must not deadlock when control socket is unlinked"
+    );
+    assert!(!inst_path.exists());
+
+    // H5: SessionLease creates lock file while alive and removes it cleanly on Drop
+    let lease = SessionLease::acquire(&paths).unwrap();
+    let sessions_dir = paths.runtime_dir.join("sessions");
+    let count_locks = || {
+        std::fs::read_dir(&sessions_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("lock"))
+            .count()
+    };
+    assert_eq!(count_locks(), 1);
+    drop(lease);
+    assert_eq!(count_locks(), 0);
+
+    // M33: AppConfig::save writes atomically and leaves no stray temp files
+    let mut cfg = AppConfig {
+        trainer_name: "Misty".to_string(),
+        ..AppConfig::default()
+    };
+    cfg.save(&paths).unwrap();
+    cfg.trainer_name = "Brock".to_string();
+    cfg.save(&paths).unwrap();
+    let reloaded = AppConfig::load_or_create(&paths).unwrap();
+    assert_eq!(reloaded.trainer_name, "Brock");
+    let cfg_entries: Vec<_> = std::fs::read_dir(&paths.config_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(cfg_entries, vec!["config.toml"]);
+}
+
+#[test]
+fn wave1_h3_h4_m19_m32_game_engine_bounds_streak_catch_exp_and_reset() {
+    use crate::game::evolution::PendingEvolution;
+    use crate::game::{TaskSignalKind, is_stale_action_error};
+    use crate::pet::{load_pinned_task, save_pinned_task};
+    use crate::signals::task_context::PinnedTask;
+    use crate::signals::{SignalEvent, SignalSource};
+    use chrono::{Duration as ChronoDuration, Local, Utc};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    let dex_gen1 = Pokedex::load(&[1]).unwrap();
+    let mut cfg = AppConfig::default();
+    let mut store = Store::open(&paths.db_file, "Red").unwrap();
+    GameEngine::choose_starter(&mut store, &dex_gen1, 4, None, 99999).unwrap();
+
+    // H3: buy_item rejects qty == 0 and qty > i32::MAX without mutating balance or inventory
+    let before = store.load_snapshot().unwrap();
+    assert!(GameEngine::buy_item(&mut store, "poke_ball", 0).is_err());
+    assert!(GameEngine::buy_item(&mut store, "poke_ball", i32::MAX as u32 + 1).is_err());
+    let after = store.load_snapshot().unwrap();
+    assert_eq!(after.profile.pokecoins, before.profile.pokecoins);
+    assert_eq!(after.item_qty("poke_ball"), before.item_qty("poke_ball"));
+
+    // H4: Backward clock / timezone travel (last_active_date > today) preserves daily streak
+    let future_date = (Local::now().date_naive() + ChronoDuration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    store
+        .transact(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('last_active_date', ?1)",
+                [&future_date],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('streak_days', '7')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let ev = SignalEvent {
+        kind: TaskSignalKind::AiTurn,
+        source: SignalSource::Log,
+        provider: "claude".to_string(),
+        summary: "Turn completed".to_string(),
+        event_key: Some("wave1-h4-streak-event".to_string()),
+        session_key: None,
+        task_update: None,
+    };
+    GameEngine::award_signal_event(&mut store, &dex_gen1, &cfg, &ev).unwrap();
+    let streak_snap = store.load_snapshot().unwrap();
+    assert_eq!(streak_snap.profile.streak_days, 7);
+    assert_eq!(
+        streak_snap.profile.last_active_date.as_deref(),
+        Some(future_date.as_str())
+    );
+
+    // M32 part 1: Catching a wild Pokemon adds catch bonus EXP (25 XP) to meta.total_exp_earned
+    let exp_before = streak_snap.profile.total_exp_earned;
+    let now_ts = Utc::now().to_rfc3339();
+    store
+        .transact(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO inventory (item_key, quantity) VALUES ('ultra_ball', 20)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO wild_encounter (id, encounter_id, species_id, level, is_shiny, spawned_at, source_reason)
+                 VALUES (1, 9001, 10, 3, 0, ?1, 'test')",
+                [&now_ts],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut caught_bonus = None;
+    for _ in 0..20 {
+        let out =
+            GameEngine::throw_ball_for_encounter(&mut store, &dex_gen1, "ultra_ball", Some(9001))
+                .unwrap();
+        if out.caught {
+            caught_bonus = Some(out.bonus_exp);
+            break;
+        }
+    }
+    let bonus = caught_bonus.expect("expected Caterpie catch within 20 Ultra Balls");
+    assert_eq!(bonus, 25);
+    assert_eq!(
+        store.load_snapshot().unwrap().profile.total_exp_earned,
+        exp_before + bonus
+    );
+
+    // M32 part 2: complete_evolution rejects evolving into a species whose generation is disabled
+    let golbat_id: i64 = store
+        .transact(|tx| {
+            tx.execute(
+                "INSERT INTO pokemon (species_id, nickname, level, exp, is_shiny, friendship, everstone, caught_at, caught_via)
+                 VALUES (42, NULL, 30, 27000, 0, 50, 0, ?1, 'test')",
+                [&now_ts],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap();
+    let blocked_evo = PendingEvolution {
+        pokemon_id: golbat_id,
+        from_species_id: 42,
+        to_species_id: 169, // Crobat (Gen 2) while only Gen 1 is enabled
+        consumed_item: None,
+    };
+    let evo_err = GameEngine::complete_evolution(&mut store, &dex_gen1, &blocked_evo).unwrap_err();
+    assert!(is_stale_action_error(&evo_err));
+    let golbat = store
+        .load_snapshot()
+        .unwrap()
+        .box_pokemon
+        .into_iter()
+        .find(|m| m.id == golbat_id)
+        .unwrap();
+    assert_eq!(golbat.species_id, 42);
+
+    // M19: Soft reset preserves pinned_task.json; full factory reset clears it
+    let pin = PinnedTask::from_input("PROJ-77 fix oauth", None, 1_000).unwrap();
+    save_pinned_task(&paths, &pin).unwrap();
+    assert!(load_pinned_task(&paths).is_some());
+    GameEngine::reset_save(&mut store, &paths, &mut cfg, false).unwrap();
+    assert!(
+        load_pinned_task(&paths).is_some(),
+        "soft reset must preserve pinned_task.json"
+    );
+    GameEngine::reset_save(&mut store, &paths, &mut cfg, true).unwrap();
+    assert!(
+        load_pinned_task(&paths).is_none(),
+        "full factory reset must remove pinned_task.json"
+    );
+}
+
+#[test]
+fn wave1_signals_h13_h16_h23_h24_m24_m25_m27_m29_end_to_end() {
+    use crate::game::TaskSignalKind;
+    use crate::signals::adapters::{count_gemini_json_str, parse_log_line_details};
+    use crate::signals::git_watcher::GitWatcherState;
+    use crate::signals::task_context::{
+        SessionTaskTracker, TaskPhase, TaskUpdate, extract_ticket, redact_secrets,
+    };
+    use std::time::{Duration, Instant};
+
+    // H13: Valid JSON objects with ignored types never fall through to legacy substring matching
+    let ignored_json = r#"{"type":"telemetry_heartbeat","msg":"assistant completed task"}"#;
+    assert!(
+        parse_log_line_details("claude", "claude", None, ignored_json, None)
+            .signal
+            .is_none()
+    );
+
+    // H16: Secret redaction across Auth headers, spaced KV, and URL credentials/query params
+    let secret_cases = [
+        (
+            "Authorization: Bearer eyJsecretToken999",
+            &["eyJsecretToken999"][..],
+            &["Bearer"][..],
+        ),
+        (
+            "Authorization: Basic dXNlcjpwYXNz",
+            &["dXNlcjpwYXNz"][..],
+            &["Basic"][..],
+        ),
+        ("api_key: sk_live_abc123", &["sk_live_abc123"][..], &[][..]),
+        ("password = hunter2", &["hunter2"][..], &[][..]),
+        (
+            "https://alice:s3cr3t@example.com/hook?token=tok123&api_key=k999&safe=ok",
+            &["s3cr3t", "tok123", "k999"][..],
+            &["https://alice:", "safe=ok"][..],
+        ),
+    ];
+    for (input, forbidden, kept) in secret_cases {
+        let out = redact_secrets(input);
+        for secret in forbidden {
+            assert!(
+                !out.contains(secret),
+                "secret '{secret}' leaked from '{input}' -> '{out}'"
+            );
+        }
+        for keep in kept {
+            assert!(
+                out.contains(keep),
+                "expected '{keep}' preserved in '{input}' -> '{out}'"
+            );
+        }
+    }
+
+    // H23: Empty/null Gemini toolCalls & functionCall do not emit ToolBurst (JSONL & whole-JSON)
+    for line in [
+        r#"{"type":"gemini","toolCalls":[]}"#,
+        r#"{"type":"gemini","toolCalls":null}"#,
+        r#"{"type":"gemini","functionCall":null}"#,
+    ] {
+        let parsed = parse_log_line_details("gemini", "gemini", None, line, None);
+        assert!(
+            parsed
+                .signal
+                .as_ref()
+                .is_none_or(|(k, _)| *k != TaskSignalKind::ToolBurst),
+            "empty/null tool field should not trigger ToolBurst: {line}"
+        );
+    }
+    let real_tool = parse_log_line_details(
+        "gemini",
+        "gemini",
+        None,
+        r#"{"type":"gemini","toolCalls":[{"name":"read_file"}]}"#,
+        None,
+    );
+    assert_eq!(
+        real_tool.signal.as_ref().map(|(k, _)| *k),
+        Some(TaskSignalKind::ToolBurst)
+    );
+    assert_eq!(
+        count_gemini_json_str(r#"{"messages":[{"type":"gemini","toolCalls":[],"functionCall":null}]}"#),
+        (1, 0)
+    );
+
+    // H24: Custom regex supports [\d]/[\w] inside character classes and group alternation backtrack
+    assert_eq!(
+        extract_ticket("working on ENGR-456 now", Some(r"(ENG|ENGR)-[\d]+")).as_deref(),
+        Some("ENGR-456")
+    );
+    assert_eq!(
+        extract_ticket("fix CORE-99 soon", Some(r"[\w]+-[\d]+")).as_deref(),
+        Some("CORE-99")
+    );
+
+    // M27: Codex explicit exit_code: 0 overrides stdout text; absent exit_code scans all matches
+    let codex_ok = r#"{"type":"function_call_output","exit_code":0,"output":"log says exit code 1 earlier"}"#;
+    let parsed_ok = parse_log_line_details("codex", "codex", None, codex_ok, None);
+    assert!(
+        parsed_ok
+            .task_update
+            .as_ref()
+            .is_none_or(|u| u.phase != TaskPhase::HitSnag)
+    );
+    let codex_fail =
+        r#"{"type":"function_call_output","output":"step1 exit code 0; step2 exit code 1"}"#;
+    let parsed_fail = parse_log_line_details("codex", "codex", None, codex_fail, None);
+    assert_eq!(
+        parsed_fail.task_update.as_ref().map(|u| u.phase),
+        Some(TaskPhase::HitSnag)
+    );
+
+    // M29: New topic on ticketless branch clears stale prompt_ticket and preserves Unicode Latin
+    let mut tracker = SessionTaskTracker::new(None);
+    let t0 = Instant::now();
+    let first = TaskUpdate {
+        provider: "claude".to_string(),
+        session_key: Some("s1".to_string()),
+        phase: TaskPhase::Starting,
+        ticket: Some("PROJ-101".to_string()),
+        topic: Some("old auth task".to_string()),
+        action: None,
+        snag: None,
+        commit_subject: None,
+        cwd_hint: None,
+    };
+    let (ctx1, _) = tracker.observe(&first, t0);
+    assert_eq!(ctx1.ticket.as_deref(), Some("PROJ-101"));
+
+    let unicode_topic = crate::signals::task_context::extract_topic("Sửa lỗi đăng nhập café", None);
+    assert!(
+        unicode_topic.as_deref().is_some_and(|s| s.contains("Sửa lỗi")),
+        "expected accented Unicode topic preserved, got {unicode_topic:?}"
+    );
+    let second = TaskUpdate {
+        provider: "claude".to_string(),
+        session_key: Some("s1".to_string()),
+        phase: TaskPhase::Starting,
+        ticket: None,
+        topic: unicode_topic,
+        action: None,
+        snag: None,
+        commit_subject: None,
+        cwd_hint: None,
+    };
+    let (ctx2, _) = tracker.observe(&second, t0 + Duration::from_secs(5));
+    assert_eq!(
+        ctx2.ticket, None,
+        "new topic without ticket must clear stale prompt_ticket on ticketless branch"
+    );
+    assert!(
+        ctx2.topic.as_deref().is_some_and(|s| s.contains("Sửa lỗi")),
+        "active topic should keep Unicode text"
+    );
+
+    // M24 + M25: Branch switches & resets suppress GitCommit; real commit redacts secrets
+    let mut gw = GitWatcherState::with_cooldown(
+        "claude".to_string(),
+        Some("sha_a".to_string()),
+        Some(String::new()),
+        t0,
+        Duration::from_secs(60),
+    )
+    .with_initial_ref(Some("refs/heads/main".to_string()));
+    // Branch switch to feature branch -> suppressed
+    assert!(
+        gw.observe_with_ref(
+            t0 + Duration::from_secs(2),
+            Some("refs/heads/feat".to_string()),
+            Some("sha_feat".to_string()),
+            vec!["sha_a".to_string()],
+            Some(String::new()),
+            || Some("switched branch".to_string()),
+        )
+        .is_none()
+    );
+    // Reset back to previously seen sha_a on same ref -> suppressed
+    assert!(
+        gw.observe_with_ref(
+            t0 + Duration::from_secs(3),
+            Some("refs/heads/feat".to_string()),
+            Some("sha_a".to_string()),
+            vec![],
+            Some(String::new()),
+            || Some("reset back".to_string()),
+        )
+        .is_none()
+    );
+    // Genuine new commit on same ref with secret in subject -> awarded & redacted
+    let commit_ev = gw
+        .observe_with_ref(
+            t0 + Duration::from_secs(4),
+            Some("refs/heads/feat".to_string()),
+            Some("sha_new".to_string()),
+            vec!["sha_a".to_string()],
+            Some(String::new()),
+            || Some("fix auth Authorization: Bearer tok_secret_999".to_string()),
+        )
+        .expect("genuine commit on same ref should emit GitCommit");
+    assert_eq!(commit_ev.kind, TaskSignalKind::GitCommit);
+    assert!(
+        !commit_ev.summary.contains("tok_secret_999"),
+        "commit summary leaked secret: {}",
+        commit_ev.summary
+    );
 }
 
 

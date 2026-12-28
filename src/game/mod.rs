@@ -286,7 +286,6 @@ impl GameEngine {
         let now_ms = crate::pet::now_ms();
         let pacing: PacingPreset = config.gameplay.pacing;
         let today = Local::now().date_naive();
-        let today_str = today.format("%Y-%m-%d").to_string();
         let mut rng = rand::thread_rng();
 
         store.transact_if_changed(|tx| {
@@ -382,11 +381,11 @@ impl GameEngine {
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(0);
 
-            let streak_advanced = match prev_date_str
+            let prev_date = prev_date_str
                 .as_deref()
-                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok())
-            {
-                Some(prev) if prev == today => false,
+                .and_then(|s| NaiveDate::parse_from_str(s, "%Y-%m-%d").ok());
+            let streak_advanced = match prev_date {
+                Some(prev) if prev >= today => false,
                 Some(prev) if (today - prev).num_days() == 1 => {
                     streak = streak.saturating_add(1);
                     true
@@ -396,11 +395,15 @@ impl GameEngine {
                     true
                 }
             };
+            let effective_last_active = prev_date
+                .map_or(today, |prev| prev.max(today))
+                .format("%Y-%m-%d")
+                .to_string();
 
             if streak > best {
                 best = streak;
             }
-            set_meta(tx, "last_active_date", &today_str)?;
+            set_meta(tx, "last_active_date", &effective_last_active)?;
             set_meta(tx, "streak_days", &streak.to_string())?;
             set_meta(tx, "best_streak", &best.to_string())?;
             out.streak_days = streak;
@@ -603,6 +606,12 @@ impl GameEngine {
         let to_sp = pokedex.get(evo.to_species_id).ok_or_else(|| {
             StaleActionError::new(format!("Unknown target species #{}", evo.to_species_id))
         })?;
+        if !pokedex.is_species_enabled(evo.to_species_id) {
+            bail!(StaleActionError::new(format!(
+                "{} (Gen {}) is currently disabled in your Pokedex settings.",
+                to_sp.name, to_sp.generation
+            )));
+        }
 
         store.transact_if_changed(|tx| {
             let Some(mon) = load_pokemon_by_id_tx(tx, evo.pokemon_id)? else {
@@ -873,6 +882,16 @@ impl GameEngine {
                         "UPDATE pokemon SET exp = ?1, level = ?2 WHERE id = ?3",
                         params![next_exp as i64, next_lvl as i64, partner.id],
                     )?;
+                    if outcome.bonus_exp > 0 {
+                        let cur_total_exp = get_meta(tx, "total_exp_earned")?
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or(0);
+                        set_meta(
+                            tx,
+                            "total_exp_earned",
+                            &cur_total_exp.saturating_add(outcome.bonus_exp).to_string(),
+                        )?;
+                    }
                     if next_lvl > partner.level {
                         let updated = CaughtPokemon {
                             level: next_lvl,
@@ -1023,9 +1042,18 @@ impl GameEngine {
     }
 
     pub fn buy_item(store: &mut Store, item_key: &str, qty: u32) -> Result<i64> {
+        if qty == 0 {
+            bail!("Purchase quantity must be at least 1");
+        }
+        let qty_i32 = i32::try_from(qty).map_err(|_| {
+            anyhow::anyhow!("Purchase quantity {qty} exceeds maximum allowed ({})", i32::MAX)
+        })?;
         let item = find_shop_item(item_key)
             .ok_or_else(|| anyhow::anyhow!("Unknown PokeMart item '{item_key}'"))?;
-        let cost = item.price * qty as i64;
+        let cost = item
+            .price
+            .checked_mul(i64::from(qty))
+            .ok_or_else(|| anyhow::anyhow!("Purchase cost overflow for {qty}x {}", item.name))?;
         store.transact(|tx| {
             let coins = get_meta(tx, "pokecoins")?
                 .and_then(|s| s.parse::<i64>().ok())
@@ -1040,7 +1068,7 @@ impl GameEngine {
             }
             let remaining = coins - cost;
             set_meta(tx, "pokecoins", &remaining.to_string())?;
-            add_inventory(tx, item_key, qty as i32)?;
+            add_inventory(tx, item_key, qty_i32)?;
             log_activity(
                 tx,
                 "mart",
@@ -1105,9 +1133,253 @@ impl GameEngine {
             config.save(paths)?;
             let pos_file = paths.runtime_dir.join("pet_pos.json");
             let _ = std::fs::remove_file(&pos_file);
+            let _ = crate::pet::clear_pinned_task(paths);
             crate::data::packs::clear_legacy_packs_dir(&paths.packs_dir);
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppPaths;
+    use crate::signals::task_context::PinnedTask;
+    use chrono::Duration as ChronoDuration;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    fn make_test_paths(root: &Path) -> AppPaths {
+        let paths = AppPaths {
+            config_dir: root.join("cfg"),
+            config_file: root.join("cfg").join("config.toml"),
+            data_dir: root.join("data"),
+            db_file: root.join("data").join("save.db"),
+            packs_dir: root.join("data").join("packs"),
+            runtime_dir: root.join("data").join("runtime"),
+        };
+        paths.ensure_dirs().unwrap();
+        paths
+    }
+
+    #[test]
+    fn h3_buy_item_rejects_zero_and_overflow_quantities() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = Store::open(&tmp.path().join("save.db"), "Ash").unwrap();
+
+        let rev_before = store.revision().unwrap();
+        let coins_before = store.load_snapshot().unwrap().profile.pokecoins;
+
+        assert!(GameEngine::buy_item(&mut store, "poke_ball", 0).is_err());
+        assert!(GameEngine::buy_item(&mut store, "poke_ball", (i32::MAX as u32) + 1).is_err());
+        assert!(GameEngine::buy_item(&mut store, "poke_ball", u32::MAX).is_err());
+
+        let snap_after_bad = store.load_snapshot().unwrap();
+        assert_eq!(store.revision().unwrap(), rev_before);
+        assert_eq!(snap_after_bad.profile.pokecoins, coins_before);
+        assert_eq!(snap_after_bad.item_qty("poke_ball"), 0);
+
+        // Normal purchase still works cleanly.
+        let rem = GameEngine::buy_item(&mut store, "poke_ball", 2).unwrap();
+        assert_eq!(rem, coins_before - 400);
+        let snap_ok = store.load_snapshot().unwrap();
+        assert_eq!(snap_ok.item_qty("poke_ball"), 2);
+        assert_eq!(snap_ok.profile.pokecoins, coins_before - 400);
+    }
+
+    #[test]
+    fn h4_award_signal_preserves_streak_when_last_active_date_is_ahead_of_today() {
+        let tmp = TempDir::new().unwrap();
+        let dex = Pokedex::load(&[1]).unwrap();
+        let cfg = AppConfig::default();
+        let mut store = Store::open(&tmp.path().join("save.db"), "Misty").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 99999).unwrap();
+
+        let today = Local::now().date_naive();
+        let future_date = (today + ChronoDuration::days(2))
+            .format("%Y-%m-%d")
+            .to_string();
+        store
+            .transact(|tx| {
+                set_meta(tx, "last_active_date", &future_date)?;
+                set_meta(tx, "streak_days", "14")?;
+                set_meta(tx, "best_streak", "14")?;
+                Ok(())
+            })
+            .unwrap();
+
+        let res = GameEngine::award_signal(
+            &mut store,
+            &dex,
+            &cfg,
+            "claude",
+            TaskSignalKind::AiTurn,
+            "Coding on a flight",
+        )
+        .unwrap();
+        assert_eq!(res.streak_days, 14);
+
+        let snap = store.load_snapshot().unwrap();
+        assert_eq!(snap.profile.streak_days, 14);
+        assert_eq!(snap.profile.best_streak, 14);
+        let stored_date = store
+            .transact(|tx| get_meta(tx, "last_active_date"))
+            .unwrap();
+        assert_eq!(
+            stored_date.as_deref(),
+            Some(future_date.as_str()),
+            "future last_active_date must be preserved via prev.max(today)"
+        );
+
+        // Consecutive next day (prev = yesterday) still increments streak normally.
+        let yesterday = (today - ChronoDuration::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        store
+            .transact(|tx| set_meta(tx, "last_active_date", &yesterday))
+            .unwrap();
+        let res_next = GameEngine::award_signal(
+            &mut store,
+            &dex,
+            &cfg,
+            "claude",
+            TaskSignalKind::AiTurn,
+            "Next day work",
+        )
+        .unwrap();
+        assert_eq!(res_next.streak_days, 15);
+        let stored_today = store
+            .transact(|tx| get_meta(tx, "last_active_date"))
+            .unwrap();
+        assert_eq!(
+            stored_today.as_deref(),
+            Some(today.format("%Y-%m-%d").to_string().as_str())
+        );
+
+        // Multi-day gap resets streak to 1.
+        let three_days_ago = (today - ChronoDuration::days(3))
+            .format("%Y-%m-%d")
+            .to_string();
+        store
+            .transact(|tx| set_meta(tx, "last_active_date", &three_days_ago))
+            .unwrap();
+        let res_gap = GameEngine::award_signal(
+            &mut store,
+            &dex,
+            &cfg,
+            "claude",
+            TaskSignalKind::AiTurn,
+            "Back after break",
+        )
+        .unwrap();
+        assert_eq!(res_gap.streak_days, 1);
+    }
+
+    #[test]
+    fn m32_catch_bonus_exp_updates_total_exp_earned_and_complete_evolution_blocks_disabled_gen() {
+        let tmp = TempDir::new().unwrap();
+        let dex_gen1 = Pokedex::load(&[1]).unwrap();
+        let dex_gen12 = Pokedex::load(&[1, 2]).unwrap();
+        let mut store = Store::open(&tmp.path().join("save.db"), "Red").unwrap();
+
+        // Pick Eevee (#133, Gen 1).
+        let eevee = GameEngine::choose_starter(&mut store, &dex_gen1, 133, None, 99999).unwrap();
+
+        // Part 1: Catching a wild Pokemon adds outcome.bonus_exp to meta.total_exp_earned.
+        store
+            .transact(|tx| {
+                add_inventory(tx, "ultra_ball", 25)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO wild_encounter (id, encounter_id, species_id, level, is_shiny, spawned_at, source_reason)
+                     VALUES (1, 10, 10, 3, 0, ?1, 'test')",
+                    params![now_iso()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let snap_before = store.load_snapshot().unwrap();
+        let total_exp_before = snap_before.profile.total_exp_earned;
+        let partner_exp_before = snap_before.active_partner.as_ref().unwrap().exp;
+
+        let mut caught_outcome = None;
+        for _ in 0..25 {
+            let outcome = GameEngine::throw_ball(&mut store, &dex_gen1, "ultra_ball").unwrap();
+            if outcome.caught {
+                caught_outcome = Some(outcome);
+                break;
+            }
+        }
+        let outcome = caught_outcome.expect("Caterpie with Ultra Ball should be caught");
+        assert!(outcome.bonus_exp > 0);
+
+        let snap_after_catch = store.load_snapshot().unwrap();
+        assert_eq!(
+            snap_after_catch.active_partner.as_ref().unwrap().exp,
+            partner_exp_before + outcome.bonus_exp
+        );
+        assert_eq!(
+            snap_after_catch.profile.total_exp_earned,
+            total_exp_before + outcome.bonus_exp
+        );
+
+        // Part 2: complete_evolution must reject target species whose generation is disabled.
+        // Eevee (#133) -> Espeon (#196, Gen 2) via sun_stone.
+        store
+            .transact(|tx| {
+                add_inventory(tx, "sun_stone", 1)?;
+                Ok(())
+            })
+            .unwrap();
+        let rev_before_evo = store.revision().unwrap();
+        let coins_before_evo = store.load_snapshot().unwrap().profile.pokecoins;
+        let espeon_evo = PendingEvolution {
+            pokemon_id: eevee.id,
+            from_species_id: 133,
+            to_species_id: 196,
+            consumed_item: Some("sun_stone".to_string()),
+        };
+
+        let err = GameEngine::complete_evolution(&mut store, &dex_gen1, &espeon_evo).unwrap_err();
+        assert!(
+            is_stale_action_error(&err),
+            "disabled-gen evolution should return StaleActionError, got: {err}"
+        );
+        let snap_unchanged = store.load_snapshot().unwrap();
+        assert_eq!(store.revision().unwrap(), rev_before_evo);
+        assert_eq!(snap_unchanged.profile.pokecoins, coins_before_evo);
+        assert_eq!(snap_unchanged.item_qty("sun_stone"), 1);
+        assert_eq!(snap_unchanged.active_partner.as_ref().unwrap().species_id, 133);
+
+        // Once Gen 2 is enabled, the exact same evolution succeeds.
+        let evolved_name = GameEngine::complete_evolution(&mut store, &dex_gen12, &espeon_evo).unwrap();
+        assert_eq!(evolved_name, "Espeon");
+        let snap_evolved = store.load_snapshot().unwrap();
+        assert_eq!(snap_evolved.active_partner.as_ref().unwrap().species_id, 196);
+        assert_eq!(snap_evolved.item_qty("sun_stone"), 0);
+    }
+
+    #[test]
+    fn m19_full_factory_reset_clears_pinned_task_while_soft_reset_preserves_it() {
+        let tmp = TempDir::new().unwrap();
+        let paths = make_test_paths(tmp.path());
+        let dex = Pokedex::load(&[1]).unwrap();
+        let mut cfg = AppConfig::default();
+        let mut store = Store::open(&paths.db_file, "Red").unwrap();
+
+        GameEngine::choose_starter(&mut store, &dex, 1, None, 99999).unwrap();
+        let pinned = PinnedTask::from_input("PROJ-42 Fix auth flow", None, 1000).unwrap();
+        crate::pet::save_pinned_task(&paths, &pinned).unwrap();
+        assert!(crate::pet::load_pinned_task(&paths).is_some());
+
+        // Soft reset preserves pinned task.
+        GameEngine::reset_save(&mut store, &paths, &mut cfg, false).unwrap();
+        assert!(crate::pet::load_pinned_task(&paths).is_some());
+
+        // Full factory reset clears pinned_task.json.
+        GameEngine::reset_save(&mut store, &paths, &mut cfg, true).unwrap();
+        assert!(crate::pet::load_pinned_task(&paths).is_none());
+        assert!(!crate::pet::pinned_task_path(&paths).exists());
     }
 }

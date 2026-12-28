@@ -11,11 +11,11 @@ use std::path::Path;
 )]
 pub struct Cli {
     /// Open the clean text-only terminal dashboard instead of the native GUI
-    #[arg(long, global = true)]
+    #[arg(long)]
     pub cli: bool,
 
     /// Force the in-terminal text-only split-pane TUI HUD instead of the floating desktop pet
-    #[arg(long, global = true)]
+    #[arg(long)]
     pub tui: bool,
 
     #[command(subcommand)]
@@ -87,26 +87,31 @@ impl Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Launch Claude Code wrapped with Pokemon EXP tracking
+    #[command(disable_help_flag = true)]
     Claude {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// Launch Codex CLI wrapped with Pokemon EXP tracking
+    #[command(disable_help_flag = true)]
     Codex {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// Launch Antigravity CLI (agy) wrapped with Pokemon EXP tracking
+    #[command(disable_help_flag = true)]
     Agy {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// Launch Gemini CLI wrapped with Pokemon EXP tracking
+    #[command(disable_help_flag = true)]
     Gemini {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
     /// Wrap any arbitrary interactive command with universal PTY + Git EXP tracking
+    #[command(disable_help_flag = true)]
     Run {
         /// Command binary to execute
         cmd: String,
@@ -116,7 +121,7 @@ pub enum Command {
     /// Launch or stop the native floating desktop Pokemon pet & Menu Bar/Tray GUI
     Pet {
         /// Close the running floating desktop pet
-        #[arg(long)]
+        #[arg(long, conflicts_with = "hub")]
         stop: bool,
         /// Open and focus the Trainer Hub window (launches GUI if not running)
         #[arg(long)]
@@ -135,6 +140,9 @@ pub enum Command {
         /// Skip the interactive confirmation prompt
         #[arg(short, long)]
         yes: bool,
+        /// Open the terminal starter picker immediately after resetting
+        #[arg(long)]
+        cli: bool,
     },
     /// Open your PC Box (clean text view) to switch active partner, nickname, or evolve
     Box,
@@ -163,7 +171,7 @@ pub enum Command {
         #[arg(long)]
         clear: bool,
         /// Ticket number and/or short task description to pin (omit to inspect current pin)
-        #[arg(trailing_var_arg = true)]
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         text: Vec<String>,
     },
     /// Install, inspect, or remove unified AI integrations (auto-launch hooks + /pokecompanion skill/plugin)
@@ -256,4 +264,139 @@ pub enum PacksAction {
     },
     /// Enable all 9 bundled offline generations (#0001-#1025)
     EnableAll,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn wrapped_cli_subcommands_pass_through_help_and_poke_flags() {
+        let claude_help = Cli::try_parse_sanitized(["poke", "claude", "--help"]).unwrap();
+        assert!(!claude_help.cli);
+        assert!(!claude_help.tui);
+        assert!(matches!(
+            claude_help.command,
+            Some(Command::Claude { ref args }) if args == &["--help"]
+        ));
+
+        let claude_short_help = Cli::try_parse_sanitized(["poke", "claude", "-h"]).unwrap();
+        assert!(matches!(
+            claude_short_help.command,
+            Some(Command::Claude { ref args }) if args == &["-h"]
+        ));
+
+        let claude_cli_flag = Cli::try_parse_sanitized(["poke", "claude", "--cli"]).unwrap();
+        assert!(!claude_cli_flag.cli);
+        assert!(matches!(
+            claude_cli_flag.command,
+            Some(Command::Claude { ref args }) if args == &["--cli"]
+        ));
+
+        let claude_tui_flag = Cli::try_parse_sanitized(["poke", "claude", "--tui"]).unwrap();
+        assert!(!claude_tui_flag.tui);
+        assert!(matches!(
+            claude_tui_flag.command,
+            Some(Command::Claude { ref args }) if args == &["--tui"]
+        ));
+
+        let tui_before_claude =
+            Cli::try_parse_sanitized(["poke", "--tui", "claude", "--help"]).unwrap();
+        assert!(tui_before_claude.tui);
+        assert!(matches!(
+            tui_before_claude.command,
+            Some(Command::Claude { ref args }) if args == &["--help"]
+        ));
+
+        let codex_help = Cli::try_parse_sanitized(["poke", "codex", "--help"]).unwrap();
+        assert!(matches!(
+            codex_help.command,
+            Some(Command::Codex { ref args }) if args == &["--help"]
+        ));
+
+        let agy_help = Cli::try_parse_sanitized(["poke", "agy", "--help"]).unwrap();
+        assert!(matches!(
+            agy_help.command,
+            Some(Command::Agy { ref args }) if args == &["--help"]
+        ));
+
+        let gemini_help = Cli::try_parse_sanitized(["poke", "gemini", "--help"]).unwrap();
+        assert!(matches!(
+            gemini_help.command,
+            Some(Command::Gemini { ref args }) if args == &["--help"]
+        ));
+
+        let run_help =
+            Cli::try_parse_sanitized(["poke", "run", "git", "--help", "--cli", "--tui"]).unwrap();
+        assert!(!run_help.cli);
+        assert!(!run_help.tui);
+        assert!(matches!(
+            run_help.command,
+            Some(Command::Run { ref cmd, ref args })
+                if cmd == "git" && args == &["--help", "--cli", "--tui"]
+        ));
+    }
+
+    #[test]
+    fn top_level_help_still_displays_poke_help() {
+        let err = Cli::try_parse_sanitized(["poke", "--help"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+        let rendered = err.to_string();
+        assert!(rendered.contains("Usage: poke"));
+    }
+
+    #[test]
+    fn reset_accepts_cli_flag_before_or_after_subcommand() {
+        let before = Cli::try_parse_sanitized(["poke", "--cli", "reset", "--all"]).unwrap();
+        assert!(before.cli);
+        assert!(matches!(
+            before.command,
+            Some(Command::Reset {
+                all: true,
+                yes: false,
+                cli: false
+            })
+        ));
+
+        let after = Cli::try_parse_sanitized(["poke", "reset", "--all", "--cli"]).unwrap();
+        assert!(!after.cli);
+        assert!(matches!(
+            after.command,
+            Some(Command::Reset {
+                all: true,
+                yes: false,
+                cli: true
+            })
+        ));
+    }
+
+    #[test]
+    fn task_allows_leading_hyphen_values_while_preserving_clear() {
+        let hyphen = Cli::try_parse_sanitized(["poke", "task", "-v", "fix"]).unwrap();
+        assert!(matches!(
+            hyphen.command,
+            Some(Command::Task { clear: false, ref text }) if text == &["-v", "fix"]
+        ));
+
+        let clear = Cli::try_parse_sanitized(["poke", "task", "--clear"]).unwrap();
+        assert!(matches!(
+            clear.command,
+            Some(Command::Task { clear: true, ref text }) if text.is_empty()
+        ));
+    }
+
+    #[test]
+    fn pet_stop_and_hub_conflict() {
+        let err = Cli::try_parse_sanitized(["poke", "pet", "--stop", "--hub"]).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn bare_poke_tui_parses_without_subcommand() {
+        let parsed = Cli::try_parse_sanitized(["poke", "--tui"]).unwrap();
+        assert!(parsed.tui);
+        assert!(!parsed.cli);
+        assert!(parsed.command.is_none());
+    }
 }
