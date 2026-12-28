@@ -1,4 +1,5 @@
 use crate::config::AppPaths;
+use crate::data::species::PokemonType;
 use crate::pet;
 use crate::sprites::{SpriteAsset, SpriteBank};
 use anyhow::{Result, bail};
@@ -1249,6 +1250,7 @@ pub struct TextureBank {
     static_cache: BoundedTextureCache<SpriteKey, TextureHandle>,
     silhouette_cache: BoundedTextureCache<(u16, [u8; 4]), TextureHandle>,
     ball_cache: HashMap<String, TextureHandle>,
+    type_badge_cache: HashMap<PokemonType, TextureHandle>,
     anim_cache: AnimatedTextureCache<TextureHandle>,
     pool: Option<AnimatedGifPool>,
     species_slugs: Arc<HashMap<u16, String>>,
@@ -1263,6 +1265,7 @@ impl Default for TextureBank {
             static_cache: BoundedTextureCache::new(DEFAULT_STATIC_CACHE_MAX_ENTRIES),
             silhouette_cache: BoundedTextureCache::new(DEFAULT_SILHOUETTE_CACHE_MAX_ENTRIES),
             ball_cache: HashMap::new(),
+            type_badge_cache: HashMap::new(),
             anim_cache: AnimatedTextureCache::new(
                 DEFAULT_ANIM_GPU_BUDGET_BYTES,
                 DEFAULT_UPLOAD_FRAMES_PER_TICK,
@@ -1370,6 +1373,7 @@ impl TextureBank {
         self.static_cache.clear();
         self.silhouette_cache.clear();
         self.ball_cache.clear();
+        self.type_badge_cache.clear();
         self.pack_epoch = self.pack_epoch.wrapping_add(1);
         if self.pack_epoch == 0 {
             self.pack_epoch = 1;
@@ -1512,6 +1516,32 @@ impl TextureBank {
         );
         self.ball_cache.insert(ball_key.to_string(), handle.clone());
         handle
+    }
+
+    /// Returns the smooth anti-aliased official Gen IX Scarlet & Violet type badge texture.
+    pub fn get_type_badge(
+        &mut self,
+        ctx: &egui::Context,
+        ty: PokemonType,
+    ) -> Option<TextureHandle> {
+        if let Some(tex) = self.type_badge_cache.get(&ty) {
+            return Some(tex.clone());
+        }
+        let (w, h, rgba) = crate::sprites::decode_type_badge_rgba(ty).ok()?;
+        let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+        let opts = TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+            ..Default::default()
+        };
+        let handle = ctx.load_texture(
+            format!("poke_type_badge_{}", ty.label().to_ascii_lowercase()),
+            img,
+            opts,
+        );
+        self.type_badge_cache.insert(ty, handle.clone());
+        Some(handle)
     }
 }
 

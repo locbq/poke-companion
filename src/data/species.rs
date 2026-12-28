@@ -26,6 +26,27 @@ pub enum PokemonType {
 }
 
 impl PokemonType {
+    pub const ALL: [Self; 18] = [
+        Self::Normal,
+        Self::Fire,
+        Self::Water,
+        Self::Electric,
+        Self::Grass,
+        Self::Ice,
+        Self::Fighting,
+        Self::Poison,
+        Self::Ground,
+        Self::Flying,
+        Self::Psychic,
+        Self::Bug,
+        Self::Rock,
+        Self::Ghost,
+        Self::Dragon,
+        Self::Dark,
+        Self::Steel,
+        Self::Fairy,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Normal => "NORMAL",

@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 
 use crate::data::packs;
+use crate::data::species::PokemonType;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpriteAsset {
@@ -229,6 +230,20 @@ impl SpriteBank {
             .filter_map(|g| g.as_ref().map(HashMap::len))
             .sum()
     }
+}
+
+/// Decodes the bundled offline official Gen IX Scarlet & Violet type badge PNG into full RGBA8
+/// pixels, preserving smooth anti-aliased edges for HiDPI rendering.
+pub fn decode_type_badge_rgba(ty: PokemonType) -> Result<(u32, u32, Vec<u8>)> {
+    let png_bytes = packs::bundled_type_badge_png(ty);
+    let img = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
+        .with_context(|| format!("Failed to decode official type badge PNG for {}", ty.label()))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        bail!("Official type badge PNG for {} has zero dimensions", ty.label());
+    }
+    Ok((w, h, rgba.into_raw()))
 }
 
 pub fn decode_sprite_pack(

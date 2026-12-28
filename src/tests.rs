@@ -245,6 +245,80 @@ fn all_9_generations_bundled_offline_special_exclusions_cross_gen_evos_and_balls
     }
 }
 
+#[cfg(feature = "desktop")]
+#[test]
+fn bundled_official_type_badge_pngs_cover_all_18_types() {
+    use crate::data::packs::bundled_type_badge_png;
+    use crate::data::species::PokemonType;
+    use crate::sprites::decode_type_badge_rgba;
+    use std::collections::HashSet;
+
+    let mut unique_payloads = HashSet::new();
+    for ty in PokemonType::ALL {
+        let png = bundled_type_badge_png(ty);
+        assert!(
+            png.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "Bundled badge for {} must be a valid PNG",
+            ty.label()
+        );
+        assert!(
+            unique_payloads.insert(png),
+            "Duplicate type badge PNG payload detected for {}",
+            ty.label()
+        );
+
+        let (w, h, rgba) = decode_type_badge_rgba(ty)
+            .unwrap_or_else(|e| panic!("Failed to decode {} badge: {e}", ty.label()));
+        assert_eq!((w, h), (200, 40), "Official Scarlet & Violet badge should be 200x40");
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+
+        // Rounded transparent pill corners + opaque pill interior must both be preserved.
+        let top_left_alpha = rgba[3];
+        assert_eq!(
+            top_left_alpha,
+            0,
+            "Top-left corner of {} pill should remain transparent",
+            ty.label()
+        );
+        let center_idx = (((h / 2) * w + (w / 2)) * 4) as usize;
+        assert_eq!(
+            rgba[center_idx + 3],
+            255,
+            "Center pixel of {} pill should be fully opaque",
+            ty.label()
+        );
+    }
+    assert_eq!(unique_payloads.len(), 18);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn texture_bank_loads_and_sizes_official_type_badges() {
+    use crate::data::species::PokemonType;
+    use crate::gui::pet_viewport::type_badge_size;
+    use crate::gui::textures::TextureBank;
+
+    let ctx = eframe::egui::Context::default();
+    let mut bank = TextureBank::default();
+
+    for ty in PokemonType::ALL {
+        let tex = bank
+            .get_type_badge(&ctx, ty)
+            .unwrap_or_else(|| panic!("Missing GPU texture for {}", ty.label()));
+        assert_eq!(tex.size(), [200, 40]);
+
+        // Cached repeat lookup returns the exact same texture ID.
+        let cached = bank.get_type_badge(&ctx, ty).unwrap();
+        assert_eq!(cached.id(), tex.id());
+
+        // Hover Card compact size (16px tall -> 80x16) and Hub/Ceremony detail size (20px -> 100x20).
+        let compact = type_badge_size(Some(&tex), 16.0);
+        assert_eq!((compact.x, compact.y), (80.0, 16.0));
+        let detail = type_badge_size(Some(&tex), 20.0);
+        assert_eq!((detail.x, detail.y), (100.0, 20.0));
+    }
+}
+
 #[test]
 fn starter_shiny_default_odds_and_existing_config_preservation() {
     let tmp = TempDir::new().unwrap();

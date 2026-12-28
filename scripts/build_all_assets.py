@@ -3,6 +3,8 @@
 Builds all 9 offline Pokémon generation assets (#0001-#1025) for Poke Companion:
   - assets/gen{1..9}_pokedex.json  (compact canonical metadata, slugs, types, catch rates, cross-gen evolutions)
   - assets/gen{1..9}_sprites.bin   (compact PKSP v1 zlib-compressed 2D pixel art for 1,025 normal + 1,025 shiny)
+  - assets/items_sprites.bin       (official PokéAPI PokéMart item sprites)
+  - assets/types/<type>.png        (official Gen IX Scarlet & Violet type badge PNGs for all 18 types)
 
 Sprite sources:
   - Gen 1-5 (#0001-#0649): Official PokeAPI 2D pixel sprites
@@ -84,6 +86,28 @@ SHOP_ITEM_SPRITES = [
     (10, "prism_stone", "shiny-stone"),
     (11, "link_cable", "linking-cord"),
     (12, "everstone", "everstone"),
+]
+
+# Official PokéAPI Gen IX (Scarlet & Violet) type badge PNGs (pokeapi_type_id, canonical_key)
+POKEMON_TYPE_BADGES = [
+    (1, "normal"),
+    (2, "fighting"),
+    (3, "flying"),
+    (4, "poison"),
+    (5, "ground"),
+    (6, "rock"),
+    (7, "bug"),
+    (8, "ghost"),
+    (9, "steel"),
+    (10, "fire"),
+    (11, "water"),
+    (12, "grass"),
+    (13, "electric"),
+    (14, "psychic"),
+    (15, "ice"),
+    (16, "dragon"),
+    (17, "dark"),
+    (18, "fairy"),
 ]
 
 # Explicit branched & special cross-gen evolution overrides so EVERY branch is cleanly reachable
@@ -686,10 +710,56 @@ def build_items_sprites_bin(cache_dir: Path) -> int:
     return packed_sz
 
 
+def fetch_one_type_badge(type_id: int, type_key: str, cache_dir: Path):
+    urls = [
+        f"https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/types/generation-ix/scarlet-violet/{type_id}.png",
+        f"https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/types/generation-ix/scarlet-violet/{type_id}.png",
+    ]
+    for url in urls:
+        raw = curl_cached(url, cache_dir, ext=".png", allow_404=True)
+        if raw and raw.startswith(b"\x89PNG\r\n\x1a\n") and len(raw) >= 24:
+            w, h = struct.unpack(">II", raw[16:24])
+            if w > 0 and h > 0:
+                return type_id, type_key, w, h, raw
+    raise RuntimeError(
+        f"Failed to fetch official Scarlet & Violet type badge for {type_key} (type_id={type_id})"
+    )
+
+
+def build_type_badges_pngs(cache_dir: Path) -> int:
+    print(f"==> Fetching {len(POKEMON_TYPE_BADGES)} official Gen IX Scarlet & Violet type badge PNGs...")
+    types_dir = ASSETS_DIR / "types"
+    types_dir.mkdir(parents=True, exist_ok=True)
+    entries = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        futs = [
+            pool.submit(fetch_one_type_badge, tid, key, cache_dir)
+            for tid, key in POKEMON_TYPE_BADGES
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            entries.append(fut.result())
+    entries.sort(key=lambda r: r[0])
+    assert len(entries) == len(POKEMON_TYPE_BADGES)
+
+    total_bytes = 0
+    dims = set()
+    for _tid, key, w, h, raw in entries:
+        out_path = types_dir / f"{key}.png"
+        out_path.write_bytes(raw)
+        total_bytes += len(raw)
+        dims.add((w, h))
+    print(
+        f"  wrote assets/types/*.png ({len(entries):2d} badges, dims={sorted(dims)}, "
+        f"total={total_bytes/1024:.1f} KB)"
+    )
+    return total_bytes
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--skip-sprites", action="store_true")
     parser.add_argument("--items-only", action="store_true")
+    parser.add_argument("--types-only", action="store_true")
     parser.add_argument("--cache-dir", default=str(Path.home() / ".cache" / "poke_all_assets_cache"))
     parser.add_argument("--workers", type=int, default=16)
     args = parser.parse_args()
@@ -702,6 +772,9 @@ def main():
 
     if args.items_only:
         build_items_sprites_bin(cache_dir)
+        return
+    if args.types_only:
+        build_type_badges_pngs(cache_dir)
         return
 
     print("==> Phase 1: Fetching PokeAPI metadata for #0001-#1025...")
@@ -879,14 +952,16 @@ def main():
         )
 
     items_bin_bytes = build_items_sprites_bin(cache_dir)
+    types_png_bytes = build_type_badges_pngs(cache_dir)
     print(
         f"Total sprites PKSP: raw={total_raw_bytes/1024/1024:.2f} MB, "
-        f"packed={total_bin_bytes/1024:.1f} KB ({total_bin_bytes/1024/1024:.2f} MB) + items={items_bin_bytes/1024:.1f} KB"
+        f"packed={total_bin_bytes/1024:.1f} KB ({total_bin_bytes/1024/1024:.2f} MB) "
+        f"+ items={items_bin_bytes/1024:.1f} KB + types={types_png_bytes/1024:.1f} KB"
     )
     print(
-        f"GRAND TOTAL bundled assets (JSON + PKSP): "
-        f"{(total_json_bytes + total_bin_bytes)/1024:.1f} KB "
-        f"({(total_json_bytes + total_bin_bytes)/1024/1024:.2f} MB)"
+        f"GRAND TOTAL bundled assets (JSON + PKSP + types): "
+        f"{(total_json_bytes + total_bin_bytes + items_bin_bytes + types_png_bytes)/1024:.1f} KB "
+        f"({(total_json_bytes + total_bin_bytes + items_bin_bytes + types_png_bytes)/1024/1024:.2f} MB)"
     )
 
 

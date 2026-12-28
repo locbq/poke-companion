@@ -3,6 +3,7 @@ use crate::data::Pokedex;
 use crate::data::species::PokemonType;
 use crate::game::evolution::PendingEvolution;
 use crate::gui::macos_overlay::{ensure_overlay_transparency, screen_bounds_for_point};
+use crate::gui::pet_viewport::type_badge_size;
 use crate::gui::textures::{TextureBank, fit_sprite_size};
 use crate::sprites::SpriteBank;
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, StrokeKind, Vec2};
@@ -332,32 +333,72 @@ impl EvolutionCeremony {
                         );
 
                         if is_reveal {
-                            // Draw colored Type pills + +125 PokeCoins
+                            // Draw official Gen IX Type badges + +125 PokeCoins
                             let pill_y = rect.bottom() - 68.0;
-                            let total_w = self.to_types.len() as f32 * 76.0 + 90.0;
+                            let badge_h = 20.0;
+                            let badge_gap = 8.0;
+                            let reward_gap = 12.0;
+                            let reward_w = 50.0;
+
+                            let resolved: Vec<(PokemonType, Option<egui::TextureHandle>, Vec2)> =
+                                self.to_types
+                                    .iter()
+                                    .map(|&ty| {
+                                        let tex = textures.get_type_badge(ctx, ty);
+                                        let sz = if tex.is_some() {
+                                            type_badge_size(tex.as_ref(), badge_h)
+                                        } else {
+                                            Vec2::new(68.0, badge_h)
+                                        };
+                                        (ty, tex, sz)
+                                    })
+                                    .collect();
+
+                            let badges_w: f32 = resolved.iter().map(|(_, _, sz)| sz.x).sum::<f32>()
+                                + badge_gap * (resolved.len().saturating_sub(1) as f32);
+                            let total_w = if resolved.is_empty() {
+                                reward_w
+                            } else {
+                                badges_w + reward_gap + reward_w
+                            };
                             let mut cur_x = rect.center().x - total_w * 0.5;
-                            for ty in &self.to_types {
-                                let (r, g, b) = ty.rgb();
-                                let pill_rect = Rect::from_min_size(
-                                    Pos2::new(cur_x, pill_y - 10.0),
-                                    Vec2::new(68.0, 20.0),
+                            for (idx, (ty, tex, sz)) in resolved.into_iter().enumerate() {
+                                if idx > 0 {
+                                    cur_x += badge_gap;
+                                }
+                                let badge_rect = Rect::from_min_size(
+                                    Pos2::new(cur_x, pill_y - sz.y * 0.5),
+                                    sz,
                                 );
-                                painter.rect_filled(
-                                    pill_rect,
-                                    CornerRadius::same(10),
-                                    Color32::from_rgb(r, g, b),
-                                );
-                                painter.text(
-                                    pill_rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    ty.label(),
-                                    FontId::proportional(10.5),
-                                    Color32::from_rgb(18, 20, 28),
-                                );
-                                cur_x += 74.0;
+                                if let Some(t) = tex {
+                                    painter.image(
+                                        t.id(),
+                                        badge_rect,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        Color32::WHITE,
+                                    );
+                                } else {
+                                    let (r, g, b) = ty.rgb();
+                                    painter.rect_filled(
+                                        badge_rect,
+                                        CornerRadius::same(10),
+                                        Color32::from_rgb(r, g, b),
+                                    );
+                                    painter.text(
+                                        badge_rect.center(),
+                                        Align2::CENTER_CENTER,
+                                        ty.label(),
+                                        FontId::proportional(10.5),
+                                        Color32::from_rgb(18, 20, 28),
+                                    );
+                                }
+                                cur_x += sz.x;
+                            }
+                            if !self.to_types.is_empty() {
+                                cur_x += reward_gap;
                             }
                             painter.text(
-                                Pos2::new(cur_x + 42.0, pill_y),
+                                Pos2::new(cur_x + reward_w * 0.5, pill_y),
                                 Align2::CENTER_CENTER,
                                 "+125P",
                                 FontId::proportional(13.0),

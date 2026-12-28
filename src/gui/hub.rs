@@ -7,7 +7,9 @@ use crate::game::evolution::all_ready_evolutions;
 use crate::game::shop::{SHOP_CATALOG, format_coins, format_price};
 use crate::game::{exp_progress_in_level, streak_multiplier};
 use crate::gui::GuiAction;
-use crate::gui::pet_viewport::{draw_evolve_button, draw_status_dot, draw_type_pill};
+use crate::gui::pet_viewport::{
+    draw_centered_type_badges, draw_evolve_button, draw_status_dot,
+};
 use crate::gui::textures::{TextureBank, fit_sprite_size};
 use crate::signals::connectors::{ConnectorStatus, app_display_name};
 use crate::signals::task_context::{ActiveTaskDisplay, PinnedTask};
@@ -733,13 +735,7 @@ fn render_starter_tab(
                                         .color(Color32::from_rgb(255, 214, 74)),
                                 );
                                 ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    let pills_w = sp.types.len() as f32 * 56.0;
-                                    ui.add_space(((ui.available_width() - pills_w) * 0.5).max(0.0));
-                                    for ty in &sp.types {
-                                        draw_type_pill(ui, *ty);
-                                    }
-                                });
+                                draw_centered_type_badges(ctx, ui, textures, &sp.types, 20.0, 8.0);
                                 ui.add_space(12.0);
                                 let tex = textures.get_animated_or_static(
                                     ctx,
@@ -1022,15 +1018,14 @@ fn render_box_tab(
                                     );
                                     ui.add_space(6.0);
                                     if let Some(species) = sp {
-                                        ui.horizontal(|ui| {
-                                            let pills_w = species.types.len() as f32 * 56.0;
-                                            ui.add_space(
-                                                ((ui.available_width() - pills_w) * 0.5).max(0.0),
-                                            );
-                                            for ty in &species.types {
-                                                draw_type_pill(ui, *ty);
-                                            }
-                                        });
+                                        draw_centered_type_badges(
+                                            ctx,
+                                            ui,
+                                            textures,
+                                            &species.types,
+                                            20.0,
+                                            8.0,
+                                        );
                                     }
                                     ui.add_space(10.0);
                                     let tex = textures.get_animated_or_static(
@@ -1346,15 +1341,14 @@ fn render_pokedex_tab(
                                 ui.add_space(10.0);
 
                                 if seen {
-                                    ui.horizontal(|ui| {
-                                        let pills_w = sp.types.len() as f32 * 56.0;
-                                        ui.add_space(
-                                            ((ui.available_width() - pills_w) * 0.5).max(0.0),
-                                        );
-                                        for ty in &sp.types {
-                                            draw_type_pill(ui, *ty);
-                                        }
-                                    });
+                                    draw_centered_type_badges(
+                                        ctx,
+                                        ui,
+                                        textures,
+                                        &sp.types,
+                                        20.0,
+                                        8.0,
+                                    );
                                     ui.add_space(10.0);
                                     ui.add(
                                         egui::Label::new(

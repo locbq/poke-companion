@@ -1179,7 +1179,7 @@ pub fn render_hover_card(
     let has_wild = rctx.snapshot.wild_encounter.is_some();
     let has_task = rctx.active_task.is_some();
 
-    let card_w = 298.0;
+    let card_w = 356.0;
     let card_h = 166.0
         + if has_task { 22.0 } else { 0.0 }
         + if !ready_evos.is_empty() {
@@ -1278,14 +1278,16 @@ pub fn render_hover_card(
                             });
                         });
 
-                        // Type badges + vector Mood dot + Connected App tag
+                        // Official Gen IX Type badges + vector Mood dot + Connected App tag
                         ui.add_space(3.0);
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             if let Some(species) = sp {
                                 for ty in &species.types {
-                                    draw_type_pill(ui, *ty);
+                                    draw_type_badge(ctx, ui, textures, *ty, 16.0);
                                 }
                             }
+                            ui.add_space(2.0);
                             let mood_col = match rctx.mood {
                                 CompanionMood::Idle => Color32::from_rgb(104, 224, 146),
                                 CompanionMood::Thinking => Color32::from_rgb(72, 224, 242),
@@ -1642,6 +1644,75 @@ pub fn draw_status_dot(ui: &mut egui::Ui, color: Color32, filled: bool) {
     } else {
         ui.painter().circle_stroke(center, 3.2, Stroke::new(1.3_f32, color));
     }
+}
+
+pub const TYPE_BADGE_ASPECT: f32 = 5.0;
+
+pub fn type_badge_size(tex: Option<&egui::TextureHandle>, height: f32) -> Vec2 {
+    let aspect = tex
+        .map(|t| {
+            let sz = t.size_vec2();
+            if sz.y > 0.0 { sz.x / sz.y } else { TYPE_BADGE_ASPECT }
+        })
+        .unwrap_or(TYPE_BADGE_ASPECT);
+    Vec2::new((height * aspect).round().max(1.0), height)
+}
+
+/// Renders the official bundled Gen IX Scarlet & Violet type badge PNG at `height` logical px,
+/// falling back to a colored text pill if decoding ever fails.
+pub fn draw_type_badge(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    textures: &mut TextureBank,
+    ty: PokemonType,
+    height: f32,
+) {
+    if let Some(tex) = textures.get_type_badge(ctx, ty) {
+        let sz = type_badge_size(Some(&tex), height);
+        ui.image(egui::load::SizedTexture::new(tex.id(), sz));
+    } else {
+        draw_type_pill(ui, ty);
+    }
+}
+
+/// Renders a horizontally centered row of official Pokémon type badges inside detail panes.
+pub fn draw_centered_type_badges(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    textures: &mut TextureBank,
+    types: &[PokemonType],
+    height: f32,
+    gap: f32,
+) {
+    if types.is_empty() {
+        return;
+    }
+    let resolved: Vec<(PokemonType, Option<egui::TextureHandle>, Vec2)> = types
+        .iter()
+        .map(|&ty| {
+            let tex = textures.get_type_badge(ctx, ty);
+            let sz = type_badge_size(tex.as_ref(), height);
+            (ty, tex, sz)
+        })
+        .collect();
+    let total_w: f32 = resolved.iter().map(|(_, _, sz)| sz.x).sum::<f32>()
+        + gap * (resolved.len().saturating_sub(1) as f32);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let pad = ((ui.available_width() - total_w) * 0.5).max(0.0);
+        ui.add_space(pad);
+        for (idx, (ty, tex, sz)) in resolved.into_iter().enumerate() {
+            if idx > 0 {
+                ui.add_space(gap);
+            }
+            if let Some(t) = tex {
+                ui.image(egui::load::SizedTexture::new(t.id(), sz));
+            } else {
+                draw_type_pill(ui, ty);
+            }
+        }
+    });
 }
 
 pub fn draw_type_pill(ui: &mut egui::Ui, ty: PokemonType) {

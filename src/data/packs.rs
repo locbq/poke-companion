@@ -1,3 +1,5 @@
+#[cfg(feature = "desktop")]
+use crate::data::species::PokemonType;
 use std::fs;
 use std::path::Path;
 
@@ -109,6 +111,43 @@ const GEN9_SPRITES_BIN: &[u8] = include_bytes!("../../assets/gen9_sprites.bin");
 #[cfg(feature = "desktop")]
 const ITEMS_SPRITES_BIN: &[u8] = include_bytes!("../../assets/items_sprites.bin");
 
+#[cfg(feature = "desktop")]
+const TYPE_NORMAL_PNG: &[u8] = include_bytes!("../../assets/types/normal.png");
+#[cfg(feature = "desktop")]
+const TYPE_FIRE_PNG: &[u8] = include_bytes!("../../assets/types/fire.png");
+#[cfg(feature = "desktop")]
+const TYPE_WATER_PNG: &[u8] = include_bytes!("../../assets/types/water.png");
+#[cfg(feature = "desktop")]
+const TYPE_ELECTRIC_PNG: &[u8] = include_bytes!("../../assets/types/electric.png");
+#[cfg(feature = "desktop")]
+const TYPE_GRASS_PNG: &[u8] = include_bytes!("../../assets/types/grass.png");
+#[cfg(feature = "desktop")]
+const TYPE_ICE_PNG: &[u8] = include_bytes!("../../assets/types/ice.png");
+#[cfg(feature = "desktop")]
+const TYPE_FIGHTING_PNG: &[u8] = include_bytes!("../../assets/types/fighting.png");
+#[cfg(feature = "desktop")]
+const TYPE_POISON_PNG: &[u8] = include_bytes!("../../assets/types/poison.png");
+#[cfg(feature = "desktop")]
+const TYPE_GROUND_PNG: &[u8] = include_bytes!("../../assets/types/ground.png");
+#[cfg(feature = "desktop")]
+const TYPE_FLYING_PNG: &[u8] = include_bytes!("../../assets/types/flying.png");
+#[cfg(feature = "desktop")]
+const TYPE_PSYCHIC_PNG: &[u8] = include_bytes!("../../assets/types/psychic.png");
+#[cfg(feature = "desktop")]
+const TYPE_BUG_PNG: &[u8] = include_bytes!("../../assets/types/bug.png");
+#[cfg(feature = "desktop")]
+const TYPE_ROCK_PNG: &[u8] = include_bytes!("../../assets/types/rock.png");
+#[cfg(feature = "desktop")]
+const TYPE_GHOST_PNG: &[u8] = include_bytes!("../../assets/types/ghost.png");
+#[cfg(feature = "desktop")]
+const TYPE_DRAGON_PNG: &[u8] = include_bytes!("../../assets/types/dragon.png");
+#[cfg(feature = "desktop")]
+const TYPE_DARK_PNG: &[u8] = include_bytes!("../../assets/types/dark.png");
+#[cfg(feature = "desktop")]
+const TYPE_STEEL_PNG: &[u8] = include_bytes!("../../assets/types/steel.png");
+#[cfg(feature = "desktop")]
+const TYPE_FAIRY_PNG: &[u8] = include_bytes!("../../assets/types/fairy.png");
+
 pub fn gen_info(gen_num: u8) -> Option<&'static GenerationInfo> {
     GENERATIONS.iter().find(|g| g.gen_num == gen_num)
 }
@@ -155,6 +194,31 @@ pub fn bundled_sprites_bin(gen_num: u8) -> Option<&'static [u8]> {
 #[cfg(feature = "desktop")]
 pub fn bundled_items_sprites_bin() -> &'static [u8] {
     ITEMS_SPRITES_BIN
+}
+
+/// Returns the bundled offline official Gen IX Scarlet & Violet PNG bytes for a Pokémon type badge.
+#[cfg(feature = "desktop")]
+pub fn bundled_type_badge_png(ty: PokemonType) -> &'static [u8] {
+    match ty {
+        PokemonType::Normal => TYPE_NORMAL_PNG,
+        PokemonType::Fire => TYPE_FIRE_PNG,
+        PokemonType::Water => TYPE_WATER_PNG,
+        PokemonType::Electric => TYPE_ELECTRIC_PNG,
+        PokemonType::Grass => TYPE_GRASS_PNG,
+        PokemonType::Ice => TYPE_ICE_PNG,
+        PokemonType::Fighting => TYPE_FIGHTING_PNG,
+        PokemonType::Poison => TYPE_POISON_PNG,
+        PokemonType::Ground => TYPE_GROUND_PNG,
+        PokemonType::Flying => TYPE_FLYING_PNG,
+        PokemonType::Psychic => TYPE_PSYCHIC_PNG,
+        PokemonType::Bug => TYPE_BUG_PNG,
+        PokemonType::Rock => TYPE_ROCK_PNG,
+        PokemonType::Ghost => TYPE_GHOST_PNG,
+        PokemonType::Dragon => TYPE_DRAGON_PNG,
+        PokemonType::Dark => TYPE_DARK_PNG,
+        PokemonType::Steel => TYPE_STEEL_PNG,
+        PokemonType::Fairy => TYPE_FAIRY_PNG,
+    }
 }
 
 /// Sanitizes an enabled-generations slice into sorted, unique generation numbers in `1..=9`.
