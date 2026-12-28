@@ -3888,6 +3888,7 @@ fn issue_6_event_driven_repaint_schedule_hidden_static_animated_and_deadlines() 
     assert_eq!(compute_next_repaint_delay(&roam_in), Duration::from_millis(33));
 }
 
+#[cfg(feature = "desktop")]
 #[test]
 fn multi_tick_gif_upload_completes_without_requeue_livelock() {
     use crate::gui::textures::{
