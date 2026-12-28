@@ -127,3 +127,10 @@ This release brings new improvements and refinements to **Poke Companion v0.3.0*
 
 ### 🔧 Improvements & Bug Fixes
 - Prevent multi-tick animated GIF upload requeue livelock.
+
+## [v0.3.1] — 2026-12-28
+
+This release brings new improvements and refinements to **Poke Companion v0.3.1**.
+
+### 🔧 Improvements & Bug Fixes
+- Gate desktop-only gif upload test behind desktop feature.
