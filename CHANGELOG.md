@@ -134,3 +134,10 @@ This release brings new improvements and refinements to **Poke Companion v0.3.1*
 
 ### 🔧 Improvements & Bug Fixes
 - Gate desktop-only gif upload test behind desktop feature.
+
+## [v0.4.0] — 2026-12-28
+
+This release brings new improvements and refinements to **Poke Companion v0.4.0**.
+
+### ✨ New Features
+- Bundle all 9 Pokemon generations offline, official item sprites, and 4-line speech bubbles.
