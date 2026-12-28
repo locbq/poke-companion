@@ -99,6 +99,7 @@ pub fn render_trainer_hub_viewport(
     pinned_task: Option<&PinnedTask>,
     connector_statuses: &[ConnectorStatus],
     pack_download: Option<&PackDownloadProgress>,
+    startup_enabled: bool,
     elapsed_ms: u64,
 ) -> Vec<GuiAction> {
     let mut actions = Vec::new();
@@ -276,6 +277,7 @@ pub fn render_trainer_hub_viewport(
                         config,
                         paths,
                         pack_download,
+                        startup_enabled,
                         &mut actions,
                     ),
                 });
@@ -1399,30 +1401,62 @@ fn render_connections_tab(
 
                                     if let Some(hook_prov) = st.hook_provider {
                                         ui.add_space(6.0);
-                                        ui.horizontal(|ui| {
-                                            if st.hook_installed {
+                                        ui.horizontal_wrapped(|ui| {
+                                            if st.hook_installed && st.skill_installed {
                                                 draw_status_dot(
                                                     ui,
                                                     Color32::from_rgb(104, 224, 146),
                                                     true,
                                                 );
                                                 ui.label(
-                                                    RichText::new("Global Hook: Installed")
+                                                    RichText::new("Integration: Hook + /pokecompanion")
                                                         .size(11.5)
                                                         .color(Color32::from_rgb(104, 224, 146)),
                                                 );
-                                                if ui.small_button("Uninstall Hook").clicked() {
+                                                if ui
+                                                    .small_button("Uninstall Integration")
+                                                    .clicked()
+                                                {
+                                                    actions.push(GuiAction::UninstallHook(
+                                                        hook_prov.to_string(),
+                                                    ));
+                                                }
+                                            } else if st.hook_installed || st.skill_installed {
+                                                draw_status_dot(
+                                                    ui,
+                                                    Color32::from_rgb(255, 206, 86),
+                                                    true,
+                                                );
+                                                ui.label(
+                                                    RichText::new(if st.hook_installed {
+                                                        "Integration: Hook only"
+                                                    } else {
+                                                        "Integration: /pokecompanion only"
+                                                    })
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(255, 206, 86)),
+                                                );
+                                                if ui.small_button("Install Full").clicked() {
+                                                    actions.push(GuiAction::InstallHook(
+                                                        hook_prov.to_string(),
+                                                    ));
+                                                }
+                                                if ui.small_button("Uninstall").clicked() {
                                                     actions.push(GuiAction::UninstallHook(
                                                         hook_prov.to_string(),
                                                     ));
                                                 }
                                             } else {
                                                 ui.label(
-                                                    RichText::new("Global Hook: Optional")
-                                                        .size(11.5)
-                                                        .color(Color32::from_rgb(144, 158, 186)),
+                                                    RichText::new(
+                                                        "Integration: Optional (Auto-launch + /pokecompanion)",
+                                                    )
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(144, 158, 186)),
                                                 );
-                                                if ui.small_button("1-Click Install Hook").clicked()
+                                                if ui
+                                                    .small_button("1-Click Install Integration")
+                                                    .clicked()
                                                 {
                                                     actions.push(GuiAction::InstallHook(
                                                         hook_prov.to_string(),
@@ -1456,6 +1490,17 @@ fn render_connections_tab(
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
                         ui.set_width(full_card_w);
+                        let mut auto_launch = config.connections.auto_launch_on_ai_session;
+                        if ui
+                            .checkbox(
+                                &mut auto_launch,
+                                "Auto-launch Floating Pet when a hooked AI session starts (fallback if closed)",
+                            )
+                            .changed()
+                        {
+                            actions.push(GuiAction::ToggleAutoLaunchOnAiSession(auto_launch));
+                        }
+                        ui.add_space(4.0);
                         let mut fb = config.connections.desktop_presence_fallback;
                         if ui
                             .checkbox(
@@ -1536,6 +1581,7 @@ fn render_connections_tab(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_settings_tab(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
@@ -1543,6 +1589,7 @@ fn render_settings_tab(
     config: &AppConfig,
     paths: &AppPaths,
     pack_download: Option<&PackDownloadProgress>,
+    startup_enabled: bool,
     actions: &mut Vec<GuiAction>,
 ) {
     egui::ScrollArea::vertical()
@@ -1616,10 +1663,27 @@ fn render_settings_tab(
                             if ui.checkbox(&mut sfx, "8-bit Audio Chimes").changed() {
                                 actions.push(GuiAction::ToggleAudio);
                             }
+                            let mut vol_pct = (config.audio.volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+                            let slider_resp = ui.add(
+                                egui::Slider::new(&mut vol_pct, 0..=100)
+                                    .text("Volume")
+                                    .suffix("%"),
+                            );
+                            let persist = slider_resp.drag_stopped()
+                                || (slider_resp.changed() && !slider_resp.dragged());
+                            if slider_resp.changed() || persist {
+                                actions.push(GuiAction::SetAudioVolume {
+                                    volume: (vol_pct as f32) / 100.0,
+                                    persist,
+                                });
+                            }
                             if ui.small_button("Test Chime").clicked() {
                                 actions.push(GuiAction::TestChime);
                             }
-                            ui.add_space(16.0);
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
                             let mut speech = config.hud.pet_speech;
                             if ui
                                 .checkbox(&mut speech, "Pet Speech Bubbles")
@@ -1642,6 +1706,20 @@ fn render_settings_tab(
                                 .changed()
                             {
                                 actions.push(GuiAction::ToggleGentleRoam);
+                            }
+                        });
+
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let mut launch_at_login = startup_enabled;
+                            if ui
+                                .checkbox(
+                                    &mut launch_at_login,
+                                    "Launch at Computer Startup (starts floating pet quietly at login)",
+                                )
+                                .changed()
+                            {
+                                actions.push(GuiAction::ToggleLaunchAtStartup(launch_at_login));
                             }
                         });
 

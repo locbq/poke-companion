@@ -56,14 +56,24 @@ Connect to desktop AI apps and terminal CLIs without changing your workflow—to
 
 | App | Platforms | How Poke Companion Connects |
 | --- | --- | --- |
-| **Antigravity** (App, IDE & `agy` CLI) | macOS, Windows | Local transcript watcher + active app presence |
-| **OpenAI Codex** (Desktop App & CLI) | macOS, Windows | Local session JSONL watcher + optional 1-click hook |
+| **Antigravity** (App, IDE & `agy` CLI) | macOS, Windows | Local transcript watcher + 1-click plugin (`SessionStart` auto-launch + `/pokecompanion`) |
+| **OpenAI Codex** (Desktop App & CLI) | macOS, Windows | Local session JSONL watcher + 1-click integration (`notify` auto-launch + `/pokecompanion`) |
 | **ChatGPT Desktop** | macOS, Windows | Local app activity + safe foreground presence |
-| **Claude Code** (CLI & IDE) | macOS, Windows | Local project JSONL watcher + optional 1-click hook |
+| **Claude Code** (CLI & IDE) | macOS, Windows | Local project JSONL watcher + 1-click integration (`SessionStart` auto-launch + `/pokecompanion`) |
 | **Claude Desktop** | macOS, Windows | Local log activity + safe foreground presence |
-| **Gemini CLI** | macOS, Windows | Local chat JSON watcher + optional 1-click hook |
+| **Gemini CLI** | macOS, Windows | Local chat JSON watcher + 1-click integration (`SessionStart` auto-launch + `/pokecompanion`) |
 
-*(Optional Global Hooks always save a `.poke.bak` backup of your existing config and can be installed or removed with one click.)*
+*(Optional Integrations always save a `.poke.bak` backup of your existing config and can be installed or removed with one click via **Trainer Hub → Connections** or `poke integrations install`.)*
+
+### <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/poke-flute.png" width="22" align="absmiddle" alt="Poké Flute" /> Auto-Launch & `/pokecompanion` Chat Skill / Plugin
+- **Launch at Computer Startup (Opt-In):** Toggle **Launch at Computer Startup** in **Trainer Hub → Settings** or run `poke startup enable` (`poke startup disable` / `poke startup status`). Uses zero-privilege, user-level login items (**macOS** `~/Library/LaunchAgents/com.pokecli.companion.plist`, **Windows** `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, **Linux** `~/.config/autostart/poke-companion.desktop`) and starts quietly as the floating pet + Menu Bar/Tray icon without popping open the Trainer Hub. Quitting manually keeps the pet closed until next login or relaunch.
+- **AI Session Auto-Launch Fallback:** Installing an integration registers lightweight `SessionStart` hooks for **Antigravity**, **Claude Code**, and **Gemini CLI** (plus a per-session-deduplicated `notify` hook for **Codex**). If the pet was closed earlier, starting a new AI session quietly relaunches it in the background without stealing focus or blocking your agent loop—toggleable anytime via **Auto-launch Floating Pet when a hooked AI session starts** in **Trainer Hub → Connections** (`connections.auto_launch_on_ai_session` in `config.toml`).
+- **Control Your Partner From Chat (`/pokecompanion`):** Installing an integration also installs the native **Antigravity plugin** (`~/.gemini/config/plugins/poke-companion/`) and the **`/pokecompanion` skill/command** for **Claude Code**, **Codex**, and **Gemini CLI** (source bundle also available in [`integrations/`](integrations/)):
+  - `/pokecompanion` — launch or reveal the floating pet without opening the Trainer Hub
+  - `/pokecompanion hub` — open and focus the Trainer Hub window
+  - `/pokecompanion stop` — gracefully close the floating pet
+  - `/pokecompanion status` — print active partner, level, streak, and PokéCoins
+  - `/pokecompanion task <text>` / `/pokecompanion task clear` — pin or clear a ticket/task for task-aware speech bubbles
 
 ### <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/fire-stone.png" width="22" align="absmiddle" alt="Fire Stone" /> Legends-Style Manual Evolutions & Center Ceremony
 - **Never interrupts your work:** Level-up evolutions never auto-trigger. When a level threshold is met—or when a matching Evolution Stone or Link Cable is in your Bag—a glowing clickable **Evolve** pill with an upward arrow appears above your floating pet (cleanly suppressed if holding an <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/everstone.png" width="18" align="absmiddle" alt="Everstone" /> **Everstone**).
@@ -137,15 +147,23 @@ open dist/PokeCompanion.app
 ### For Non-Developers (Zero Terminal)
 1. **Launch:** Open **Poke Companion** from Applications / Spotlight (macOS) or Start Menu (Windows).
 2. **Pick Your Starter:** On first launch, the **Trainer Hub** opens to the **Starter Picker**—search any first-stage Pokémon, enter an optional nickname, and click **Choose as Partner!**
-3. **Connect Your AI Apps:** Open the **Connections** tab to see which desktop AI apps (Antigravity, ChatGPT Desktop, Claude Desktop, Codex, etc.) were detected and toggle any you want tracked.
+3. **Connect Your AI Apps & Startup:** Open **Connections** to toggle detected AI apps and click **1-Click Install Integration** for auto-launch + `/pokecompanion` chat commands. Optionally enable **Launch at Computer Startup** in **Settings**.
 4. **Use Your AI Apps Normally:** Close the Trainer Hub window (`X`)—your Pokémon stays floating on screen and in the Menu Bar / System Tray. Hover for stats, click to pet, drag across monitors, catch wild encounters when they appear, and click the glowing **Evolve** pill when ready!
 
 ### For Developers (CLI Wrapper & Live Sync)
 All CLI sessions run at **100% full native terminal width & scrollback** (transparent pass-through PTY) while syncing EXP, Git commits, wild encounters, and live mood (`Coding...` / `Happy!`) to your floating desktop pet via SQLite WAL:
 
 ```bash
-# Launch the native GUI directly
+# Launch or reveal the floating desktop pet in the background (returns prompt immediately)
+poke pet
+
+# Open the Trainer Hub directly, or launch the GUI in the foreground
+poke pet --hub
 poke
+
+# Optional: auto-launch at computer login & install AI integrations (hooks + /pokecompanion)
+poke startup enable
+poke integrations install
 
 # Wrap your favorite AI CLI (or any shell/tool) at full native terminal width
 poke claude --resume
@@ -170,17 +188,20 @@ eval "$(poke init zsh)"    # supports zsh, bash, fish
 
 | Command | Description |
 | --- | --- |
-| `poke` | Launch the native GUI (Floating Pet + Menu Bar/Tray + Trainer Hub) |
+| `poke` | Launch the native GUI in the foreground (Floating Pet + Menu Bar/Tray + Trainer Hub) |
 | `poke --cli` | Open the clean text-only terminal dashboard |
 | `poke claude \| codex \| agy \| gemini [args...]` | Wrap the AI CLI with PTY + Git + native log EXP tracking |
 | `poke run <cmd> [args...]` | Wrap any arbitrary terminal command or shell |
-| `poke pet` / `poke pet --stop` | Launch or cleanly stop the floating desktop pet |
+| `poke pet` / `poke pet --hub` / `poke pet --stop` | Launch/reveal the floating pet in the background, open Trainer Hub, or cleanly stop the GUI |
+| `poke startup status \| enable \| disable` | Manage Launch at Computer Startup (macOS LaunchAgent / Windows Run / Linux autostart) |
+| `poke integrations status \| install \| uninstall [provider]` | Manage 1-click AI integrations (auto-launch hooks + `/pokecompanion` skill/plugin) for `agy`, `claude`, `codex`, `gemini` |
+| `poke task [text...] \| --clear` | Pin, inspect, or clear your active ticket/task for task-aware partner speech |
 | `poke status` | Print active partner, level, streak, PokéCoins, Pokédex & wild status |
 | `poke card` | Print a clean text Trainer Card |
 | `poke log [-l 15]` | Print recent EXP, commit, catch, and evolution timeline |
 | `poke box` / `poke dex` / `poke mart` | Manage PC Box, Pokédex, or PokéMart from terminal |
 | `poke reset [--all] [--yes]` | Reset save & choose a new starter (`--all` resets config & packs too) |
-| `poke hooks status \| install \| uninstall` | Manage opt-in global hooks for Claude, Codex, and Gemini |
+| `poke hooks status \| install \| uninstall` | Alias for `poke integrations` |
 | `poke packs list \| enable <2..9> \| disable <2..9> \| repair` | Manage and verify cached Gen 2–9 expansion packs |
 | `poke init <zsh\|bash\|fish>` | Print optional `POKE_WRAPPED`-guarded shell wrappers |
 
@@ -210,8 +231,10 @@ All data is stored locally in standard OS directories (overrideable with `POKE_C
 
 ## <img src="https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/items/shiny-stone.png" width="24" align="absmiddle" alt="Shiny Stone" /> Troubleshooting & FAQ
 
+- **Why does running bare `poke` in a terminal show no output and wait on the cursor?**
+  In desktop builds, bare `poke` runs the native GUI directly in the foreground until exited. Use `poke pet` to launch or reveal the floating pet in the background and return your shell prompt immediately, `poke pet --hub` to open the Trainer Hub, or `poke --cli` for the terminal dashboard.
 - **How do I quit / stop the floating pet?**
-  Click the **Poké Ball** icon in your Menu Bar / System Tray → **Quit Poke Companion**, right-click the pet → **Quit**, or run `poke pet --stop`.
+  Click the **Poké Ball** icon in your Menu Bar / System Tray → **Quit Poke Companion**, right-click the pet → **Quit**, run `poke pet --stop`, or invoke `/pokecompanion stop` in chat.
 - **A Gen 2–9 Pokémon shows a Poké Ball instead of its sprite?**
   Click **Verify & Repair Sprites** in **Trainer Hub → Settings & Reset**, or run `poke packs repair` (Poke Companion also auto-repairs missing pack sprites on launch).
 - **macOS says "PokeCompanion cannot be opened because the developer cannot be verified"?**

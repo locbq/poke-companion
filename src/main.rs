@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use poke_core::cli::{Cli, Command, HooksAction, PacksAction};
+use poke_core::cli::{Cli, Command, HooksAction, PacksAction, StartupAction};
 use poke_core::config::{AppConfig, AppPaths};
 use poke_core::data::Pokedex;
 use poke_core::data::packs::{
@@ -15,8 +15,9 @@ use poke_core::pet;
 use poke_core::pet::speech::{TaskSpeechEvent, random_task_speech};
 use poke_core::signals::CompanionMood;
 use poke_core::signals::hooks::{
-    install_hooks, print_hooks_status, render_shell_init, uninstall_hooks,
+    install_integrations, print_hooks_status, render_shell_init, uninstall_integrations,
 };
+use poke_core::startup;
 use poke_core::signals::task_context::{PinnedTask, SessionTaskTracker, TaskPhase, TaskUpdate};
 use poke_core::ui::box_view::run_standalone_box;
 use poke_core::ui::card::render_trainer_card_ansi;
@@ -60,12 +61,38 @@ fn main() -> Result<()> {
 
     let paths = AppPaths::resolve()?;
 
+    // Configure OS login startup (does not need Pokedex or SQLite initialization)
+    if let Some(Command::Startup { action }) = &cli.command {
+        match action {
+            StartupAction::Status => startup::print_startup_status(),
+            StartupAction::Enable => {
+                let st = startup::enable_startup()?;
+                println!("Enabled Launch at Startup ({}).", st.mechanism);
+                println!("  Location : {}", st.location);
+                if let Some(cmd) = st.command {
+                    println!("  Command  : {cmd}");
+                }
+            }
+            StartupAction::Disable => {
+                let st = startup::disable_startup()?;
+                println!("Disabled Launch at Startup ({}).", st.mechanism);
+                if !st.location.is_empty() {
+                    println!("  Location : {}", st.location);
+                }
+            }
+        }
+        return Ok(());
+    }
+
     // Launch or stop the native floating desktop pet & Menu Bar / System Tray GUI
     // (does not need Pokedex or SQLite initialization)
-    if let Some(Command::Pet { stop }) = cli.command {
+    if let Some(Command::Pet { stop, hub }) = cli.command {
         if stop {
             pet::stop_gui_process(&paths)?;
             println!("Closed native Poke Companion GUI.");
+        } else if hub {
+            pet::ensure_gui_running_and_focus_hub(&paths)?;
+            println!("Opened Poke Companion Trainer Hub!");
         } else {
             pet::ensure_gui_running(&paths)?;
             println!(
@@ -78,11 +105,11 @@ fn main() -> Result<()> {
     let mut config = AppConfig::load_or_create(&paths)?;
 
     match &cli.command {
-        Some(Command::Hooks { action }) => {
+        Some(Command::Integrations { action }) | Some(Command::Hooks { action }) => {
             match action {
                 HooksAction::Status => print_hooks_status()?,
-                HooksAction::Install { provider } => install_hooks(provider.as_deref())?,
-                HooksAction::Uninstall { provider } => uninstall_hooks(provider.as_deref())?,
+                HooksAction::Install { provider } => install_integrations(provider.as_deref())?,
+                HooksAction::Uninstall { provider } => uninstall_integrations(provider.as_deref())?,
             }
             return Ok(());
         }
@@ -91,6 +118,23 @@ fn main() -> Result<()> {
         }
         Some(Command::Task { clear, text }) => {
             return handle_task_command(*clear, text, &config, &paths);
+        }
+        Some(Command::HookEmit {
+            event,
+            auto_launch,
+            json_ack,
+            ..
+        }) if event == "session-start" => {
+            if *auto_launch
+                && config.connections.auto_launch_on_ai_session
+                && !auto_launch_disabled_by_env()
+            {
+                let _ = pet::launch_gui_detached_if_not_running(&paths);
+            }
+            if *json_ack {
+                println!("{{}}");
+            }
+            return Ok(());
         }
         _ => {}
     }
@@ -103,6 +147,8 @@ fn main() -> Result<()> {
         provider,
         event,
         detail,
+        auto_launch,
+        json_ack,
         payload,
     }) = cli.command
     {
@@ -121,8 +167,27 @@ fn main() -> Result<()> {
             cwd.as_deref(),
             config.hud.custom_ticket_pattern.as_deref(),
         ) else {
+            if json_ack {
+                println!("{{}}");
+            }
             return Ok(());
         };
+
+        // Optional fallback auto-launch (e.g. Codex `notify` first turn of a new thread).
+        // Deduplicated per privacy-safe hashed session key so closing the pet mid-thread stays closed.
+        if auto_launch
+            && config.connections.auto_launch_on_ai_session
+            && !auto_launch_disabled_by_env()
+        {
+            let should_launch = sig
+                .session_key
+                .as_deref()
+                .map(|sk| pet::record_auto_launch_session_if_new(&paths, sk))
+                .unwrap_or(true);
+            if should_launch {
+                let _ = pet::launch_gui_detached_if_not_running(&paths);
+            }
+        }
 
         let now = Instant::now();
         let mut tracker = SessionTaskTracker::new(config.hud.custom_ticket_pattern.clone());
@@ -160,6 +225,9 @@ fn main() -> Result<()> {
                     );
                 }
             }
+            if json_ack {
+                println!("{{}}");
+            }
             return Ok(());
         }
 
@@ -188,6 +256,9 @@ fn main() -> Result<()> {
                 display.as_ref().map(|d| d.label.clone()),
                 display.and_then(|d| d.ticket),
             );
+        }
+        if json_ack {
+            println!("{{}}");
         }
         return Ok(());
     }
@@ -362,6 +433,8 @@ fn main() -> Result<()> {
             | Command::Status
             | Command::Log { .. }
             | Command::Init { .. }
+            | Command::Startup { .. }
+            | Command::Integrations { .. }
             | Command::Hooks { .. }
             | Command::Packs { .. }
             | Command::Task { .. }
@@ -658,4 +731,10 @@ fn handle_packs_command(
         }
     }
     Ok(())
+}
+
+fn auto_launch_disabled_by_env() -> bool {
+    std::env::var("POKE_DISABLE_AUTO_LAUNCH")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false)
 }

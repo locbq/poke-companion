@@ -493,6 +493,15 @@ fn key_encoding_hotkey_matching_and_chiptune_wav() {
     assert_eq!(&wav[0..4], b"RIFF");
     assert_eq!(&wav[8..12], b"WAVE");
     assert!(wav.len() > 2000);
+
+    // Perceptual volume curve is monotonic, silent at 0.0, and gentle at default 0.30
+    assert_eq!(crate::audio::chiptune_peak_amplitude(0.0), 0.0);
+    let amp_low = crate::audio::chiptune_peak_amplitude(0.25);
+    let amp_mid = crate::audio::chiptune_peak_amplitude(0.5);
+    let amp_max = crate::audio::chiptune_peak_amplitude(1.0);
+    assert!(amp_low > 0.0 && amp_low < amp_mid && amp_mid < amp_max);
+    assert!(amp_mid < 2000.0, "50% square-wave peak should be gentle: {amp_mid}");
+    assert!(amp_max <= 5500.0);
 }
 
 #[test]
@@ -1298,7 +1307,45 @@ fn codex_toml_hooks_preserve_root_scope_comments_tables_and_repair_misplaced() {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec!["poke", "hook-emit", "--provider", "codex", "--event", "turn"]
+        vec![
+            "poke",
+            "hook-emit",
+            "--provider",
+            "codex",
+            "--event",
+            "turn",
+            "--auto-launch"
+        ]
+    );
+    uninstall_hooks_in(home, Some("codex")).unwrap();
+    assert!(!is_hook_installed_in(home, "codex"));
+
+    // 1b. Legacy 6-arg Codex notify is recognized, upgraded to `--auto-launch`, and cleanly uninstalled
+    std::fs::write(
+        &codex_path,
+        "notify = [\"poke\", \"hook-emit\", \"--provider\", \"codex\", \"--event\", \"turn\"] # poke-cli-wrapper hook\n",
+    )
+    .unwrap();
+    assert!(is_hook_installed_in(home, "codex"));
+    install_hooks_in(home, Some("codex")).unwrap();
+    let upgraded: toml::Value =
+        toml::from_str(&std::fs::read_to_string(&codex_path).unwrap()).unwrap();
+    assert_eq!(
+        upgraded["notify"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![
+            "poke",
+            "hook-emit",
+            "--provider",
+            "codex",
+            "--event",
+            "turn",
+            "--auto-launch"
+        ]
     );
     uninstall_hooks_in(home, Some("codex")).unwrap();
     assert!(!is_hook_installed_in(home, "codex"));
@@ -2009,7 +2056,22 @@ fn cli_sanitizes_macos_launchservices_args_and_handles_poke_gui_alias() {
     assert!(matches!(status.command, Some(Command::Status)));
 
     let stop_pet = Cli::try_parse_sanitized(["poke", "pet", "--stop"]).unwrap();
-    assert!(matches!(stop_pet.command, Some(Command::Pet { stop: true })));
+    assert!(matches!(
+        stop_pet.command,
+        Some(Command::Pet {
+            stop: true,
+            hub: false
+        })
+    ));
+
+    let hub_pet = Cli::try_parse_sanitized(["poke", "pet", "--hub"]).unwrap();
+    assert!(matches!(
+        hub_pet.command,
+        Some(Command::Pet {
+            stop: false,
+            hub: true
+        })
+    ));
 
     let wrapped =
         Cli::try_parse_sanitized(["poke", "run", "echo", "-psn_0_kept_for_child"]).unwrap();
@@ -2617,6 +2679,7 @@ fn connector_daemon_idle_60s_with_10000_historical_files_avoids_full_tree_scans_
         claude_desktop: false,
         gemini: false,
         desktop_presence_fallback: false,
+        auto_launch_on_ai_session: false,
     };
 
     let start = Instant::now();
@@ -4543,6 +4606,289 @@ fn task_aware_speech_five_states_all_18_types_honest_app_fallback_and_milestone_
     let legacy: HudConfig = toml::from_str("pet_speech = true\n").unwrap();
     assert!(legacy.task_aware_speech);
     assert_eq!(legacy.custom_ticket_pattern, None);
+}
+
+#[test]
+fn os_startup_plist_desktop_entry_and_windows_run_roundtrip() {
+    use std::path::PathBuf;
+    use crate::startup::{
+        StartupTarget, disable_linux_startup_in, disable_macos_startup_in,
+        enable_linux_startup_in, enable_macos_startup_in, format_windows_run_command,
+        linux_autostart_path, linux_startup_status_in, macos_launch_agent_path,
+        macos_startup_status_in, parse_macos_plist_command, render_macos_launch_agent_plist,
+        resolve_startup_target_from,
+    };
+
+    // 1. Target resolution across install layouts
+    let t_sibling = resolve_startup_target_from(
+        Path::new("/Users/red/.cargo/bin/poke"),
+        Some(Path::new("/Users/red/.cargo/bin/poke-gui")),
+        true,
+    )
+    .unwrap();
+    assert_eq!(t_sibling.program, PathBuf::from("/Users/red/.cargo/bin/poke-gui"));
+    assert!(t_sibling.args.is_empty());
+
+    let t_gui_self = resolve_startup_target_from(
+        Path::new("/Users/red/.cargo/bin/poke-gui"),
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(t_gui_self.program, PathBuf::from("/Users/red/.cargo/bin/poke-gui"));
+    assert!(t_gui_self.args.is_empty());
+
+    let t_bundle = resolve_startup_target_from(
+        Path::new("/Applications/PokeCompanion.app/Contents/MacOS/poke"),
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        t_bundle.program,
+        PathBuf::from("/Applications/PokeCompanion.app/Contents/MacOS/poke")
+    );
+    assert_eq!(t_bundle.args, vec!["gui-internal"]);
+
+    assert!(
+        resolve_startup_target_from(Path::new("/usr/local/bin/poke"), None, false).is_err(),
+        "CLI-only build without poke-gui sibling must refuse startup registration"
+    );
+
+    // 2. macOS LaunchAgent roundtrip with XML-sensitive characters in path
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    assert!(!macos_startup_status_in(home).enabled);
+
+    let special_target = StartupTarget {
+        program: PathBuf::from("/Users/Ash & Misty's/Apps/PokeCompanion.app/Contents/MacOS/poke"),
+        args: vec!["gui-internal".to_string()],
+    };
+    let st = enable_macos_startup_in(home, &special_target).unwrap();
+    assert!(st.enabled);
+    assert_eq!(st.mechanism, "macOS LaunchAgent");
+    let plist_path = macos_launch_agent_path(home);
+    assert!(plist_path.is_file());
+    let plist_raw = std::fs::read_to_string(&plist_path).unwrap();
+    assert!(plist_raw.contains("<key>RunAtLoad</key>\n    <true/>"));
+    assert!(plist_raw.contains("<key>KeepAlive</key>\n    <false/>"));
+    assert!(plist_raw.contains("&amp;"));
+    assert!(plist_raw.contains("&apos;"));
+    assert_eq!(
+        parse_macos_plist_command(&plist_raw).as_deref(),
+        Some("/Users/Ash & Misty's/Apps/PokeCompanion.app/Contents/MacOS/poke gui-internal")
+    );
+    assert_eq!(
+        render_macos_launch_agent_plist(&special_target),
+        plist_raw
+    );
+
+    let disabled = disable_macos_startup_in(home).unwrap();
+    assert!(!disabled.enabled);
+    assert!(!plist_path.exists());
+    // Idempotent disable
+    assert!(!disable_macos_startup_in(home).unwrap().enabled);
+
+    // 3. Linux XDG autostart roundtrip
+    let linux_target = StartupTarget {
+        program: PathBuf::from("/home/red/My Apps/poke-gui"),
+        args: Vec::new(),
+    };
+    assert!(!linux_startup_status_in(home).enabled);
+    let lst = enable_linux_startup_in(home, &linux_target).unwrap();
+    assert!(lst.enabled);
+    let desktop_raw = std::fs::read_to_string(linux_autostart_path(home)).unwrap();
+    assert!(desktop_raw.contains("Exec=\"/home/red/My Apps/poke-gui\""));
+    assert!(desktop_raw.contains("X-GNOME-Autostart-enabled=true"));
+    assert!(!disable_linux_startup_in(home).unwrap().enabled);
+
+    // 4. Windows Run command formatting
+    let win_target = StartupTarget {
+        program: PathBuf::from(r"C:\Users\Red\AppData\Local\Programs\PokeCompanion\poke-gui.exe"),
+        args: Vec::new(),
+    };
+    assert_eq!(
+        format_windows_run_command(&win_target),
+        r#""C:\Users\Red\AppData\Local\Programs\PokeCompanion\poke-gui.exe""#
+    );
+    let win_unified = StartupTarget {
+        program: PathBuf::from(r"C:\Program Files\Poke Companion\poke.exe"),
+        args: vec!["gui-internal".to_string()],
+    };
+    assert_eq!(
+        format_windows_run_command(&win_unified),
+        r#""C:\Program Files\Poke Companion\poke.exe" gui-internal"#
+    );
+}
+
+#[test]
+fn unified_integrations_install_status_and_uninstall_across_agy_claude_codex_gemini() {
+    use crate::signals::hooks::{
+        agy_plugin_dir_in, detect_installed_providers_in, gemini_command_path_in,
+        install_integrations_in, integration_status_in, is_agy_plugin_installed_in,
+        is_skill_installed_in, render_agy_hooks_json_for_os, skill_path_in,
+        uninstall_integrations_in,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+
+    // Only create Antigravity + Claude directories first to verify selective auto-detection
+    std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    std::fs::write(home.join(".claude/settings.json"), r#"{"theme":"dark"}"#).unwrap();
+
+    let detected = detect_installed_providers_in(home);
+    assert_eq!(detected, vec!["agy", "claude"]);
+
+    install_integrations_in(home, None).unwrap();
+    assert!(is_agy_plugin_installed_in(home));
+    assert!(integration_status_in(home, "agy").is_complete());
+    assert!(integration_status_in(home, "claude").is_complete());
+    assert!(!integration_status_in(home, "codex").is_any_installed());
+    assert!(!integration_status_in(home, "gemini").is_any_installed());
+
+    // Validate Antigravity plugin manifest, flat SessionStart hooks.json, logo, and skill
+    let agy_dir = agy_plugin_dir_in(home);
+    let plugin_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(agy_dir.join("plugin.json")).unwrap())
+            .unwrap();
+    assert_eq!(plugin_json["name"].as_str(), Some("poke-companion"));
+    assert_eq!(plugin_json["logo"].as_str(), Some("assets/logo.svg"));
+    assert!(agy_dir.join("assets/logo.svg").is_file());
+
+    for os in ["macos", "windows"] {
+        let hooks_val: serde_json::Value =
+            serde_json::from_str(render_agy_hooks_json_for_os(os)).unwrap();
+        let arr = hooks_val["poke-companion-autolaunch"]["SessionStart"]
+            .as_array()
+            .expect("SessionStart must be a flat array");
+        assert_eq!(arr.len(), 1);
+        let cmd = arr[0]["command"].as_str().unwrap();
+        assert!(cmd.contains("hook-emit --provider agy --event session-start --auto-launch --json-ack"));
+    }
+
+    // Validate Claude SessionStart + Stop + PostToolUse + skill
+    let claude_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+            .unwrap();
+    assert!(claude_json["hooks"]["SessionStart"].is_array());
+    assert!(claude_json["hooks"]["Stop"].is_array());
+    assert!(claude_json["hooks"]["PostToolUse"].is_array());
+    let claude_skill = std::fs::read_to_string(skill_path_in(home, "claude").unwrap()).unwrap();
+    assert!(claude_skill.contains("name: pokecompanion"));
+    assert!(claude_skill.contains("poke pet --hub"));
+
+    // Explicitly install Codex and Gemini integrations
+    install_integrations_in(home, Some("codex")).unwrap();
+    install_integrations_in(home, Some("gemini")).unwrap();
+    assert!(integration_status_in(home, "codex").is_complete());
+    assert!(integration_status_in(home, "gemini").is_complete());
+    assert!(is_skill_installed_in(home, "codex"));
+    assert!(is_skill_installed_in(home, "gemini"));
+    assert!(gemini_command_path_in(home).is_file());
+
+    let gemini_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join(".gemini/settings.json")).unwrap())
+            .unwrap();
+    assert!(gemini_json["hooks"]["SessionStart"].is_array());
+    assert!(gemini_json["hooks"]["AfterAgent"].is_array());
+    assert!(gemini_json["hooks"]["AfterTool"].is_array());
+
+    // Uninstall all cleans up hooks, plugin, skills, and Gemini command while preserving user files
+    uninstall_integrations_in(home, None).unwrap();
+    assert!(!is_agy_plugin_installed_in(home));
+    assert!(!agy_dir.exists());
+    assert!(!integration_status_in(home, "claude").is_any_installed());
+    assert!(!integration_status_in(home, "codex").is_any_installed());
+    assert!(!integration_status_in(home, "gemini").is_any_installed());
+    assert!(!gemini_command_path_in(home).exists());
+    assert!(
+        std::fs::read_to_string(home.join(".claude/settings.json"))
+            .unwrap()
+            .contains("\"theme\": \"dark\"")
+    );
+}
+
+#[test]
+fn gui_control_show_pet_and_detached_autolaunch_dedup() {
+    use crate::config::ConnectionsConfig;
+    use crate::pet::{
+        GuiAcquireOutcome, GuiControlCommand, GuiInstanceGuard, ensure_gui_running_with_spawner,
+        launch_gui_detached_with_spawner, record_auto_launch_session_if_new,
+        signal_existing_gui_show_pet,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let paths = AppPaths {
+        config_dir: tmp.path().join("cfg"),
+        config_file: tmp.path().join("cfg").join("config.toml"),
+        data_dir: tmp.path().join("data"),
+        db_file: tmp.path().join("data").join("save.db"),
+        packs_dir: tmp.path().join("data").join("packs"),
+        runtime_dir: tmp.path().join("data").join("runtime"),
+    };
+    paths.ensure_dirs().unwrap();
+
+    // 1. Live owner receives ShowPet (not Focus) from signal_existing_gui_show_pet & ensure_gui_running
+    let owner = match GuiInstanceGuard::try_acquire(&paths).unwrap() {
+        GuiAcquireOutcome::Acquired(g) => g,
+        GuiAcquireOutcome::AlreadyRunning => panic!("expected owner lock"),
+    };
+    owner.mark_ready().unwrap();
+
+    assert!(signal_existing_gui_show_pet(&paths).unwrap());
+    assert_eq!(owner.drain_commands(), vec![GuiControlCommand::ShowPet]);
+
+    let spawned_when_running = Arc::new(AtomicBool::new(false));
+    let flag_clone = Arc::clone(&spawned_when_running);
+    ensure_gui_running_with_spawner(
+        &paths,
+        move |_| {
+            flag_clone.store(true, Ordering::SeqCst);
+            Ok(None)
+        },
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    assert!(!spawned_when_running.load(Ordering::SeqCst));
+    assert_eq!(owner.drain_commands(), vec![GuiControlCommand::ShowPet]);
+
+    // 2. Detached hook auto-launch is a no-op while owner is running (no command sent, no spawn)
+    let hook_spawned = Arc::new(AtomicBool::new(false));
+    let hook_clone = Arc::clone(&hook_spawned);
+    assert!(
+        !launch_gui_detached_with_spawner(&paths, move |_| {
+            hook_clone.store(true, Ordering::SeqCst);
+            Ok(None)
+        })
+        .unwrap()
+    );
+    assert!(!hook_spawned.load(Ordering::SeqCst));
+    assert!(owner.drain_commands().is_empty());
+
+    // After owner exits, detached hook auto-launch invokes the spawner
+    drop(owner);
+    let hook_spawned_after = Arc::new(AtomicBool::new(false));
+    let after_clone = Arc::clone(&hook_spawned_after);
+    let _ = launch_gui_detached_with_spawner(&paths, move |_| {
+        after_clone.store(true, Ordering::SeqCst);
+        Ok(None)
+    })
+    .unwrap();
+    assert!(hook_spawned_after.load(Ordering::SeqCst));
+
+    // 3. Per-session auto-launch deduplication prevents reopening on repeat Codex turns
+    assert!(record_auto_launch_session_if_new(&paths, "codex:abc123"));
+    assert!(!record_auto_launch_session_if_new(&paths, "codex:abc123"));
+    assert!(record_auto_launch_session_if_new(&paths, "codex:def456"));
+
+    // 4. Backward-compatible ConnectionsConfig defaults auto_launch_on_ai_session = true
+    let legacy_conn: ConnectionsConfig = toml::from_str("antigravity = true\n").unwrap();
+    assert!(legacy_conn.auto_launch_on_ai_session);
 }
 
 

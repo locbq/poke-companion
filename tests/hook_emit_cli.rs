@@ -217,3 +217,106 @@ fn compiled_cli_task_pin_and_task_aware_hook_speech_preserve_db_privacy() {
     let toast2 = mood2.toast_text.expect("claude tool toast");
     assert!(toast2.contains("auth.rs"), "expected auth.rs in speech: {toast2}");
 }
+
+#[test]
+fn compiled_cli_session_start_json_ack_and_startup_integrations_status() {
+    let tmp = TempDir::new().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let paths = AppPaths {
+        config_dir: cfg_dir.clone(),
+        config_file: cfg_dir.join("config.toml"),
+        data_dir: data_dir.clone(),
+        db_file: data_dir.join("save.db"),
+        packs_dir: data_dir.join("packs"),
+        runtime_dir: data_dir.join("runtime"),
+    };
+    paths.ensure_dirs().unwrap();
+
+    let dex = Pokedex::load(&paths.packs_dir, &[1]).unwrap();
+    let mut store = Store::open(&paths.db_file, "Red").unwrap();
+    GameEngine::choose_starter(&mut store, &dex, 25, None, 99999).unwrap();
+    let exp_before = store.load_snapshot().unwrap().active_partner.unwrap().exp;
+    let acts_before = store.load_activity(50).unwrap().len();
+
+    let poke_bin = env!("CARGO_BIN_EXE_poke");
+
+    // 1. Antigravity SessionStart hook emits valid `{}` JSON and awards zero EXP / DB writes
+    let agy_start = Command::new(poke_bin)
+        .args([
+            "hook-emit",
+            "--provider",
+            "agy",
+            "--event",
+            "session-start",
+            "--auto-launch",
+            "--json-ack",
+        ])
+        .env("POKE_CONFIG_DIR", &cfg_dir)
+        .env("POKE_DATA_DIR", &data_dir)
+        .env("POKE_DISABLE_AUTO_LAUNCH", "1")
+        .output()
+        .expect("run agy session-start hook");
+    assert!(
+        agy_start.status.success(),
+        "agy session-start failed: {}",
+        String::from_utf8_lossy(&agy_start.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&agy_start.stdout).trim(), "{}");
+    assert!(agy_start.stderr.is_empty());
+    assert_eq!(
+        store.load_snapshot().unwrap().active_partner.unwrap().exp,
+        exp_before
+    );
+    assert_eq!(store.load_activity(50).unwrap().len(), acts_before);
+
+    // 2. Claude SessionStart with auto_launch_on_ai_session = false succeeds cleanly with no stdout
+    std::fs::write(
+        &paths.config_file,
+        "[connections]\nauto_launch_on_ai_session = false\n",
+    )
+    .unwrap();
+    let claude_start = Command::new(poke_bin)
+        .args([
+            "hook-emit",
+            "--provider",
+            "claude",
+            "--event",
+            "session-start",
+            "--auto-launch",
+        ])
+        .env("POKE_CONFIG_DIR", &cfg_dir)
+        .env("POKE_DATA_DIR", &data_dir)
+        .output()
+        .expect("run claude session-start hook");
+    assert!(claude_start.status.success());
+    assert!(claude_start.stdout.is_empty());
+    assert!(claude_start.stderr.is_empty());
+
+    // 3. `poke startup status` and `poke integrations status` run cleanly
+    let startup_out = Command::new(poke_bin)
+        .args(["startup", "status"])
+        .env("POKE_CONFIG_DIR", &cfg_dir)
+        .env("POKE_DATA_DIR", &data_dir)
+        .output()
+        .expect("run poke startup status");
+    assert!(startup_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&startup_out.stdout).contains("Launch at startup"),
+        "unexpected startup status output: {}",
+        String::from_utf8_lossy(&startup_out.stdout)
+    );
+
+    let int_out = Command::new(poke_bin)
+        .args(["integrations", "status"])
+        .env("POKE_CONFIG_DIR", &cfg_dir)
+        .env("POKE_DATA_DIR", &data_dir)
+        .output()
+        .expect("run poke integrations status");
+    assert!(int_out.status.success());
+    let int_stdout = String::from_utf8_lossy(&int_out.stdout);
+    assert!(int_stdout.contains("agy"));
+    assert!(int_stdout.contains("claude"));
+    assert!(int_stdout.contains("codex"));
+    assert!(int_stdout.contains("gemini"));
+}

@@ -147,6 +147,9 @@ pub struct ConnectionsConfig {
     /// Safe foreground-app presence fallback for encrypted desktop apps (zero OS permissions or API keys).
     #[serde(default = "default_true")]
     pub desktop_presence_fallback: bool,
+    /// Automatically relaunch the floating desktop pet quietly if closed when a hooked AI session starts.
+    #[serde(default = "default_true")]
+    pub auto_launch_on_ai_session: bool,
 }
 
 impl Default for ConnectionsConfig {
@@ -159,6 +162,7 @@ impl Default for ConnectionsConfig {
             claude_desktop: true,
             gemini: true,
             desktop_presence_fallback: true,
+            auto_launch_on_ai_session: true,
         }
     }
 }
@@ -199,7 +203,7 @@ impl Default for AudioConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            volume: 0.45,
+            volume: 0.30,
         }
     }
 }

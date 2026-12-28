@@ -118,6 +118,14 @@ pub enum Command {
         /// Close the running floating desktop pet
         #[arg(long)]
         stop: bool,
+        /// Open and focus the Trainer Hub window (launches GUI if not running)
+        #[arg(long)]
+        hub: bool,
+    },
+    /// Configure Poke Companion to launch automatically when your computer starts up
+    Startup {
+        #[command(subcommand)]
+        action: StartupAction,
     },
     /// Reset your save progress and pick a brand new starter Pokemon
     Reset {
@@ -158,7 +166,12 @@ pub enum Command {
         #[arg(trailing_var_arg = true)]
         text: Vec<String>,
     },
-    /// Opt-in global CLI hook management (install / uninstall / status)
+    /// Install, inspect, or remove unified AI integrations (auto-launch hooks + /pokecompanion skill/plugin)
+    Integrations {
+        #[command(subcommand)]
+        action: HooksAction,
+    },
+    /// Alias for `integrations`: manage AI tool hooks + /pokecompanion skills/plugins
     Hooks {
         #[command(subcommand)]
         action: HooksAction,
@@ -174,12 +187,18 @@ pub enum Command {
         /// Provider name (claude, codex, agy, gemini)
         #[arg(long)]
         provider: String,
-        /// Event kind (turn, tool, stop, prompt)
+        /// Event kind (session-start, turn, tool, stop, prompt, snag)
         #[arg(long)]
         event: String,
         /// Optional summary text
         #[arg(long)]
         detail: Option<String>,
+        /// Launch the floating pet quietly in the background if not already running (when enabled)
+        #[arg(long)]
+        auto_launch: bool,
+        /// Print `{}` on stdout for hook protocols requiring JSON responses (e.g. Antigravity)
+        #[arg(long)]
+        json_ack: bool,
         /// Optional notification payload (e.g., JSON appended by Codex notify)
         payload: Option<String>,
     },
@@ -196,17 +215,27 @@ pub enum ShellKind {
 }
 
 #[derive(Debug, Subcommand)]
-pub enum HooksAction {
-    /// Inspect current global hook status for supported CLIs
+pub enum StartupAction {
+    /// Show whether Launch at Startup is currently enabled
     Status,
-    /// Opt-in: install lightweight non-destructive hooks (with automatic backup)
+    /// Enable launching Poke Companion automatically when you log in
+    Enable,
+    /// Disable automatic launch at login
+    Disable,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HooksAction {
+    /// Inspect current AI tool integration status (hooks + /pokecompanion skill/plugin)
+    Status,
+    /// Opt-in: install unified AI tool integrations (auto-launch hooks + /pokecompanion skill/plugin)
     Install {
-        /// Optional specific provider (claude, codex, agy, gemini). Installs all detected if omitted.
+        /// Optional specific provider (agy, claude, codex, gemini). Installs all detected if omitted.
         provider: Option<String>,
     },
-    /// Remove previously installed poke hooks
+    /// Remove previously installed poke hooks and /pokecompanion skills/plugins
     Uninstall {
-        /// Optional specific provider. Uninstalls all if omitted.
+        /// Optional specific provider (agy, claude, codex, gemini). Uninstalls all if omitted.
         provider: Option<String>,
     },
 }

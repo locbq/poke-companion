@@ -1,0 +1,11 @@
+{
+  "poke-companion-autolaunch": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:$PATH\" poke hook-emit --provider agy --event session-start --auto-launch --json-ack 2>/dev/null || echo '{}'",
+        "timeout": 5
+      }
+    ]
+  }
+}

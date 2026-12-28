@@ -63,6 +63,7 @@ pub struct GuiInstanceState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuiControlCommand {
+    ShowPet,
     Focus,
     Shutdown,
 }
@@ -274,6 +275,10 @@ pub fn pinned_task_path(paths: &AppPaths) -> PathBuf {
     paths.runtime_dir.join("pinned_task.json")
 }
 
+pub fn auto_launch_sessions_path(paths: &AppPaths) -> PathBuf {
+    paths.runtime_dir.join("auto_launch_sessions.json")
+}
+
 fn sessions_dir(paths: &AppPaths) -> PathBuf {
     paths.runtime_dir.join("sessions")
 }
@@ -340,6 +345,25 @@ pub fn read_gui_instance_state(paths: &AppPaths) -> Option<GuiInstanceState> {
     serde_json::from_str(&raw).ok()
 }
 
+/// Sends an authenticated `show_pet` command to the currently running GUI owner,
+/// revealing the floating pet without opening the Trainer Hub or stealing focus.
+/// Returns `Ok(true)` if the running owner acknowledged the signal, or `Ok(false)` if no owner is running.
+pub fn signal_existing_gui_show_pet(paths: &AppPaths) -> Result<bool> {
+    if !is_pet_running(paths) {
+        return Ok(false);
+    }
+    let state = wait_for_instance_state(paths, Duration::from_millis(500))
+        .ok_or_else(|| anyhow!("GUI lock is held, but instance control metadata is unavailable"))?;
+    let resp = send_control_request(&state, "show_pet")?;
+    if !resp.ok {
+        bail!(
+            "Existing GUI rejected show_pet command: {}",
+            resp.error.unwrap_or_else(|| "unknown error".to_string())
+        );
+    }
+    Ok(true)
+}
+
 /// Sends an authenticated `focus` command to the currently running GUI owner.
 /// Returns `Ok(true)` if the running owner acknowledged the signal, or `Ok(false)` if no owner is running.
 pub fn signal_existing_gui_focus(paths: &AppPaths) -> Result<bool> {
@@ -373,8 +397,81 @@ pub fn is_gui_ready(paths: &AppPaths) -> bool {
 
 /// Launches the native Rust GUI (`poke-gui` or `poke gui-internal`) in the background if not already running,
 /// serializing simultaneous starts and returning `Ok(())` only after the owner signals readiness.
+/// When the GUI is already running, reveals the floating pet without opening the Trainer Hub.
 pub fn ensure_gui_running(paths: &AppPaths) -> Result<()> {
     ensure_gui_running_with_spawner(paths, spawn_default_gui_child, Duration::from_secs(10))
+}
+
+/// Ensures the native GUI is running AND opens/focuses the Trainer Hub window.
+pub fn ensure_gui_running_and_focus_hub(paths: &AppPaths) -> Result<()> {
+    ensure_gui_running(paths)?;
+    let _ = signal_existing_gui_focus(paths)?;
+    Ok(())
+}
+
+/// Fast, non-blocking, detached background launcher intended for AI lifecycle hooks (`SessionStart`, etc.).
+/// - If a live GUI is already running, returns `Ok(false)` immediately without stealing focus or opening the Hub.
+/// - If another hook is currently launching the GUI, returns `Ok(false)` immediately without blocking.
+/// - Otherwise spawns the GUI detached into its own process group and returns `Ok(true)` immediately.
+pub fn launch_gui_detached_if_not_running(paths: &AppPaths) -> Result<bool> {
+    launch_gui_detached_with_spawner(paths, spawn_default_gui_child)
+}
+
+/// Internal testable entry point for detached hook auto-launch with an injectable spawner.
+pub fn launch_gui_detached_with_spawner<F>(paths: &AppPaths, spawn_child: F) -> Result<bool>
+where
+    F: FnOnce(&AppPaths) -> Result<Option<Child>>,
+{
+    if is_pet_running(paths) {
+        return Ok(false);
+    }
+
+    paths.ensure_dirs()?;
+    set_owner_only_dir(&paths.runtime_dir);
+
+    let launch_lock = open_lock_file(&gui_launch_lock_path(paths))?;
+    match launch_lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(false),
+        Err(TryLockError::Error(err)) => {
+            return Err(err).context("Failed to acquire non-blocking GUI launch lock");
+        }
+    }
+
+    if is_pet_running(paths) {
+        return Ok(false);
+    }
+
+    cleanup_stale_gui_state_if_unlocked(paths);
+    let spawned = spawn_child(paths)?.is_some();
+    Ok(spawned)
+}
+
+/// Records a privacy-safe hashed session key so repeat events in the same AI thread (e.g., Codex `notify`)
+/// do not keep reopening the floating pet if the user manually closed it mid-conversation.
+/// Returns `true` if this session key was NOT seen before (so auto-launch should proceed).
+pub fn record_auto_launch_session_if_new(paths: &AppPaths, session_key: &str) -> bool {
+    const MAX_TRACKED_SESSIONS: usize = 64;
+    if session_key.is_empty() {
+        return true;
+    }
+    let path = auto_launch_sessions_path(paths);
+    let mut seen: Vec<String> = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if seen.iter().any(|k| k == session_key) {
+        return false;
+    }
+    seen.push(session_key.to_string());
+    if seen.len() > MAX_TRACKED_SESSIONS {
+        let excess = seen.len() - MAX_TRACKED_SESSIONS;
+        seen.drain(0..excess);
+    }
+    let _ = paths.ensure_dirs();
+    set_owner_only_dir(&paths.runtime_dir);
+    let _ = write_json_atomic_private(&path, &seen);
+    true
 }
 
 /// Internal testable entry point for `ensure_gui_running` with an injectable child spawner.
@@ -395,7 +492,7 @@ where
         .lock()
         .context("Failed to acquire GUI launch coordination lock")?;
 
-    // If an owner already holds `gui.lock`, wait briefly if it is finishing startup, then signal focus.
+    // If an owner already holds `gui.lock`, wait briefly if it is finishing startup, then reveal the pet.
     if is_pet_running(paths) {
         let deadline = Instant::now() + ready_timeout.min(Duration::from_secs(3));
         while Instant::now() < deadline {
@@ -404,7 +501,7 @@ where
                 && resp.ok
                 && resp.ready
             {
-                let _ = send_control_request(&state, "focus");
+                let _ = send_control_request(&state, "show_pet");
                 return Ok(());
             }
             if !is_pet_running(paths) {
@@ -414,7 +511,7 @@ where
         }
         if is_pet_running(paths) {
             if let Some(state) = read_gui_instance_state(paths) {
-                let _ = send_control_request(&state, "focus");
+                let _ = send_control_request(&state, "show_pet");
             }
             return Ok(());
         }
@@ -483,6 +580,21 @@ fn spawn_default_gui_child(_paths: &AppPaths) -> Result<Option<Child>> {
             );
         }
     };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Put the spawned GUI in its own process group so short-lived callers (shell hooks, closing terminals)
+        // never terminate the floating desktop pet with SIGHUP/SIGINT.
+        cmd.process_group(0);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
 
     let child = cmd
         .stdin(Stdio::null())
@@ -763,6 +875,19 @@ fn handle_control_stream<S: Read + Write>(
                         ready: ready.load(Ordering::Acquire),
                         error: None,
                     },
+                    "show_pet" => {
+                        let _ = cmd_tx.send(GuiControlCommand::ShowPet);
+                        if let Ok(slot) = wakeup.lock()
+                            && let Some(cb) = slot.as_ref()
+                        {
+                            cb();
+                        }
+                        ControlResponse {
+                            ok: true,
+                            ready: ready.load(Ordering::Acquire),
+                            error: None,
+                        }
+                    }
                     "focus" => {
                         let _ = cmd_tx.send(GuiControlCommand::Focus);
                         if let Ok(slot) = wakeup.lock()

@@ -56,7 +56,10 @@ pub fn play_sfx(cfg: &AudioConfig, kind: SfxKind) {
     if !cfg.enabled {
         return;
     }
-    let volume = cfg.volume.clamp(0.05, 1.0);
+    let volume = cfg.volume.clamp(0.0, 1.0);
+    if volume <= 0.005 {
+        return;
+    }
     thread::spawn(move || {
         let Ok(path) = ensure_wav_file(kind, volume) else {
             return;
@@ -66,9 +69,9 @@ pub fn play_sfx(cfg: &AudioConfig, kind: SfxKind) {
 }
 
 fn ensure_wav_file(kind: SfxKind, volume: f32) -> std::io::Result<PathBuf> {
-    let vol_bucket = (volume * 20.0).round() as u32;
+    let vol_bucket = (volume.clamp(0.0, 1.0) * 100.0).round() as u32;
     let path = std::env::temp_dir().join(format!(
-        "poke-cli-sfx-{}-v{}.wav",
+        "poke-cli-sfx2-{}-v{}.wav",
         kind.tag(),
         vol_bucket
     ));
@@ -122,11 +125,18 @@ fn play_wav_detached(path: &Path) {
     }
 }
 
+/// Perceptual quadratic gain curve tuned for raw square waves (whose high RMS energy
+/// and odd harmonics sound much louder than sine waves at equal peak amplitude).
+pub fn chiptune_peak_amplitude(volume: f32) -> f32 {
+    let v = volume.clamp(0.0, 1.0);
+    v * v * 5500.0
+}
+
 /// Pure-Rust 16-bit PCM mono 22050Hz 8-bit square-wave WAV synthesizer.
 pub fn synthesize_chiptune_wav(notes: &[(f32, u32)], volume: f32) -> Vec<u8> {
     const SAMPLE_RATE: u32 = 22050;
     let mut samples: Vec<i16> = Vec::new();
-    let amp = volume.clamp(0.05, 1.0) * 14000.0;
+    let amp = chiptune_peak_amplitude(volume);
 
     for &(freq, dur_ms) in notes {
         let count = (SAMPLE_RATE as u64 * dur_ms as u64 / 1000) as usize;

@@ -10,6 +10,7 @@ pub mod pet;
 pub mod pty;
 pub mod signals;
 pub mod sprites;
+pub mod startup;
 pub mod ui;
 #[cfg(test)]
 mod tests;

@@ -1,6 +1,6 @@
 use crate::config::ConnectionsConfig;
 use crate::game::TaskSignalKind;
-use crate::signals::hooks::is_hook_installed;
+use crate::signals::hooks::integration_status;
 use crate::signals::log_tail::{
     DesktopActivityTracker, LogTailMetrics, ProviderLogTracker, SessionCooldownFilter,
 };
@@ -25,6 +25,7 @@ pub struct ConnectorStatus {
     pub enabled: bool,
     pub hook_provider: Option<&'static str>,
     pub hook_installed: bool,
+    pub skill_installed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -168,14 +169,14 @@ pub fn inspect_connectors(cfg: &ConnectionsConfig) -> Vec<ConnectorStatus> {
             "antigravity",
             "Antigravity",
             "Desktop App, IDE & agy CLI",
-            "Reads local transcript.jsonl streams",
-            None,
+            "Transcript watcher + optional plugin (auto-launch & /pokecompanion)",
+            Some("agy"),
         ),
         (
             "codex",
             "OpenAI Codex",
             "Desktop App & Codex CLI",
-            "Reads local session JSONL + optional hook",
+            "Session JSONL watcher + optional integration (auto-launch & /pokecompanion)",
             Some("codex"),
         ),
         (
@@ -189,7 +190,7 @@ pub fn inspect_connectors(cfg: &ConnectionsConfig) -> Vec<ConnectorStatus> {
             "claude_code",
             "Claude Code",
             "CLI & IDE Extension",
-            "Reads local project JSONL + optional hook",
+            "Project JSONL watcher + optional integration (auto-launch & /pokecompanion)",
             Some("claude"),
         ),
         (
@@ -203,7 +204,7 @@ pub fn inspect_connectors(cfg: &ConnectionsConfig) -> Vec<ConnectorStatus> {
             "gemini",
             "Gemini CLI",
             "Terminal AI Assistant",
-            "Reads local chat JSON + optional hook",
+            "Chat JSON watcher + optional integration (auto-launch & /pokecompanion)",
             Some("gemini"),
         ),
     ];
@@ -213,7 +214,12 @@ pub fn inspect_connectors(cfg: &ConnectionsConfig) -> Vec<ConnectorStatus> {
         .map(|&(id, name, subtitle, signal_desc, hook_provider)| {
             let paths = current_connector_paths(id);
             let detected = paths.iter().any(|p| p.exists()) || is_desktop_app_installed(id);
-            let hook_installed = hook_provider.map(is_hook_installed).unwrap_or(false);
+            let (hook_installed, skill_installed) = hook_provider
+                .map(|p| {
+                    let st = integration_status(p);
+                    (st.hook_installed, st.skill_installed)
+                })
+                .unwrap_or((false, false));
             ConnectorStatus {
                 id,
                 name,
@@ -223,6 +229,7 @@ pub fn inspect_connectors(cfg: &ConnectionsConfig) -> Vec<ConnectorStatus> {
                 enabled: is_connector_enabled(cfg, id),
                 hook_provider,
                 hook_installed,
+                skill_installed,
             }
         })
         .collect()

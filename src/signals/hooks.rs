@@ -16,17 +16,64 @@ const CODEX_NOTIFY_CMD: &[&str] = &[
     "codex",
     "--event",
     "turn",
+    "--auto-launch",
+];
+const CODEX_NOTIFY_CMD_LEGACY: &[&str] = &[
+    "poke",
+    "hook-emit",
+    "--provider",
+    "codex",
+    "--event",
+    "turn",
 ];
 
 const CLAUDE_HOOK_EVENTS: &[(&str, &str)] = &[
+    (
+        "SessionStart",
+        "poke hook-emit --provider claude --event session-start --auto-launch",
+    ),
     ("Stop", "poke hook-emit --provider claude --event stop"),
-    ("PostToolUse", "poke hook-emit --provider claude --event tool"),
+    (
+        "PostToolUse",
+        "poke hook-emit --provider claude --event tool",
+    ),
 ];
 
 const GEMINI_HOOK_EVENTS: &[(&str, &str)] = &[
-    ("AfterAgent", "poke hook-emit --provider gemini --event stop"),
+    (
+        "SessionStart",
+        "poke hook-emit --provider gemini --event session-start --auto-launch",
+    ),
+    (
+        "AfterAgent",
+        "poke hook-emit --provider gemini --event stop",
+    ),
     ("AfterTool", "poke hook-emit --provider gemini --event tool"),
 ];
+
+pub const POKECOMPANION_SKILL_MD: &str =
+    include_str!("../../integrations/antigravity/skills/pokecompanion/SKILL.md");
+pub const AGY_PLUGIN_JSON: &str = include_str!("../../integrations/antigravity/plugin.json");
+pub const AGY_HOOKS_JSON_UNIX: &str = include_str!("../../integrations/antigravity/hooks.json");
+pub const AGY_HOOKS_JSON_WINDOWS: &str = r#"{
+  "poke-companion-autolaunch": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "poke hook-emit --provider agy --event session-start --auto-launch --json-ack",
+        "timeout": 5
+      }
+    ]
+  }
+}
+"#;
+pub const AGY_LOGO_SVG: &str = include_str!("../../integrations/antigravity/assets/logo.svg");
+pub const AGY_README_MD: &str = include_str!("../../integrations/antigravity/README.md");
+pub const GEMINI_COMMAND_TOML: &str =
+    include_str!("../../integrations/gemini/pokecompanion.toml");
+
+const AGY_PLUGIN_DIR_NAME: &str = "poke-companion";
+const AGY_HOOK_NAME: &str = "poke-companion-autolaunch";
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -44,7 +91,120 @@ enum CodexInstallOutcome {
     Installed,
     AlreadyInstalled,
     RepairedMisplaced,
+    UpgradedLegacy,
     SkippedCustomNotify,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderIntegrationStatus {
+    pub hook_installed: bool,
+    pub skill_installed: bool,
+}
+
+impl ProviderIntegrationStatus {
+    pub fn is_complete(self) -> bool {
+        self.hook_installed && self.skill_installed
+    }
+
+    pub fn is_any_installed(self) -> bool {
+        self.hook_installed || self.skill_installed
+    }
+}
+
+pub fn normalize_integration_provider(provider: &str) -> Option<&'static str> {
+    match provider.trim().to_ascii_lowercase().as_str() {
+        "agy" | "antigravity" => Some("agy"),
+        "claude" | "claude_code" | "claude-code" => Some("claude"),
+        "codex" => Some("codex"),
+        "gemini" | "gemini_cli" | "gemini-cli" => Some("gemini"),
+        _ => None,
+    }
+}
+
+pub fn agy_plugin_dir_in(home: &Path) -> PathBuf {
+    home.join(".gemini")
+        .join("config")
+        .join("plugins")
+        .join(AGY_PLUGIN_DIR_NAME)
+}
+
+pub fn skill_path_in(home: &Path, provider: &str) -> Option<PathBuf> {
+    match normalize_integration_provider(provider)? {
+        "agy" => Some(
+            agy_plugin_dir_in(home)
+                .join("skills")
+                .join("pokecompanion")
+                .join("SKILL.md"),
+        ),
+        "claude" => Some(
+            home.join(".claude")
+                .join("skills")
+                .join("pokecompanion")
+                .join("SKILL.md"),
+        ),
+        "codex" => Some(
+            home.join(".codex")
+                .join("skills")
+                .join("pokecompanion")
+                .join("SKILL.md"),
+        ),
+        "gemini" => Some(
+            home.join(".gemini")
+                .join("skills")
+                .join("pokecompanion")
+                .join("SKILL.md"),
+        ),
+        _ => None,
+    }
+}
+
+pub fn gemini_command_path_in(home: &Path) -> PathBuf {
+    home.join(".gemini")
+        .join("commands")
+        .join("pokecompanion.toml")
+}
+
+pub fn render_agy_hooks_json_for_os(target_os: &str) -> &'static str {
+    if target_os == "windows" {
+        AGY_HOOKS_JSON_WINDOWS
+    } else {
+        AGY_HOOKS_JSON_UNIX
+    }
+}
+
+pub fn detect_installed_providers_in(home: &Path) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    let is_real_home = dirs::home_dir().is_some_and(|h| h == home);
+
+    let agy_detected = home.join(".gemini").join("config").exists()
+        || home.join(".gemini").join("antigravity").exists()
+        || (is_real_home
+            && cfg!(target_os = "macos")
+            && Path::new("/Applications/Antigravity.app").exists());
+    if agy_detected {
+        out.push("agy");
+    }
+
+    if home.join(".claude").exists() {
+        out.push("claude");
+    }
+
+    let codex_detected = home.join(".codex").exists()
+        || (is_real_home
+            && cfg!(target_os = "macos")
+            && Path::new("/Applications/Codex.app").exists());
+    if codex_detected {
+        out.push("codex");
+    }
+
+    if home.join(".gemini").join("settings.json").exists()
+        || home.join(".gemini").join("tmp").exists()
+        || home.join(".gemini").join("commands").exists()
+    {
+        out.push("gemini");
+    }
+
+    out
 }
 
 pub(crate) struct ExistingFile {
@@ -303,14 +463,68 @@ pub fn codex_hook_state_in(home: &Path) -> CodexHookState {
     CodexHookState::NotInstalled
 }
 
+pub fn is_agy_plugin_installed_in(home: &Path) -> bool {
+    let dir = agy_plugin_dir_in(home);
+    let plugin_ok = dir.join("plugin.json").is_file();
+    let hooks_ok = fs::read_to_string(dir.join("hooks.json"))
+        .map(|s| s.contains(AGY_HOOK_NAME))
+        .unwrap_or(false);
+    let skill_ok = dir
+        .join("skills")
+        .join("pokecompanion")
+        .join("SKILL.md")
+        .is_file();
+    plugin_ok && hooks_ok && skill_ok
+}
+
+pub fn is_skill_installed_in(home: &Path, provider: &str) -> bool {
+    let Some(norm) = normalize_integration_provider(provider) else {
+        return false;
+    };
+    let skill_ok = skill_path_in(home, norm).is_some_and(|p| p.is_file());
+    match norm {
+        "gemini" => skill_ok && gemini_command_path_in(home).is_file(),
+        _ => skill_ok,
+    }
+}
+
+pub fn integration_status_in(home: &Path, provider: &str) -> ProviderIntegrationStatus {
+    let Some(norm) = normalize_integration_provider(provider) else {
+        return ProviderIntegrationStatus {
+            hook_installed: false,
+            skill_installed: false,
+        };
+    };
+    ProviderIntegrationStatus {
+        hook_installed: is_hook_installed_in(home, norm),
+        skill_installed: is_skill_installed_in(home, norm),
+    }
+}
+
+pub fn integration_status(provider: &str) -> ProviderIntegrationStatus {
+    let Some(home) = dirs::home_dir() else {
+        return ProviderIntegrationStatus {
+            hook_installed: false,
+            skill_installed: false,
+        };
+    };
+    integration_status_in(&home, provider)
+}
+
 pub fn is_hook_installed_in(home: &Path, provider: &str) -> bool {
-    match provider {
-        "claude" => is_json_hook_installed(
+    match normalize_integration_provider(provider) {
+        Some("agy") => {
+            let hooks_path = agy_plugin_dir_in(home).join("hooks.json");
+            fs::read_to_string(&hooks_path)
+                .map(|s| s.contains(AGY_HOOK_NAME))
+                .unwrap_or(false)
+        }
+        Some("claude") => is_json_hook_installed(
             &home.join(".claude").join("settings.json"),
             CLAUDE_HOOK_EVENTS,
         ),
-        "codex" => codex_hook_state_in(home) == CodexHookState::Installed,
-        "gemini" => is_json_hook_installed(
+        Some("codex") => codex_hook_state_in(home) == CodexHookState::Installed,
+        Some("gemini") => is_json_hook_installed(
             &home.join(".gemini").join("settings.json"),
             GEMINI_HOOK_EVENTS,
         ),
@@ -319,45 +533,58 @@ pub fn is_hook_installed_in(home: &Path, provider: &str) -> bool {
 }
 
 pub fn print_hooks_status_in(home: &Path) -> Result<()> {
+    let agy_dir = agy_plugin_dir_in(home);
     let claude_path = home.join(".claude").join("settings.json");
     let codex_path = home.join(".codex").join("config.toml");
     let gemini_path = home.join(".gemini").join("settings.json");
 
-    let claude_installed = is_hook_installed_in(home, "claude");
+    let agy_st = integration_status_in(home, "agy");
+    let claude_st = integration_status_in(home, "claude");
     let codex_state = codex_hook_state_in(home);
-    let gemini_installed = is_hook_installed_in(home, "gemini");
+    let codex_skill = is_skill_installed_in(home, "codex");
+    let gemini_st = integration_status_in(home, "gemini");
 
-    let codex_label = match codex_state {
-        CodexHookState::Installed => "INSTALLED",
-        CodexHookState::Misplaced => {
-            "MISPLACED in subtable (run `poke hooks install codex` to repair)"
-        }
-        CodexHookState::CustomNotify => "not installed (custom notify configured)",
-        CodexHookState::InvalidConfig => "invalid TOML (refusing to modify)",
-        CodexHookState::NotInstalled => "not installed",
+    let fmt_status = |st: ProviderIntegrationStatus| match (st.hook_installed, st.skill_installed) {
+        (true, true) => "INSTALLED (auto-launch hook + /pokecompanion)",
+        (true, false) => "partial (hook only — run `poke integrations install` to add /pokecompanion)",
+        (false, true) => "partial (/pokecompanion only — run `poke integrations install` to add hook)",
+        (false, false) => "not installed",
     };
 
-    println!("poke global CLI hooks status (all opt-in; passive log tailing works without hooks):");
+    let codex_label = match (codex_state, codex_skill) {
+        (CodexHookState::Installed, true) => "INSTALLED (notify hook + /pokecompanion)",
+        (CodexHookState::Installed, false) => {
+            "partial (notify hook only — run `poke integrations install codex` to add /pokecompanion)"
+        }
+        (CodexHookState::Misplaced, _) => {
+            "MISPLACED in subtable (run `poke integrations install codex` to repair)"
+        }
+        (CodexHookState::CustomNotify, true) => {
+            "INSTALLED (/pokecompanion skill; custom notify preserved)"
+        }
+        (CodexHookState::CustomNotify, false) => "not installed (custom notify configured)",
+        (CodexHookState::InvalidConfig, _) => "invalid TOML (refusing to modify)",
+        (CodexHookState::NotInstalled, true) => {
+            "partial (/pokecompanion only — run `poke integrations install codex` to add notify)"
+        }
+        (CodexHookState::NotInstalled, false) => "not installed",
+    };
+
+    println!(
+        "poke AI tool integrations (auto-launch hooks + /pokecompanion skill/plugin; passive log tailing always works):"
+    );
+    println!("  agy    : {} ({})", fmt_status(agy_st), agy_dir.display());
     println!(
         "  claude : {} ({})",
-        if claude_installed {
-            "INSTALLED"
-        } else {
-            "not installed"
-        },
+        fmt_status(claude_st),
         claude_path.display()
     );
     println!("  codex  : {} ({})", codex_label, codex_path.display());
     println!(
         "  gemini : {} ({})",
-        if gemini_installed {
-            "INSTALLED"
-        } else {
-            "not installed"
-        },
+        fmt_status(gemini_st),
         gemini_path.display()
     );
-    println!("  agy    : passive transcript watcher (no global hook file needed)");
     Ok(())
 }
 
@@ -366,26 +593,73 @@ pub fn install_hooks(provider: Option<&str>) -> Result<()> {
     install_hooks_in(&home, provider)
 }
 
+pub fn install_integrations(provider: Option<&str>) -> Result<()> {
+    install_hooks(provider)
+}
+
+pub fn install_integrations_in(home: &Path, provider: Option<&str>) -> Result<()> {
+    install_hooks_in(home, provider)
+}
+
 pub fn install_hooks_in(home: &Path, provider: Option<&str>) -> Result<()> {
     let targets: Vec<&str> = match provider {
-        Some(p) => vec![p],
-        None => vec!["claude", "codex", "gemini"],
+        Some(p) => match normalize_integration_provider(p) {
+            Some(norm) => vec![norm],
+            None => {
+                println!(
+                    "Unknown provider '{p}' (supported: agy, claude, codex, gemini)."
+                );
+                return Ok(());
+            }
+        },
+        None => {
+            let detected = detect_installed_providers_in(home);
+            if detected.is_empty() {
+                println!(
+                    "No supported AI tool directories detected under {}. Pass a provider explicitly: agy, claude, codex, or gemini.",
+                    home.display()
+                );
+                return Ok(());
+            }
+            detected
+        }
     };
 
     for p in targets {
         match p {
+            "agy" => {
+                let (plugin_dir, changed) = install_agy_plugin_in(home)?;
+                if changed {
+                    println!(
+                        "Installed Antigravity plugin (SessionStart auto-launch + /pokecompanion) in {}.",
+                        plugin_dir.display()
+                    );
+                } else {
+                    println!(
+                        "Antigravity plugin is already up to date in {}.",
+                        plugin_dir.display()
+                    );
+                }
+            }
             "claude" => {
                 let (path, changed) = install_json_hooks(
                     &home.join(".claude").join("settings.json"),
                     CLAUDE_HOOK_EVENTS,
                 )?;
+                let (skill_path, skill_changed) = install_skill_file_in(home, "claude")?;
                 if changed {
                     println!(
-                        "Installed Claude Code hooks in {} (backup saved to .json.poke.bak).",
+                        "Installed Claude Code hooks (SessionStart + Stop + PostToolUse) in {} (backup saved to .json.poke.bak).",
                         path.display()
                     );
                 } else {
                     println!("Claude Code hooks are already installed in {}.", path.display());
+                }
+                if skill_changed {
+                    println!(
+                        "Installed Claude Code /pokecompanion skill in {}.",
+                        skill_path.display()
+                    );
                 }
             }
             "gemini" => {
@@ -393,18 +667,33 @@ pub fn install_hooks_in(home: &Path, provider: Option<&str>) -> Result<()> {
                     &home.join(".gemini").join("settings.json"),
                     GEMINI_HOOK_EVENTS,
                 )?;
+                let (skill_path, skill_changed) = install_skill_file_in(home, "gemini")?;
+                let (cmd_path, cmd_changed) = install_gemini_command_in(home)?;
                 if changed {
                     println!(
-                        "Installed Gemini CLI hooks in {} (backup saved to .json.poke.bak).",
+                        "Installed Gemini CLI hooks (SessionStart + AfterAgent + AfterTool) in {} (backup saved to .json.poke.bak).",
                         path.display()
                     );
                 } else {
                     println!("Gemini CLI hooks are already installed in {}.", path.display());
                 }
+                if skill_changed {
+                    println!(
+                        "Installed Gemini CLI /pokecompanion skill in {}.",
+                        skill_path.display()
+                    );
+                }
+                if cmd_changed {
+                    println!(
+                        "Installed Gemini CLI /pokecompanion command in {}.",
+                        cmd_path.display()
+                    );
+                }
             }
             "codex" => {
                 let (path, outcome) =
                     install_codex_hook(&home.join(".codex").join("config.toml"))?;
+                let (skill_path, skill_changed) = install_skill_file_in(home, "codex")?;
                 match outcome {
                     CodexInstallOutcome::Installed => {
                         println!(
@@ -415,6 +704,12 @@ pub fn install_hooks_in(home: &Path, provider: Option<&str>) -> Result<()> {
                     CodexInstallOutcome::RepairedMisplaced => {
                         println!(
                             "Repaired misplaced Codex CLI notify hook to root table in {} (backup saved to .toml.poke.bak).",
+                            path.display()
+                        );
+                    }
+                    CodexInstallOutcome::UpgradedLegacy => {
+                        println!(
+                            "Upgraded Codex CLI notify hook with auto-launch in {} (backup saved to .toml.poke.bak).",
                             path.display()
                         );
                     }
@@ -431,12 +726,15 @@ pub fn install_hooks_in(home: &Path, provider: Option<&str>) -> Result<()> {
                         );
                     }
                 }
-            }
-            "agy" => {
-                println!("agy: passive native transcript tailing is already active out of the box.");
+                if skill_changed {
+                    println!(
+                        "Installed Codex /pokecompanion skill in {}.",
+                        skill_path.display()
+                    );
+                }
             }
             other => {
-                println!("Unknown provider '{other}' (supported: claude, codex, gemini, agy).");
+                println!("Unknown provider '{other}' (supported: agy, claude, codex, gemini).");
             }
         }
     }
@@ -448,32 +746,170 @@ pub fn uninstall_hooks(provider: Option<&str>) -> Result<()> {
     uninstall_hooks_in(&home, provider)
 }
 
+pub fn uninstall_integrations(provider: Option<&str>) -> Result<()> {
+    uninstall_hooks(provider)
+}
+
+pub fn uninstall_integrations_in(home: &Path, provider: Option<&str>) -> Result<()> {
+    uninstall_hooks_in(home, provider)
+}
+
 pub fn uninstall_hooks_in(home: &Path, provider: Option<&str>) -> Result<()> {
     let targets: Vec<&str> = match provider {
-        Some(p) => vec![p],
-        None => vec!["claude", "codex", "gemini"],
+        Some(p) => match normalize_integration_provider(p) {
+            Some(norm) => vec![norm],
+            None => {
+                println!("{p}: no global integration files managed by poke.");
+                return Ok(());
+            }
+        },
+        None => vec!["agy", "claude", "codex", "gemini"],
     };
     for p in targets {
         match p {
+            "agy" => {
+                uninstall_agy_plugin_in(home)?;
+            }
             "claude" => {
                 uninstall_json_hooks(
                     &home.join(".claude").join("settings.json"),
                     CLAUDE_HOOK_EVENTS,
                 )?;
+                uninstall_skill_file_in(home, "claude")?;
             }
             "gemini" => {
                 uninstall_json_hooks(
                     &home.join(".gemini").join("settings.json"),
                     GEMINI_HOOK_EVENTS,
                 )?;
+                uninstall_skill_file_in(home, "gemini")?;
+                uninstall_gemini_command_in(home)?;
             }
             "codex" => {
                 uninstall_codex_hook(&home.join(".codex").join("config.toml"))?;
+                uninstall_skill_file_in(home, "codex")?;
             }
             _ => {
-                println!("{p}: no global hook files managed by poke.");
+                println!("{p}: no global integration files managed by poke.");
             }
         }
+    }
+    Ok(())
+}
+
+fn write_managed_asset(path: &Path, content: &[u8]) -> Result<bool> {
+    let existing = read_existing_file(path)?;
+    write_config_atomically(path, existing.as_ref(), content, None)
+}
+
+fn remove_if_empty_dir(dir: &Path) {
+    if let Ok(mut entries) = fs::read_dir(dir)
+        && entries.next().is_none()
+    {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+fn install_agy_plugin_in(home: &Path) -> Result<(PathBuf, bool)> {
+    let plugin_dir = agy_plugin_dir_in(home);
+    let target_os = if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "macos"
+    };
+    let hooks_json = render_agy_hooks_json_for_os(target_os);
+
+    let mut changed = false;
+    changed |= write_managed_asset(&plugin_dir.join("plugin.json"), AGY_PLUGIN_JSON.as_bytes())?;
+    changed |= write_managed_asset(&plugin_dir.join("hooks.json"), hooks_json.as_bytes())?;
+    changed |= write_managed_asset(
+        &plugin_dir.join("assets").join("logo.svg"),
+        AGY_LOGO_SVG.as_bytes(),
+    )?;
+    changed |= write_managed_asset(&plugin_dir.join("README.md"), AGY_README_MD.as_bytes())?;
+    changed |= write_managed_asset(
+        &plugin_dir
+            .join("skills")
+            .join("pokecompanion")
+            .join("SKILL.md"),
+        POKECOMPANION_SKILL_MD.as_bytes(),
+    )?;
+    Ok((plugin_dir, changed))
+}
+
+fn uninstall_agy_plugin_in(home: &Path) -> Result<()> {
+    let plugin_dir = agy_plugin_dir_in(home);
+    if !plugin_dir.exists() {
+        return Ok(());
+    }
+    let managed_files = [
+        plugin_dir.join("plugin.json"),
+        plugin_dir.join("hooks.json"),
+        plugin_dir.join("README.md"),
+        plugin_dir.join("assets").join("logo.svg"),
+        plugin_dir
+            .join("skills")
+            .join("pokecompanion")
+            .join("SKILL.md"),
+    ];
+    let mut removed_any = false;
+    for file in &managed_files {
+        if file.exists() {
+            fs::remove_file(file)
+                .with_context(|| format!("Failed to remove {}", file.display()))?;
+            removed_any = true;
+        }
+    }
+    remove_if_empty_dir(&plugin_dir.join("assets"));
+    remove_if_empty_dir(&plugin_dir.join("skills").join("pokecompanion"));
+    remove_if_empty_dir(&plugin_dir.join("skills"));
+    remove_if_empty_dir(&plugin_dir);
+    if removed_any {
+        println!(
+            "Removed Antigravity plugin from {}.",
+            plugin_dir.display()
+        );
+    }
+    Ok(())
+}
+
+fn install_skill_file_in(home: &Path, provider: &str) -> Result<(PathBuf, bool)> {
+    let path = skill_path_in(home, provider)
+        .ok_or_else(|| anyhow!("Unsupported skill provider: {provider}"))?;
+    let changed = write_managed_asset(&path, POKECOMPANION_SKILL_MD.as_bytes())?;
+    Ok((path, changed))
+}
+
+fn uninstall_skill_file_in(home: &Path, provider: &str) -> Result<()> {
+    let Some(path) = skill_path_in(home, provider) else {
+        return Ok(());
+    };
+    if path.exists() {
+        fs::remove_file(&path)
+            .with_context(|| format!("Failed to remove {}", path.display()))?;
+        if let Some(parent) = path.parent() {
+            remove_if_empty_dir(parent);
+        }
+        println!("Removed /pokecompanion skill from {}.", path.display());
+    }
+    Ok(())
+}
+
+fn install_gemini_command_in(home: &Path) -> Result<(PathBuf, bool)> {
+    let path = gemini_command_path_in(home);
+    let changed = write_managed_asset(&path, GEMINI_COMMAND_TOML.as_bytes())?;
+    Ok((path, changed))
+}
+
+fn uninstall_gemini_command_in(home: &Path) -> Result<()> {
+    let path = gemini_command_path_in(home);
+    if path.exists() {
+        fs::remove_file(&path)
+            .with_context(|| format!("Failed to remove {}", path.display()))?;
+        if let Some(parent) = path.parent() {
+            remove_if_empty_dir(parent);
+        }
+        println!("Removed Gemini CLI /pokecompanion command from {}.", path.display());
     }
     Ok(())
 }
@@ -823,16 +1259,27 @@ fn uninstall_json_hooks(path: &Path, events: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
+fn array_matches_cmd(arr: &Array, expected: &[&str]) -> bool {
+    arr.len() == expected.len()
+        && arr
+            .iter()
+            .zip(expected.iter())
+            .all(|(val, exp)| val.as_str() == Some(*exp))
+}
+
+fn is_current_codex_notify(item: &Item) -> bool {
+    item.as_value()
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| array_matches_cmd(arr, CODEX_NOTIFY_CMD))
+}
+
 fn is_owned_codex_notify(item: &Item) -> bool {
-    let Some(arr) = item.as_value().and_then(|v| v.as_array()) else {
-        return false;
-    };
-    if arr.len() != CODEX_NOTIFY_CMD.len() {
-        return false;
-    }
-    arr.iter()
-        .zip(CODEX_NOTIFY_CMD.iter())
-        .all(|(val, expected)| val.as_str() == Some(*expected))
+    item.as_value()
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| {
+            array_matches_cmd(arr, CODEX_NOTIFY_CMD)
+                || array_matches_cmd(arr, CODEX_NOTIFY_CMD_LEGACY)
+        })
 }
 
 fn table_has_misplaced_owned_notify(table: &Table, is_root: bool) -> bool {
@@ -960,10 +1407,13 @@ fn install_codex_hook(path: &Path) -> Result<(PathBuf, CodexInstallOutcome)> {
         if !is_owned_codex_notify(root_notify) {
             return Ok((path.to_path_buf(), CodexInstallOutcome::SkippedCustomNotify));
         }
-        // Already installed at root; clean up any leftover misplaced copy in subtables if present.
+        let is_legacy = !is_current_codex_notify(root_notify);
         let repaired = remove_misplaced_owned_notify(doc.as_table_mut(), true);
-        if !repaired {
+        if !repaired && !is_legacy {
             return Ok((path.to_path_buf(), CodexInstallOutcome::AlreadyInstalled));
+        }
+        if is_legacy {
+            doc.as_table_mut().insert("notify", build_codex_notify_item());
         }
         let rendered = normalize_trailing_newline(doc.to_string());
         verify_toml_root_notify(&rendered, true, path)?;
@@ -973,7 +1423,12 @@ fn install_codex_hook(path: &Path) -> Result<(PathBuf, CodexInstallOutcome)> {
             rendered.as_bytes(),
             Some("toml.poke.bak"),
         )?;
-        return Ok((path.to_path_buf(), CodexInstallOutcome::RepairedMisplaced));
+        let outcome = if is_legacy {
+            CodexInstallOutcome::UpgradedLegacy
+        } else {
+            CodexInstallOutcome::RepairedMisplaced
+        };
+        return Ok((path.to_path_buf(), outcome));
     }
 
     let repaired = remove_misplaced_owned_notify(doc.as_table_mut(), true);

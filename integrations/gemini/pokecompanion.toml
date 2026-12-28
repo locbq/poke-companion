@@ -1,0 +1,12 @@
+description = "Open, stop, check status, or pin a task in Poke Companion"
+prompt = """
+Handle the user's `/pokecompanion` request using the local `poke` CLI (never run bare `poke` with no subcommand, as it launches the GUI in the foreground and blocks):
+- No arguments (or `open` / `show` / `start`): run `poke pet`
+- `hub` / `menu` / `settings`: run `poke pet --hub`
+- `stop` / `close` / `quit`: run `poke pet --stop`
+- `status` / `stats`: run `poke status` and report the summary concisely
+- `task clear`: run `poke task --clear`
+- `task <text>`: run `poke task <text>`
+
+User arguments: {{args}}
+"""

@@ -1,0 +1,12 @@
+{
+  "name": "poke-companion",
+  "displayName": "Poke Companion",
+  "description": "Launch and control your floating Poke Companion desktop partner with automatic session launch and /pokecompanion chat commands.",
+  "version": "0.2.14",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/pokecompanion",
+    "/pokecompanion status",
+    "/pokecompanion hub"
+  ]
+}

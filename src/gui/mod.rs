@@ -37,7 +37,8 @@ use crate::signals::CompanionMood;
 use crate::signals::connectors::{
     ConnectorStatus, ConnectorUpdate, spawn_connector_daemon_with_options,
 };
-use crate::signals::hooks::{install_hooks, uninstall_hooks};
+use crate::signals::hooks::{install_integrations, uninstall_integrations};
+use crate::startup;
 use crate::signals::task_context::{
     ActiveTaskDisplay, PinnedTask, SessionTaskTracker, TaskPhase, TaskUpdate,
     is_valid_custom_ticket_pattern,
@@ -81,6 +82,10 @@ pub enum GuiAction {
     SetPetSize(String),
     SetPacing(PacingPreset),
     ToggleAudio,
+    SetAudioVolume {
+        volume: f32,
+        persist: bool,
+    },
     TestChime,
     ToggleGentleRoam,
     TogglePetSpeech,
@@ -94,6 +99,8 @@ pub enum GuiAction {
         enabled: bool,
     },
     TogglePresenceFallback(bool),
+    ToggleAutoLaunchOnAiSession(bool),
+    ToggleLaunchAtStartup(bool),
     InstallHook(String),
     UninstallHook(String),
     RefreshConnectors,
@@ -281,6 +288,7 @@ struct PokeGuiApp {
     hub_open: bool,
     hub_just_opened: bool,
     hub: HubState,
+    startup_enabled: bool,
     overlay_sync: OverlaySync,
 
     // Single-instance OS lock & authenticated control channel (held for full GUI lifetime)
@@ -386,6 +394,7 @@ impl PokeGuiApp {
             hub_open: needs_starter,
             hub_just_opened: needs_starter,
             hub,
+            startup_enabled: startup::is_startup_enabled(),
             overlay_sync,
             instance_guard,
             pack_rx: None,
@@ -666,9 +675,14 @@ impl PokeGuiApp {
     }
 
     fn poll_background_events(&mut self, ctx: &egui::Context) {
-        // 0. Authenticated single-instance control channel commands (Focus / Shutdown)
+        // 0. Authenticated single-instance control channel commands (ShowPet / Focus / Shutdown)
         for cmd in self.instance_guard.drain_commands() {
             match cmd {
+                GuiControlCommand::ShowPet => {
+                    self.last_activity_at = Instant::now();
+                    self.pet_visible = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                }
                 GuiControlCommand::Focus => {
                     self.last_activity_at = Instant::now();
                     self.pet_visible = true;
@@ -1156,6 +1170,12 @@ impl PokeGuiApp {
                     play_sfx(&self.config.audio, SfxKind::LevelUp);
                 }
             }
+            GuiAction::SetAudioVolume { volume, persist } => {
+                self.config.audio.volume = volume.clamp(0.0, 1.0);
+                if persist {
+                    let _ = self.config.save(&self.paths);
+                }
+            }
             GuiAction::TestChime => {
                 let mut tmp = self.config.audio.clone();
                 tmp.enabled = true;
@@ -1277,24 +1297,67 @@ impl PokeGuiApp {
                 }
                 self.conn_refresh.store(true, Ordering::Release);
             }
-            GuiAction::InstallHook(prov) => match install_hooks(Some(&prov)) {
+            GuiAction::ToggleAutoLaunchOnAiSession(enabled) => {
+                self.config.connections.auto_launch_on_ai_session = enabled;
+                let _ = self.config.save(&self.paths);
+                if let Ok(mut g) = self.conn_cfg.write() {
+                    *g = self.config.connections.clone();
+                }
+                self.hub.status_banner = Some(if enabled {
+                    "Auto-launch enabled: starting a hooked AI session will relaunch the pet if closed."
+                        .to_string()
+                } else {
+                    "Auto-launch paused: hooks still track EXP without relaunching the pet."
+                        .to_string()
+                });
+            }
+            GuiAction::ToggleLaunchAtStartup(enabled) => {
+                let res = if enabled {
+                    startup::enable_startup()
+                } else {
+                    startup::disable_startup()
+                };
+                match res {
+                    Ok(st) => {
+                        self.startup_enabled = st.enabled;
+                        self.hub.status_banner = Some(if st.enabled {
+                            format!(
+                                "Launch at computer startup enabled ({}).",
+                                st.mechanism
+                            )
+                        } else {
+                            format!(
+                                "Launch at computer startup disabled ({}).",
+                                st.mechanism
+                            )
+                        });
+                    }
+                    Err(e) => {
+                        self.startup_enabled = startup::is_startup_enabled();
+                        self.hub.status_banner =
+                            Some(format!("Could not update Launch at Startup: {e}"));
+                    }
+                }
+            }
+            GuiAction::InstallHook(prov) => match install_integrations(Some(&prov)) {
                 Ok(()) => {
                     self.conn_refresh.store(true, Ordering::Release);
                     self.hub.status_banner = Some(format!(
-                        "Installed global hook for {prov} (original config backed up to .poke.bak)."
+                        "Installed {prov} integration (auto-launch hook + /pokecompanion skill; original config backed up to .poke.bak)."
                     ));
                 }
                 Err(e) => {
-                    self.hub.status_banner = Some(format!("Hook install failed: {e}"));
+                    self.hub.status_banner = Some(format!("Integration install failed: {e}"));
                 }
             },
-            GuiAction::UninstallHook(prov) => match uninstall_hooks(Some(&prov)) {
+            GuiAction::UninstallHook(prov) => match uninstall_integrations(Some(&prov)) {
                 Ok(()) => {
                     self.conn_refresh.store(true, Ordering::Release);
-                    self.hub.status_banner = Some(format!("Removed global hook for {prov}."));
+                    self.hub.status_banner =
+                        Some(format!("Removed {prov} integration (hooks + /pokecompanion)."));
                 }
                 Err(e) => {
-                    self.hub.status_banner = Some(format!("Hook uninstall failed: {e}"));
+                    self.hub.status_banner = Some(format!("Integration uninstall failed: {e}"));
                 }
             },
             GuiAction::RefreshConnectors => {
@@ -1789,6 +1852,7 @@ impl eframe::App for PokeGuiApp {
                 self.task_tracker.pinned_task(),
                 &self.connector_statuses,
                 self.pack_progress.as_ref(),
+                self.startup_enabled,
                 elapsed_ms,
             );
             pending_actions.extend(hub_actions);
