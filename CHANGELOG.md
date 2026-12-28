@@ -114,3 +114,16 @@ This release brings new improvements and refinements to **Poke Companion v0.2.14
 
 ### 🔧 Improvements & Bug Fixes
 - Add Pokemon sprite/item icons and refresh release/CI badges.
+
+## [v0.3.0] — 2026-12-28
+
+This release brings new improvements and refinements to **Poke Companion v0.3.0**.
+
+### ✨ New Features
+- Add OS startup, unified AI integrations, /pokecompanion skill, and chime volume slider.
+- Add HyperFrames 37s v3 demo project (excluding rendered videos).
+- Add 5-state task- and ticket-aware Pokemon dialogs.
+- Increase starter kit to 2,000P/10 Poke/5 Great Balls and tighten popup spacing.
+
+### 🔧 Improvements & Bug Fixes
+- Prevent multi-tick animated GIF upload requeue livelock.
