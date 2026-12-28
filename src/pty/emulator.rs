@@ -2,6 +2,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Widget;
+use unicode_width::UnicodeWidthStr;
 
 pub struct TerminalEmulator {
     parser: vt100::Parser,
@@ -77,6 +78,9 @@ impl Widget for TerminalPaneWidget<'_> {
                     continue;
                 };
                 if cell.is_wide_continuation() {
+                    if let Some(dst) = buf.cell_mut((area.x + col, area.y + row)) {
+                        dst.set_symbol("").set_skip(true);
+                    }
                     continue;
                 }
 
@@ -102,10 +106,24 @@ impl Widget for TerminalPaneWidget<'_> {
                 }
                 style = style.add_modifier(mods);
 
-                let text = cell.contents();
-                let sym = if text.is_empty() { " " } else { text.as_str() };
                 if let Some(dst) = buf.cell_mut((area.x + col, area.y + row)) {
-                    dst.set_symbol(sym).set_style(style);
+                    if cell.is_wide() && col + 1 >= max_cols {
+                        dst.set_symbol(" ").set_style(style).set_skip(false);
+                    } else if cell.has_contents() {
+                        let text = cell.contents();
+                        let sym = if text.is_empty()
+                            || (!text.is_ascii()
+                                && col + 1 >= max_cols
+                                && UnicodeWidthStr::width(text.as_str()) > 1)
+                        {
+                            " "
+                        } else {
+                            text.as_str()
+                        };
+                        dst.set_symbol(sym).set_style(style).set_skip(false);
+                    } else {
+                        dst.set_symbol(" ").set_style(style).set_skip(false);
+                    }
                 }
             }
         }
@@ -117,5 +135,50 @@ fn map_vt_color(c: vt100::Color) -> Color {
         vt100::Color::Default => Color::Reset,
         vt100::Color::Idx(i) => Color::Indexed(i),
         vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m1_wide_glyph_sets_skip_on_continuation_and_never_overflows_right_edge() {
+        // Screen is 12 cols wide; place '漢' at cols 0..2 and at cols 9..11 (with red bg).
+        let mut emu = TerminalEmulator::new(4, 12);
+        emu.process("漢2345678\x1b[41m漢\x1b[0m".as_bytes());
+        assert!(emu.screen().cell(0, 9).unwrap().is_wide());
+
+        // Render into a 10-col terminal pane right beside a simulated HUD border at col 10.
+        let mut buf = Buffer::empty(Rect::new(0, 0, 12, 4));
+        buf[(10, 0)].set_symbol("│");
+        TerminalPaneWidget::new(emu.screen(), true).render(Rect::new(0, 0, 10, 4), &mut buf);
+
+        // In-bounds wide cell at col 0..2 renders '漢' at col 0 and marks col 1 skipped + empty.
+        assert_eq!(buf[(0, 0)].symbol(), "漢");
+        assert!(!buf[(0, 0)].skip);
+        assert_eq!(buf[(1, 0)].symbol(), "");
+        assert!(buf[(1, 0)].skip);
+
+        // Wide cell at col 9 (`col + 1 >= max_cols`) must degrade to " " with cell style
+        // so it never overflows into the HUD border at col 10!
+        assert_eq!(buf[(9, 0)].symbol(), " ");
+        assert!(!buf[(9, 0)].skip);
+        assert_eq!(buf[(9, 0)].bg, Color::Indexed(1));
+        assert_eq!(buf[(10, 0)].symbol(), "│");
+        assert!(!buf[(10, 0)].skip);
+    }
+
+    #[test]
+    fn p11_empty_cells_render_space_fast_path_and_clear_stale_skip_flags() {
+        let emu = TerminalEmulator::new(2, 10);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 2));
+        // Simulate a reused buffer cell that previously had `skip = true`
+        buf[(3, 0)].set_symbol("").set_skip(true);
+
+        TerminalPaneWidget::new(emu.screen(), true).render(Rect::new(0, 0, 10, 2), &mut buf);
+
+        assert_eq!(buf[(3, 0)].symbol(), " ");
+        assert!(!buf[(3, 0)].skip);
     }
 }

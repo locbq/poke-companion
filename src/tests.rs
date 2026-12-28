@@ -1426,18 +1426,22 @@ fn transparent_overlay_titles_include_all_popups_and_exclude_trainer_hub() {
 
 #[test]
 fn codex_toml_hooks_preserve_root_scope_comments_tables_and_repair_misplaced() {
-    use crate::signals::hooks::{CodexHookState, codex_hook_state_in};
+    use crate::signals::hooks::{
+        CodexHookState, codex_hook_state_in, expected_codex_notify_cmd,
+    };
 
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();
     let codex_path = home.join(".codex").join("config.toml");
     std::fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+    let expected_cmd: Vec<&str> = expected_codex_notify_cmd().to_vec();
 
     // 1. Empty TOML install/uninstall
     std::fs::write(&codex_path, "").unwrap();
     assert!(!is_hook_installed_in(home, "codex"));
     install_hooks_in(home, Some("codex")).unwrap();
     assert!(is_hook_installed_in(home, "codex"));
+    assert_eq!(codex_hook_state_in(home), CodexHookState::Installed);
     let parsed: toml::Value =
         toml::from_str(&std::fs::read_to_string(&codex_path).unwrap()).unwrap();
     assert_eq!(
@@ -1447,27 +1451,23 @@ fn codex_toml_hooks_preserve_root_scope_comments_tables_and_repair_misplaced() {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec![
-            "poke",
-            "hook-emit",
-            "--provider",
-            "codex",
-            "--event",
-            "turn",
-            "--auto-launch"
-        ]
+        expected_cmd
     );
     uninstall_hooks_in(home, Some("codex")).unwrap();
     assert!(!is_hook_installed_in(home, "codex"));
 
-    // 1b. Legacy 6-arg Codex notify is recognized, upgraded to `--auto-launch`, and cleanly uninstalled
+    // 1b. Legacy 6-arg Codex notify reports LegacyInstalled (`is_hook_installed_in == false`),
+    // upgrades cleanly to `expected_codex_notify_cmd()`, and uninstalls cleanly
     std::fs::write(
         &codex_path,
         "notify = [\"poke\", \"hook-emit\", \"--provider\", \"codex\", \"--event\", \"turn\"] # poke-cli-wrapper hook\n",
     )
     .unwrap();
-    assert!(is_hook_installed_in(home, "codex"));
+    assert_eq!(codex_hook_state_in(home), CodexHookState::LegacyInstalled);
+    assert!(!is_hook_installed_in(home, "codex"));
     install_hooks_in(home, Some("codex")).unwrap();
+    assert_eq!(codex_hook_state_in(home), CodexHookState::Installed);
+    assert!(is_hook_installed_in(home, "codex"));
     let upgraded: toml::Value =
         toml::from_str(&std::fs::read_to_string(&codex_path).unwrap()).unwrap();
     assert_eq!(
@@ -1477,18 +1477,39 @@ fn codex_toml_hooks_preserve_root_scope_comments_tables_and_repair_misplaced() {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec![
-            "poke",
-            "hook-emit",
-            "--provider",
-            "codex",
-            "--event",
-            "turn",
-            "--auto-launch"
-        ]
+        expected_cmd
     );
     uninstall_hooks_in(home, Some("codex")).unwrap();
     assert!(!is_hook_installed_in(home, "codex"));
+
+    // On Unix, legacy bare 7-arg notify is also recognized as LegacyInstalled and upgraded to the
+    // PATH-safe `/bin/sh -c` wrapper.
+    #[cfg(unix)]
+    {
+        std::fs::write(
+            &codex_path,
+            "notify = [\"poke\", \"hook-emit\", \"--provider\", \"codex\", \"--event\", \"turn\", \"--auto-launch\"] # poke-cli-wrapper hook\n",
+        )
+        .unwrap();
+        assert_eq!(codex_hook_state_in(home), CodexHookState::LegacyInstalled);
+        assert!(!is_hook_installed_in(home, "codex"));
+        install_hooks_in(home, Some("codex")).unwrap();
+        assert_eq!(codex_hook_state_in(home), CodexHookState::Installed);
+        assert!(is_hook_installed_in(home, "codex"));
+        let upgraded_unix: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&codex_path).unwrap()).unwrap();
+        assert_eq!(
+            upgraded_unix["notify"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected_cmd
+        );
+        uninstall_hooks_in(home, Some("codex")).unwrap();
+        assert!(!is_hook_installed_in(home, "codex"));
+    }
 
     // 2. Root settings + multiple tables + comments containing marker; 2 install/uninstall cycles
     let complex_toml = concat!(
@@ -5180,6 +5201,363 @@ fn wave1_signals_h13_h16_h23_h24_m24_m25_m27_m29_end_to_end() {
         !commit_ev.summary.contains("tok_secret_999"),
         "commit summary leaked secret: {}",
         commit_ev.summary
+    );
+}
+
+#[test]
+fn wave2_c9_hook_and_log_tail_cross_source_dedup_nested_ids_and_inode_none() {
+    use crate::signals::hooks::resolve_hook_emit_with_context;
+    use crate::signals::log_tail::ProviderLogTracker;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    let dex = Pokedex::load(&[1]).unwrap();
+    let cfg = AppConfig::default();
+    let mut store = Store::open(&paths.db_file, "Red").unwrap();
+    GameEngine::choose_starter(&mut store, &dex, 25, None, 99999).unwrap();
+
+    // 1. Codex: nested payload.thread_id in rollout JSONL matches Codex hook thread-id -> single turn
+    let codex_root = tmp.path().join("codex_sessions");
+    std::fs::create_dir_all(&codex_root).unwrap();
+    let rollout_path = codex_root.join("rollout-2026-01-01-thr-77.jsonl");
+    std::fs::write(&rollout_path, "").unwrap();
+    let t0 = Instant::now();
+    let mut codex_tracker = ProviderLogTracker::new("codex", "codex", vec![codex_root], t0);
+    codex_tracker.set_enabled(true);
+    let _ = codex_tracker.poll(t0);
+    std::fs::write(
+        &rollout_path,
+        "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\",\"thread_id\":\"thr-77\",\"turn_id\":\"turn-1\"}}\n",
+    )
+    .unwrap();
+    let codex_events = codex_tracker.poll(t0 + Duration::from_secs(2));
+    let log_codex_ev = codex_events
+        .into_iter()
+        .find(|e| e.kind == crate::game::TaskSignalKind::AiTurn)
+        .expect("Codex rollout JSONL should emit AiTurn");
+    let hook_codex_ev = resolve_hook_emit_with_context(
+        "codex",
+        "turn",
+        None,
+        Some(r#"{"type":"agent-turn-complete","thread-id":"thr-77","turn-id":"turn-1"}"#),
+        None,
+        None,
+        None,
+    )
+    .expect("Codex hook payload should emit AiTurn");
+    assert!(log_codex_ev.session_key.is_some());
+    assert_eq!(
+        log_codex_ev.session_key, hook_codex_ev.session_key,
+        "Codex log tail nested thread_id and hook thread-id must produce identical session_key"
+    );
+
+    let r1 = GameEngine::award_signal_event(&mut store, &dex, &cfg, &hook_codex_ev).unwrap();
+    assert!(r1.exp_gained > 0);
+    let r2 = GameEngine::award_signal_event(&mut store, &dex, &cfg, &log_codex_ev).unwrap();
+    assert_eq!(
+        r2.exp_gained, 0,
+        "matching Codex hook + log_tail turn must deduplicate in SQLite"
+    );
+
+    // 2. Gemini: root sessionId in whole-file JSON matches Gemini hook sessionId -> single turn
+    let gemini_root = tmp.path().join("gemini_tmp");
+    std::fs::create_dir_all(&gemini_root).unwrap();
+    let chat_path = gemini_root.join("session-chat.json");
+    std::fs::write(&chat_path, r#"{"sessionId":"gem-88","messages":[]}"#).unwrap();
+    let mut gemini_tracker = ProviderLogTracker::new("gemini", "gemini", vec![gemini_root], t0);
+    gemini_tracker.set_enabled(true);
+    let _ = gemini_tracker.poll(t0);
+    std::fs::write(
+        &chat_path,
+        r#"{"sessionId":"gem-88","messages":[{"type":"user","content":"hi"},{"type":"gemini","content":"done"}]}"#,
+    )
+    .unwrap();
+    let gemini_events = gemini_tracker.poll(t0 + Duration::from_secs(2));
+    let log_gem_ev = gemini_events
+        .into_iter()
+        .find(|e| e.kind == crate::game::TaskSignalKind::AiTurn)
+        .expect("Gemini JSON chat should emit AiTurn");
+    let hook_gem_ev = resolve_hook_emit_with_context(
+        "gemini",
+        "stop",
+        None,
+        None,
+        Some(r#"{"sessionId":"gem-88"}"#),
+        None,
+        None,
+    )
+    .expect("Gemini stop hook should emit AiTurn");
+    assert!(log_gem_ev.session_key.is_some());
+    assert_eq!(log_gem_ev.session_key, hook_gem_ev.session_key);
+
+    let g1 = GameEngine::award_signal_event(&mut store, &dex, &cfg, &hook_gem_ev).unwrap();
+    assert!(g1.exp_gained > 0);
+    let g2 = GameEngine::award_signal_event(&mut store, &dex, &cfg, &log_gem_ev).unwrap();
+    assert_eq!(
+        g2.exp_gained, 0,
+        "matching Gemini hook + log_tail turn must deduplicate in SQLite"
+    );
+
+    // 3. Log file with NO canonical session ID emits `session_key: None` (never opaque inode hash)
+    let claude_root = tmp.path().join("claude_no_id");
+    std::fs::create_dir_all(&claude_root).unwrap();
+    let no_id_path = claude_root.join("anon.jsonl");
+    std::fs::write(&no_id_path, "").unwrap();
+    let mut claude_tracker = ProviderLogTracker::new("claude", "claude", vec![claude_root], t0);
+    claude_tracker.set_enabled(true);
+    let _ = claude_tracker.poll(t0);
+    std::fs::write(
+        &no_id_path,
+        "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n",
+    )
+    .unwrap();
+    let claude_events = claude_tracker.poll(t0 + Duration::from_secs(2));
+    let anon_ev = claude_events
+        .into_iter()
+        .find(|e| e.kind == crate::game::TaskSignalKind::AiTurn)
+        .expect("Claude JSONL should emit AiTurn");
+    assert_eq!(
+        anon_ev.session_key, None,
+        "inode identity must never be emitted as a canonical session_key"
+    );
+}
+
+#[test]
+fn wave2_h20_h21_m31_c15_m35_hooks_symlinks_partial_json_agy_and_startup() {
+    use crate::startup::{
+        StartupTarget, linux_autostart_path_with_xdg, render_linux_desktop_entry,
+    };
+    use std::path::{Path, PathBuf};
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+
+    // H21: Partial Claude JSON hooks (only Stop, missing other events) -> is_hook_installed_in == false
+    let claude_settings = home.join(".claude").join("settings.json");
+    let legacy_partial = serde_json::json!({
+        "hooks": {
+            "Stop": [
+                {
+                    "hooks": [
+                        { "type": "command", "command": "third-party-keep" },
+                        { "type": "command", "command": "poke hook-emit --provider claude --event stop" }
+                    ]
+                }
+            ]
+        }
+    });
+    std::fs::write(
+        &claude_settings,
+        serde_json::to_string_pretty(&legacy_partial).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        !is_hook_installed_in(&home, "claude"),
+        "partial JSON hooks must NOT report installed"
+    );
+
+    // Upgrading legacy bare JSON hook installs all events cleanly with zero duplicates and keeps sibling
+    install_hooks_in(&home, Some("claude")).unwrap();
+    install_hooks_in(&home, Some("claude")).unwrap();
+    assert!(is_hook_installed_in(&home, "claude"));
+    let upgraded: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&claude_settings).unwrap()).unwrap();
+    let stop_cmds: Vec<String> = upgraded["hooks"]["Stop"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| g["hooks"].as_array().into_iter().flatten())
+        .filter_map(|h| h.get("command").and_then(|c| c.as_str()).map(String::from))
+        .collect();
+    assert!(stop_cmds.iter().any(|c| c == "third-party-keep"));
+    assert_eq!(
+        stop_cmds
+            .iter()
+            .filter(|c| c.contains("poke hook-emit"))
+            .count(),
+        1,
+        "legacy JSON hook upgrade must not create duplicate poke entries: {stop_cmds:?}"
+    );
+    uninstall_hooks_in(&home, Some("claude")).unwrap();
+    assert!(!is_hook_installed_in(&home, "claude"));
+
+    // H20 (Unix): Symlinked settings.json stays a symlink across install/uninstall, and dangling
+    // skill symlink is cleanly removed on uninstall.
+    #[cfg(unix)]
+    {
+        let dotfiles = tmp.path().join("dotfiles");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let target_json = dotfiles.join("claude_settings.json");
+        std::fs::write(&target_json, "{}\n").unwrap();
+        std::fs::remove_file(&claude_settings).unwrap();
+        std::os::unix::fs::symlink(&target_json, &claude_settings).unwrap();
+
+        install_hooks_in(&home, Some("claude")).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&claude_settings)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "install must preserve symlinked settings.json"
+        );
+        assert!(is_hook_installed_in(&home, "claude"));
+
+        let skill_path = home
+            .join(".claude")
+            .join("skills")
+            .join("pokecompanion")
+            .join("SKILL.md");
+        let _ = std::fs::remove_file(&skill_path);
+        std::os::unix::fs::symlink(tmp.path().join("nonexistent-target.md"), &skill_path).unwrap();
+        uninstall_hooks_in(&home, Some("claude")).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&claude_settings)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "uninstall must preserve symlinked settings.json"
+        );
+        assert!(
+            std::fs::symlink_metadata(&skill_path).is_err(),
+            "uninstall must remove dangling skill symlink"
+        );
+    }
+
+    // M31: Antigravity requires BOTH plugin.json and hooks.json to report installed
+    install_hooks_in(&home, Some("agy")).unwrap();
+    assert!(is_hook_installed_in(&home, "agy"));
+    let agy_plugin_json = home
+        .join(".gemini")
+        .join("config")
+        .join("plugins")
+        .join("poke-companion")
+        .join("plugin.json");
+    assert!(agy_plugin_json.is_file());
+    std::fs::remove_file(&agy_plugin_json).unwrap();
+    assert!(
+        !is_hook_installed_in(&home, "agy"),
+        "missing plugin.json must cause agy hook status to report false"
+    );
+
+    // C15 + M35: .desktop rejects control chars, escapes % and \, and honors absolute XDG_CONFIG_HOME
+    for bad_prog in ["/opt/poke\nExec=evil", "/opt/poke\rbad", "/opt/poke\0nul"] {
+        let bad = StartupTarget {
+            program: PathBuf::from(bad_prog),
+            args: vec!["pet".to_string()],
+        };
+        assert!(render_linux_desktop_entry(&bad).is_err());
+    }
+    let tricky = StartupTarget {
+        program: PathBuf::from(r"/opt/100% poke\bin/poke"),
+        args: vec!["--flag=%U".to_string()],
+    };
+    let entry = render_linux_desktop_entry(&tricky).unwrap();
+    assert!(entry.contains("100%%"), "expected escaped percent: {entry}");
+    assert!(entry.contains("%%U"), "expected escaped field code: {entry}");
+    assert!(
+        entry.contains(r"\\\\"),
+        "expected double-layer backslash escaping in desktop entry: {entry}"
+    );
+    assert_eq!(
+        linux_autostart_path_with_xdg(&home, Some(Path::new("/custom/xdg"))),
+        PathBuf::from("/custom/xdg/autostart/poke-companion.desktop")
+    );
+    assert_eq!(
+        linux_autostart_path_with_xdg(&home, Some(Path::new("relative/xdg"))),
+        home.join(".config/autostart/poke-companion.desktop")
+    );
+}
+
+#[test]
+fn wave2_h31_narrow_hud_bar_and_m2_m3_m4_pty_controls() {
+    use crate::pty::{encode_key_event, encode_paste, matches_focus_hotkey};
+    use crate::signals::CompanionMood;
+    use crate::ui::hud::{HudRenderState, render_bar};
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    // H31: Narrow 60-col HUD bar renders dynamic focus hotkey (`[F11]HUD`) and preserves alert toast
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    let dex = Pokedex::load(&[1]).unwrap();
+    let mut store = Store::open(&paths.db_file, "Red").unwrap();
+    GameEngine::choose_starter(&mut store, &dex, 25, None, 99999).unwrap();
+    let snap = store.load_snapshot().unwrap();
+
+    let hud_state = HudRenderState {
+        snapshot: &snap,
+        pokedex: &dex,
+        mood: CompanionMood::Celebrating,
+        hud_focused: false,
+        audio_enabled: true,
+        focus_hotkey_label: "f11",
+        provider_name: "claude",
+        toast: Some("WILD ALERT!"),
+        evolution_anim: None,
+        catch_anim: None,
+    };
+    let mut term = Terminal::new(TestBackend::new(60, 3)).unwrap();
+    term.draw(|f| render_bar(f, f.area(), &hud_state)).unwrap();
+    let rendered: String = term
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        rendered.contains("[F11]HUD"),
+        "HUD bar must display configured focus hotkey: {rendered}"
+    );
+    assert!(
+        !rendered.contains("[F2]HUD"),
+        "HUD bar must not hardcode [F2]HUD: {rendered}"
+    );
+    assert!(
+        rendered.contains("WILD ALERT!"),
+        "narrow 60-col HUD bar must preserve alert text: {rendered}"
+    );
+
+    // M2 + M3 + M4: Non-ASCII UTF-8 & modified arrow encoding, F11/exact-modifier hotkey, paste breakout guard
+    let mk_key = |code, modifiers| KeyEvent {
+        code,
+        modifiers,
+        kind: KeyEventKind::Press,
+        state: KeyEventState::NONE,
+    };
+    assert_eq!(
+        encode_key_event(
+            mk_key(KeyCode::Char('é'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+            false
+        ),
+        "é".as_bytes()
+    );
+    assert_eq!(
+        encode_key_event(mk_key(KeyCode::Right, KeyModifiers::CONTROL), false),
+        b"\x1b[1;5C"
+    );
+    assert_eq!(
+        encode_key_event(mk_key(KeyCode::Left, KeyModifiers::ALT), false),
+        b"\x1b[1;3D"
+    );
+    assert!(matches_focus_hotkey(
+        &mk_key(KeyCode::F(11), KeyModifiers::NONE),
+        "f11"
+    ));
+    assert!(!matches_focus_hotkey(
+        &mk_key(KeyCode::F(2), KeyModifiers::SHIFT),
+        "f2"
+    ));
+    let safe_paste = encode_paste("hello\x1b[201~evil\x1b[200~world", true);
+    assert!(safe_paste.starts_with(b"\x1b[200~"));
+    assert!(safe_paste.ends_with(b"\x1b[201~"));
+    let inner = &safe_paste[6..safe_paste.len() - 6];
+    assert!(
+        !inner.windows(6).any(|w| w == b"\x1b[201~" || w == b"\x1b[200~"),
+        "bracketed paste inner payload must not contain breakout escape sequences"
     );
 }
 

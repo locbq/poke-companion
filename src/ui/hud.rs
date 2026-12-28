@@ -15,6 +15,7 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub struct HudRenderState<'a> {
     pub snapshot: &'a TrainerSnapshot,
@@ -337,6 +338,40 @@ fn render_wild_box(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>) {
     }
 }
 
+fn truncate_bar_text(s: &str, max_width: usize) -> String {
+    if UnicodeWidthStr::width(s) <= max_width {
+        return s.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    if max_width == 1 {
+        return "…".to_string();
+    }
+    let target = max_width - 1;
+    let mut out = String::with_capacity(s.len());
+    let mut width = 0usize;
+    for ch in s.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        let w = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w == 0 {
+            if width <= target && !out.is_empty() {
+                out.push(ch);
+            }
+            continue;
+        }
+        if width + w > target {
+            break;
+        }
+        out.push(ch);
+        width += w;
+    }
+    out.push('…');
+    out
+}
+
 /// Renders the slim 3-row horizontal text HUD bar.
 pub fn render_bar(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>) {
     let border_color = if state.hud_focused {
@@ -356,6 +391,10 @@ pub fn render_bar(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
     let Some(partner) = &state.snapshot.active_partner else {
         return;
     };
@@ -367,68 +406,328 @@ pub fn render_bar(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>) {
     let display_name = partner.display_name(sp_name);
     let (into, span) = exp_progress_in_level(partner);
     let ratio = (into as f64 / span.max(1) as f64).clamp(0.0, 1.0);
-    let filled = (ratio * 10.0).round() as usize;
 
-    let mut spans = vec![
-        Span::styled(
-            format!(
-                " {}{} Lv.{} ",
-                display_name,
-                if partner.is_shiny { "★" } else { "" },
-                partner.level
-            ),
-            Style::default().fg(SOFT_WHITE).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("━".repeat(filled), Style::default().fg(EXP_CYAN)),
-        Span::styled("─".repeat(10 - filled), Style::default().fg(MUTED)),
-        Span::styled(
-            format!(" {} ", state.mood.label()),
-            Style::default().fg(HP_GREEN),
-        ),
-        Span::styled(
-            format!(
-                "│ {}d │ {} │ Dex {}/{} ",
-                state.snapshot.profile.streak_days,
-                format_price(state.snapshot.profile.pokecoins),
-                state.snapshot.caught_species_count(),
-                state.pokedex.count()
-            ),
-            Style::default().fg(MUTED),
-        ),
-    ];
+    let max_w = inner.width as usize;
+    let narrow = inner.width < 95;
+    let hotkey = state.focus_hotkey_label.to_uppercase();
+    let raw_hint = if state.hud_focused {
+        if state.evolution_anim.is_some_and(|e| e.is_cancellable()) {
+            "│ [b]Cancel [Esc]CLI".to_string()
+        } else if narrow {
+            "│ [c]Cat [p]Pet [e]Evo [b]Box [Esc]CLI".to_string()
+        } else {
+            "│ [c]Catch [p]Pet [e]Evo [b]Box [l]Lay [Esc]CLI".to_string()
+        }
+    } else {
+        format!("│ [{hotkey}]HUD")
+    };
+    let hint_text = truncate_bar_text(&raw_hint, max_w);
+    let hint_w = UnicodeWidthStr::width(hint_text.as_str());
 
-    if !all_ready_evolutions(partner, state.pokedex, &state.snapshot.inventory).is_empty() {
-        spans.push(Span::styled(
-            "│ ↑ EVOLVE [e] ",
+    let raw_prefix = format!(
+        " {}{} Lv.{} ",
+        display_name,
+        if partner.is_shiny { "★" } else { "" },
+        partner.level
+    );
+    let prefix_budget = max_w.saturating_sub(hint_w);
+    let prefix_text = truncate_bar_text(&raw_prefix, prefix_budget);
+    let prefix_w = UnicodeWidthStr::width(prefix_text.as_str());
+
+    // Priority-ordered alerts so animations, wild encounters, ready evolutions, and toasts
+    // are preserved even on narrow 60–80 col terminals.
+    let mut alerts: Vec<(String, Style)> = Vec::new();
+    if let Some(ev) = state.evolution_anim {
+        let (_, _, cap) = ev.current_frame();
+        alerts.push((
+            format!("│ {cap} "),
+            Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
+        ));
+    } else if let Some(anim) = state.catch_anim {
+        let (_, cap, _) = anim.current_frame();
+        alerts.push((
+            format!("│ {cap} "),
             Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
         ));
     }
 
-    if let Some(wild) = &state.snapshot.wild_encounter {
+    if state.catch_anim.is_none()
+        && let Some(wild) = &state.snapshot.wild_encounter
+    {
         let wname = state
             .pokedex
             .get(wild.species_id)
             .map(|s| s.name.as_str())
             .unwrap_or("Wild");
-        spans.push(Span::styled(
-            format!("│ WILD {wname}! "),
+        let wshiny = if wild.is_shiny { "★" } else { "" };
+        alerts.push((
+            format!("│ WILD {wshiny}{wname}! "),
+            Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if state.evolution_anim.is_none()
+        && !all_ready_evolutions(partner, state.pokedex, &state.snapshot.inventory).is_empty()
+    {
+        alerts.push((
+            "│ ↑ EVOLVE [e] ".to_string(),
             Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
         ));
     }
 
     if let Some(toast) = state.toast {
-        spans.push(Span::styled(
-            format!("│ {toast} "),
-            Style::default().fg(GB_GOLD),
-        ));
+        alerts.push((format!("│ {toast} "), Style::default().fg(GB_GOLD)));
     }
 
-    let hint = if state.hud_focused {
-        "│ [c]Catch [p]Pet [e]Evo [b]Box [l]Lay [Esc]CLI"
-    } else {
-        "│ [F2]HUD"
-    };
-    spans.push(Span::styled(hint, Style::default().fg(MUTED)));
+    let middle_budget = max_w.saturating_sub(prefix_w + hint_w);
+    let mut fitted_alerts: Vec<Span<'static>> = Vec::new();
+    let mut alerts_used_w = 0usize;
+    for (text, style) in alerts {
+        let rem = middle_budget.saturating_sub(alerts_used_w);
+        if rem == 0 {
+            break;
+        }
+        let w = UnicodeWidthStr::width(text.as_str());
+        if w <= rem {
+            alerts_used_w += w;
+            fitted_alerts.push(Span::styled(text, style));
+        } else if rem >= 6 {
+            let trimmed = format!("{} ", truncate_bar_text(text.trim_end(), rem - 1));
+            alerts_used_w += UnicodeWidthStr::width(trimmed.as_str());
+            fitted_alerts.push(Span::styled(trimmed, style));
+            break;
+        } else {
+            break;
+        }
+    }
+
+    // Fill remaining space between prefix and alerts with EXP bar, mood, and meta strip,
+    // compacting progressively when `inner.width < 95` so alerts and hotkey hints never clip.
+    let mut spare_w = middle_budget.saturating_sub(alerts_used_w);
+    let mut chrome_spans: Vec<Span<'static>> = Vec::new();
+
+    let bar_len = if narrow { 5usize } else { 10usize };
+    let filled = (ratio * bar_len as f64).round() as usize;
+    let mood_text = format!(" {} ", state.mood.label());
+    let mood_w = UnicodeWidthStr::width(mood_text.as_str());
+
+    if spare_w >= bar_len + mood_w {
+        chrome_spans.push(Span::styled(
+            "━".repeat(filled),
+            Style::default().fg(EXP_CYAN),
+        ));
+        chrome_spans.push(Span::styled(
+            "─".repeat(bar_len - filled),
+            Style::default().fg(MUTED),
+        ));
+        chrome_spans.push(Span::styled(mood_text, Style::default().fg(HP_GREEN)));
+        spare_w -= bar_len + mood_w;
+    } else if spare_w > bar_len {
+        chrome_spans.push(Span::styled(
+            "━".repeat(filled),
+            Style::default().fg(EXP_CYAN),
+        ));
+        chrome_spans.push(Span::styled(
+            "─".repeat(bar_len - filled),
+            Style::default().fg(MUTED),
+        ));
+        chrome_spans.push(Span::raw(" "));
+        spare_w -= bar_len + 1;
+    } else if spare_w >= mood_w {
+        chrome_spans.push(Span::styled(mood_text, Style::default().fg(HP_GREEN)));
+        spare_w -= mood_w;
+    }
+
+    let full_meta = format!(
+        "│ {}d │ {} │ Dex {}/{} ",
+        state.snapshot.profile.streak_days,
+        format_price(state.snapshot.profile.pokecoins),
+        state.snapshot.caught_species_count(),
+        state.pokedex.count()
+    );
+    let compact_meta = format!(
+        "│ {}d │ {} ",
+        state.snapshot.profile.streak_days,
+        format_price(state.snapshot.profile.pokecoins)
+    );
+    let full_meta_w = UnicodeWidthStr::width(full_meta.as_str());
+    let compact_meta_w = UnicodeWidthStr::width(compact_meta.as_str());
+    if spare_w >= full_meta_w {
+        chrome_spans.push(Span::styled(full_meta, Style::default().fg(MUTED)));
+    } else if spare_w >= compact_meta_w {
+        chrome_spans.push(Span::styled(compact_meta, Style::default().fg(MUTED)));
+    }
+
+    let mut spans = Vec::with_capacity(2 + chrome_spans.len() + fitted_alerts.len());
+    if !prefix_text.is_empty() {
+        spans.push(Span::styled(
+            prefix_text,
+            Style::default().fg(SOFT_WHITE).add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans.extend(chrome_spans);
+    spans.extend(fitted_alerts);
+    spans.push(Span::styled(hint_text, Style::default().fg(MUTED)));
 
     frame.render_widget(Paragraph::new(Line::from(spans)), inner);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Store;
+    use crate::db::models::WildEncounter;
+    use crate::game::GameEngine;
+    use crate::game::encounter::CatchOutcome;
+    use crate::game::evolution::PendingEvolution;
+    use chrono::Utc;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use tempfile::TempDir;
+
+    fn render_bar_to_string(width: u16, state: &HudRenderState<'_>) -> String {
+        let backend = TestBackend::new(width, 3);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_bar(f, Rect::new(0, 0, width, 3), state))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        // Middle row (y = 1) contains the bar content inside the border.
+        let mut line = String::new();
+        for x in 0..width {
+            line.push_str(buf[(x, 1)].symbol());
+        }
+        line
+    }
+
+    #[test]
+    fn h31_render_bar_uses_dynamic_focus_hotkey_and_preserves_alerts_on_narrow_terminals() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("save.db");
+        let dex = Pokedex::load(&[1]).unwrap();
+        let mut store = Store::open(&db, "Red").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
+        let mut snap = store.load_snapshot().unwrap();
+        snap.wild_encounter = Some(WildEncounter {
+            encounter_id: 1,
+            species_id: 150,
+            level: 20,
+            is_shiny: false,
+            spawned_at: Utc::now().to_rfc3339(),
+            source_reason: "test".to_string(),
+        });
+
+        let state = HudRenderState {
+            snapshot: &snap,
+            pokedex: &dex,
+            mood: CompanionMood::Idle,
+            hud_focused: false,
+            audio_enabled: false,
+            focus_hotkey_label: "alt+p",
+            provider_name: "claude",
+            toast: Some("Great turn!"),
+            evolution_anim: None,
+            catch_anim: None,
+        };
+
+        // 60-col terminal: custom hotkey + WILD alert must NOT be clipped!
+        let row60 = render_bar_to_string(60, &state);
+        assert!(
+            row60.contains("[ALT+P]HUD"),
+            "custom focus hotkey missing on 60-col bar: {row60:?}"
+        );
+        assert!(
+            !row60.contains("[F2]HUD"),
+            "hardcoded F2 must not appear when hotkey is alt+p: {row60:?}"
+        );
+        assert!(
+            row60.contains("WILD Mewtwo!"),
+            "WILD alert clipped on 60-col bar: {row60:?}"
+        );
+
+        // 80-col terminal: WILD alert, toast, and custom hotkey all fit cleanly.
+        let row80 = render_bar_to_string(80, &state);
+        assert!(row80.contains("WILD Mewtwo!"), "row80: {row80:?}");
+        assert!(row80.contains("Great turn!"), "row80: {row80:?}");
+        assert!(row80.contains("[ALT+P]HUD"), "row80: {row80:?}");
+    }
+
+    #[test]
+    fn h31_render_bar_displays_evolution_and_catch_animation_captions() {
+        let tmp = TempDir::new().unwrap();
+        let db = tmp.path().join("save.db");
+        let dex = Pokedex::load(&[1]).unwrap();
+        let mut store = Store::open(&db, "Red").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 1, None, 256).unwrap();
+        let snap = store.load_snapshot().unwrap();
+        let partner = snap.active_partner.as_ref().unwrap();
+
+        let evo_anim = EvolutionAnimation::new(
+            PendingEvolution {
+                pokemon_id: partner.id,
+                from_species_id: 1,
+                to_species_id: 2,
+                consumed_item: None,
+            },
+            "Bulbasaur".to_string(),
+            "Ivysaur".to_string(),
+        );
+        let evo_state = HudRenderState {
+            snapshot: &snap,
+            pokedex: &dex,
+            mood: CompanionMood::Celebrating,
+            hud_focused: false,
+            audio_enabled: false,
+            focus_hotkey_label: "ctrl+]",
+            provider_name: "claude",
+            toast: None,
+            evolution_anim: Some(&evo_anim),
+            catch_anim: None,
+        };
+        let evo_row = render_bar_to_string(70, &evo_state);
+        assert!(
+            evo_row.contains("Bulbasaur is evolving!"),
+            "evolution animation caption missing from render_bar: {evo_row:?}"
+        );
+        assert!(
+            evo_row.contains("[CTRL+]]HUD"),
+            "hotkey missing during evolution animation: {evo_row:?}"
+        );
+
+        let catch_anim = CatchAnimation::new(
+            CatchOutcome {
+                caught: true,
+                fled: false,
+                shakes: 3,
+                ball_key: "poke_ball".to_string(),
+                species_id: 25,
+                level: 5,
+                is_shiny: false,
+                bonus_exp: 25,
+                pending_evolution: None,
+            },
+            "Pikachu".to_string(),
+        );
+        let catch_state = HudRenderState {
+            snapshot: &snap,
+            pokedex: &dex,
+            mood: CompanionMood::Idle,
+            hud_focused: false,
+            audio_enabled: false,
+            focus_hotkey_label: "f4",
+            provider_name: "claude",
+            toast: None,
+            evolution_anim: None,
+            catch_anim: Some(&catch_anim),
+        };
+        let catch_row = render_bar_to_string(64, &catch_state);
+        assert!(
+            catch_row.contains("Wobble"),
+            "catch animation caption missing from render_bar: {catch_row:?}"
+        );
+        assert!(
+            catch_row.contains("[F4]HUD"),
+            "hotkey missing during catch animation: {catch_row:?}"
+        );
+    }
 }

@@ -23,10 +23,14 @@ use eframe::egui::{
 };
 use std::time::Instant;
 
+pub const CATCH_ANIM_REVEAL_SECS: f32 = 1.9;
+pub const CATCH_ANIM_TOTAL_SECS: f32 = 3.2;
+
 pub struct GuiCatchAnim {
     pub outcome: CatchOutcome,
     pub species_name: String,
     pub started_at: Instant,
+    pub revealed: bool,
 }
 
 impl GuiCatchAnim {
@@ -34,9 +38,40 @@ impl GuiCatchAnim {
         self.started_at.elapsed().as_secs_f32()
     }
 
-    pub fn is_finished(&self) -> bool {
-        self.elapsed() >= 3.2
+    pub fn should_reveal_at(&self, elapsed_secs: f32) -> bool {
+        !self.revealed && elapsed_secs >= CATCH_ANIM_REVEAL_SECS
     }
+
+    pub fn should_reveal(&self) -> bool {
+        self.should_reveal_at(self.elapsed())
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.elapsed() >= CATCH_ANIM_TOTAL_SECS
+    }
+}
+
+fn rect_needs_geom_sync(last: Option<(Pos2, Vec2)>, pos: Pos2, size: Vec2) -> bool {
+    last.is_none_or(|(p, s)| (p - pos).length_sq() > 1.0 || (s - size).length_sq() > 1.0)
+}
+
+fn speech_bubble_alpha(age: f32, lifetime: f32) -> f32 {
+    if age < 0.15 {
+        (age / 0.15).clamp(0.03, 1.0)
+    } else if age > lifetime - 0.8 {
+        ((lifetime - age) / 0.8).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn pet_sprite_hit_rect(sprite_rect: Rect, wild_pill_rect: Option<Rect>) -> Rect {
+    let mut hit_rect = sprite_rect.expand(6.0);
+    if let Some(w_rect) = wild_pill_rect {
+        let max_bottom = (w_rect.top() - 2.0).max(hit_rect.top() + 8.0);
+        hit_rect.max.y = hit_rect.max.y.min(max_bottom);
+    }
+    hit_rect
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,23 +217,21 @@ pub fn render_speech_bubble(
     root_ctx: &egui::Context,
     rctx: &PetRenderCtx<'_>,
     pet_outer_rect: Rect,
+    last_applied_rect: &mut Option<(Pos2, Vec2)>,
 ) {
     let Some((toast_txt, age, tone)) = rctx.toast else {
+        *last_applied_rect = None;
         return;
     };
     if !rctx.pet_visible {
+        *last_applied_rect = None;
         return;
     }
 
     let lifetime = SPEECH_BUBBLE_LIFETIME_SECS;
-    let alpha = if age < 0.15 {
-        (age / 0.15).clamp(0.0, 1.0)
-    } else if age > lifetime - 0.8 {
-        ((lifetime - age) / 0.8).clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
+    let alpha = speech_bubble_alpha(age, lifetime);
     if alpha <= 0.02 {
+        *last_applied_rect = None;
         return;
     }
 
@@ -223,7 +256,11 @@ pub fn render_speech_bubble(
     let fallback_mon = root_ctx
         .input(|i| i.viewport().monitor_size)
         .unwrap_or(Vec2::new(1440.0, 900.0));
-    let screen = screen_bounds_for_point(pet_outer_rect.center(), fallback_mon);
+    let screen = screen_bounds_for_point(
+        pet_outer_rect.center(),
+        root_ctx.pixels_per_point(),
+        fallback_mon,
+    );
     let (bubble_pos, tail_at_bottom) = position_speech_bubble(pet_outer_rect, vp_sz, screen);
 
     let is_gold = tone == SpeechTone::Milestone || toast_txt.contains('★');
@@ -250,18 +287,23 @@ pub fn render_speech_bubble(
         .with_always_on_top()
         .with_resizable(false)
         .with_taskbar(false)
+        .with_active(false)
         .with_mouse_passthrough(true);
 
     let txt_owned = toast_txt.to_string();
     let pet_cx = pet_outer_rect.center().x;
+    let needs_geom_sync = rect_needs_geom_sync(*last_applied_rect, bubble_pos, vp_sz);
 
     root_ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("poke_pet_speech"),
         builder,
         |ctx, _class| {
             ensure_overlay_transparency("Pet Speech");
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(bubble_pos));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vp_sz));
+            if needs_geom_sync {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(bubble_pos));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vp_sz));
+                *last_applied_rect = Some((bubble_pos, vp_sz));
+            }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
@@ -645,10 +687,11 @@ pub fn render_floating_pet(
             }
 
             // 5. Poké Ball wobble-wobble-click catch animation right on the pet
+            let mut wild_pill_rect: Option<Rect> = None;
             if let Some(anim) = rctx.catch_anim {
                 let ct = anim.elapsed();
                 let ball_tex = textures.get_ball(ctx, rctx.sprites, &anim.outcome.ball_key);
-                let wobble_x = if ct < 1.9 {
+                let wobble_x = if ct < CATCH_ANIM_REVEAL_SECS {
                     (ct * 15.0).sin() * 7.0
                 } else {
                     0.0
@@ -664,7 +707,7 @@ pub fn render_floating_pet(
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                     Color32::WHITE,
                 );
-                if ct >= 1.9 {
+                if ct >= CATCH_ANIM_REVEAL_SECS {
                     let txt = if anim.outcome.caught {
                         format!("★ Caught {}!", anim.species_name)
                     } else if anim.outcome.fled {
@@ -701,6 +744,7 @@ pub fn render_floating_pet(
                     Pos2::new(full.center().x, full.bottom() - 11.0),
                     Vec2::new(w_pill_w, 20.0),
                 );
+                wild_pill_rect = Some(w_rect);
                 let w_resp = ui.allocate_rect(w_rect, egui::Sense::click());
                 if w_resp.hovered() {
                     is_hovered = true;
@@ -736,7 +780,7 @@ pub fn render_floating_pet(
             }
 
             // 6. Sprite click (Pet), drag (Move), and right-click (dedicated unclipped Context Menu viewport)
-            let hit_rect = sprite_rect.expand(6.0);
+            let hit_rect = pet_sprite_hit_rect(sprite_rect, wild_pill_rect);
             let resp = ui.allocate_rect(hit_rect, egui::Sense::click_and_drag());
             if resp.hovered() {
                 is_hovered = true;
@@ -792,7 +836,11 @@ pub fn render_context_menu_viewport(
     let fallback_mon = root_ctx
         .input(|i| i.viewport().monitor_size)
         .unwrap_or(Vec2::new(1440.0, 900.0));
-    let screen = screen_bounds_for_point(pet_outer_rect.center(), fallback_mon);
+    let screen = screen_bounds_for_point(
+        pet_outer_rect.center(),
+        root_ctx.pixels_per_point(),
+        fallback_mon,
+    );
     let menu_pos = position_context_menu(pet_outer_rect, Vec2::new(menu_w, menu_h), screen);
 
     let builder = egui::ViewportBuilder::default()
@@ -1118,11 +1166,13 @@ pub fn render_hover_card(
     rctx: &PetRenderCtx<'_>,
     textures: &mut TextureBank,
     pet_outer_rect: Rect,
+    last_applied_rect: &mut Option<(Pos2, Vec2)>,
 ) -> (bool, Vec<GuiAction>) {
     let mut card_hovered = false;
     let mut actions = Vec::new();
 
     let Some(partner) = &rctx.snapshot.active_partner else {
+        *last_applied_rect = None;
         return (false, actions);
     };
 
@@ -1143,32 +1193,42 @@ pub fn render_hover_card(
     let fallback_mon = root_ctx
         .input(|i| i.viewport().monitor_size)
         .unwrap_or(Vec2::new(1440.0, 900.0));
-    let screen = screen_bounds_for_point(pet_outer_rect.center(), fallback_mon);
-    let card_pos = position_hover_card(pet_outer_rect, Vec2::new(card_w, card_h), screen);
+    let screen = screen_bounds_for_point(
+        pet_outer_rect.center(),
+        root_ctx.pixels_per_point(),
+        fallback_mon,
+    );
+    let card_sz = Vec2::new(card_w, card_h);
+    let card_pos = position_hover_card(pet_outer_rect, card_sz, screen);
 
     let builder = egui::ViewportBuilder::default()
         .with_title("Partner Stats")
-        .with_inner_size([card_w, card_h])
+        .with_inner_size(card_sz)
         .with_position(card_pos)
         .with_decorations(false)
         .with_transparent(true)
         .with_always_on_top()
         .with_resizable(false)
-        .with_taskbar(false);
+        .with_taskbar(false)
+        .with_active(false);
 
     let sp = rctx.pokedex.get(partner.species_id);
     let sp_name = sp.map(|s| s.name.as_str()).unwrap_or("Pokemon");
     let ptype = sp.map(|s| s.primary_type()).unwrap_or(PokemonType::Normal);
     let (tr, tg, tb) = ptype.rgb();
+    let needs_geom_sync = rect_needs_geom_sync(*last_applied_rect, card_pos, card_sz);
 
     root_ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("poke_hover_card"),
         builder,
         |ctx, _class| {
             ensure_overlay_transparency("Partner Stats");
-            // Reposition dynamically if the pet moved to a new spot or another monitor!
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(card_pos));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(card_w, card_h)));
+            // Only send OuterPosition/InnerSize when target geometry actually changed (>1 px)
+            if needs_geom_sync {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(card_pos));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(card_sz));
+                *last_applied_rect = Some((card_pos, card_sz));
+            }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |ui| {
@@ -1236,10 +1296,13 @@ pub fn render_hover_card(
                             draw_status_dot(ui, mood_col, true);
                             ui.label(RichText::new(rctx.mood.label()).size(11.5).color(mood_col));
                             if let Some(app_id) = rctx.active_app {
-                                ui.label(
-                                    RichText::new(format!("({})", app_display_name(app_id)))
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(154, 168, 194)),
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!("({})", app_display_name(app_id)))
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(154, 168, 194)),
+                                    )
+                                    .truncate(),
                                 );
                             }
                         });
@@ -1596,4 +1659,88 @@ pub fn draw_type_pill(ui: &mut egui::Ui, ty: PokemonType) {
                     .color(Color32::from_rgb(16, 20, 28)),
             );
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_catch_outcome(caught: bool, fled: bool) -> CatchOutcome {
+        CatchOutcome {
+            caught,
+            fled,
+            shakes: if caught { 3 } else { 1 },
+            ball_key: "poke_ball".to_string(),
+            species_id: 25,
+            level: 10,
+            is_shiny: false,
+            bonus_exp: if caught { 25 } else { 0 },
+            pending_evolution: None,
+        }
+    }
+
+    #[test]
+    fn catch_anim_delays_reveal_until_wobble_finishes_and_fires_once() {
+        let mut anim = GuiCatchAnim {
+            outcome: sample_catch_outcome(true, false),
+            species_name: "Pikachu".to_string(),
+            started_at: Instant::now(),
+            revealed: false,
+        };
+        assert!(!anim.should_reveal_at(0.0));
+        assert!(!anim.should_reveal_at(1.89));
+        assert!(anim.should_reveal_at(CATCH_ANIM_REVEAL_SECS));
+        assert!(anim.should_reveal_at(2.5));
+
+        anim.revealed = true;
+        assert!(!anim.should_reveal_at(CATCH_ANIM_REVEAL_SECS));
+        assert!(!anim.should_reveal_at(3.1));
+    }
+
+    #[test]
+    fn geom_sync_only_fires_when_position_or_size_changes_over_1px() {
+        let pos = Pos2::new(300.0, 400.0);
+        let sz = Vec2::new(298.0, 166.0);
+        assert!(rect_needs_geom_sync(None, pos, sz));
+        assert!(!rect_needs_geom_sync(Some((pos, sz)), pos, sz));
+        assert!(!rect_needs_geom_sync(
+            Some((pos, sz)),
+            Pos2::new(300.5, 400.5),
+            sz
+        ));
+        assert!(rect_needs_geom_sync(
+            Some((pos, sz)),
+            Pos2::new(302.0, 400.0),
+            sz
+        ));
+        assert!(rect_needs_geom_sync(
+            Some((pos, sz)),
+            pos,
+            Vec2::new(298.0, 168.0)
+        ));
+    }
+
+    #[test]
+    fn speech_bubble_fade_in_never_drops_viewport_on_frame_zero() {
+        assert!(speech_bubble_alpha(0.0, SPEECH_BUBBLE_LIFETIME_SECS) >= 0.03);
+        assert!(speech_bubble_alpha(0.001, SPEECH_BUBBLE_LIFETIME_SECS) >= 0.03);
+        assert!((speech_bubble_alpha(1.0, SPEECH_BUBBLE_LIFETIME_SECS) - 1.0).abs() < 1e-5);
+        assert!(speech_bubble_alpha(SPEECH_BUBBLE_LIFETIME_SECS, SPEECH_BUBBLE_LIFETIME_SECS) <= 0.02);
+    }
+
+    #[test]
+    fn small_pet_hit_rect_never_overlaps_wild_pill() {
+        // Small pet: full height 148, sprite_bottom = 122, sprite_rect.expand(6).bottom() = 128
+        // Wild pill centered at 137 with height 20 -> top = 127 (previously overlapped by 1-3px!)
+        let sprite_rect = Rect::from_min_max(Pos2::new(29.0, 48.0), Pos2::new(103.0, 122.0));
+        let wild_pill = Rect::from_center_size(Pos2::new(66.0, 137.0), Vec2::new(92.0, 20.0));
+        let hit = pet_sprite_hit_rect(sprite_rect, Some(wild_pill));
+        assert!(
+            hit.bottom() <= wild_pill.top() - 2.0 + 1e-4,
+            "hit_rect bottom ({}) must stay at least 2px above wild_pill top ({})",
+            hit.bottom(),
+            wild_pill.top()
+        );
+        assert!(!hit.intersects(wild_pill));
+    }
 }

@@ -5,7 +5,7 @@ use crate::game::GameEngine;
 use crate::game::shop::{SHOP_CATALOG, format_coins, format_price};
 use crate::ui::{EXP_CYAN, GB_GOLD, HP_GREEN, MUTED, POKE_RED, SOFT_WHITE, TerminalGuard};
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -121,6 +121,11 @@ impl MartViewState {
 
     /// Returns `(should_close, did_mutate)`.
     pub fn handle_key(&mut self, key: KeyEvent, store: &mut Store) -> (bool, bool) {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
+            return (true, false);
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => return (true, false),
             KeyCode::Up | KeyCode::Char('k') => {
@@ -213,7 +218,7 @@ pub fn run_standalone_mart(store: &mut Store, _config: &AppConfig) -> Result<()>
                 Event::Resize(_, _) => {
                     dirty = true;
                 }
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                     dirty = true;
                     let (close, mutated) = state.handle_key(key, store);
                     if close {
@@ -278,5 +283,18 @@ mod tests {
         );
         assert!(snap.profile.pokecoins < initial_coins);
         assert_eq!(known_rev, snap.profile.revision);
+    }
+
+    #[test]
+    fn mart_ctrl_c_closes_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("save.db");
+        let mut store = Store::open(&db_path, "Green").unwrap();
+        let mut state = MartViewState::default();
+
+        let (close, mutated) =
+            state.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), &mut store);
+        assert!(close);
+        assert!(!mutated);
     }
 }

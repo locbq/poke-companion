@@ -39,7 +39,11 @@ pub struct StartupStatus {
 pub fn resolve_startup_target() -> Result<StartupTarget> {
     let cur_exe =
         std::env::current_exe().context("Unable to determine current executable path")?;
+    #[cfg(target_os = "macos")]
+    let cur_exe = fs::canonicalize(&cur_exe).unwrap_or(cur_exe);
     let distinct_sibling = pet::find_distinct_gui_sibling();
+    #[cfg(target_os = "macos")]
+    let distinct_sibling = distinct_sibling.map(|p| fs::canonicalize(&p).unwrap_or(p));
     resolve_startup_target_from(
         &cur_exe,
         distinct_sibling.as_deref(),
@@ -93,10 +97,16 @@ pub fn macos_launch_agent_path(home: &Path) -> PathBuf {
         .join(format!("{MACOS_LAUNCH_AGENT_LABEL}.plist"))
 }
 
+pub fn linux_autostart_path_with_xdg(home: &Path, xdg_config_home: Option<&Path>) -> PathBuf {
+    let config_base = xdg_config_home
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".config"));
+    config_base.join("autostart").join(LINUX_AUTOSTART_FILENAME)
+}
+
 pub fn linux_autostart_path(home: &Path) -> PathBuf {
-    home.join(".config")
-        .join("autostart")
-        .join(LINUX_AUTOSTART_FILENAME)
+    linux_autostart_path_with_xdg(home, None)
 }
 
 fn xml_escape(input: &str) -> String {
@@ -188,33 +198,50 @@ pub fn format_windows_run_command(target: &StartupTarget) -> String {
     out
 }
 
-fn quote_desktop_exec_arg(arg: &str) -> String {
-    let needs_quotes = arg.is_empty()
-        || arg.chars().any(|c| {
+fn quote_desktop_exec_arg(arg: &str) -> Result<String> {
+    if arg
+        .chars()
+        .any(|c| c == '\0' || c == '\n' || c == '\r' || c.is_control())
+    {
+        bail!("Linux desktop entry Exec argument contains forbidden control characters");
+    }
+
+    // Freedesktop Desktop Entry Spec:
+    // 1. Escape literal `%` field codes as `%%`.
+    let percent_escaped = arg.replace('%', "%%");
+
+    // 2. Apply Exec argument quoting for reserved characters (escaping `\`, `"`, `` ` ``, `$`).
+    let needs_quotes = percent_escaped.is_empty()
+        || percent_escaped.chars().any(|c| {
             matches!(
                 c,
                 ' ' | '\t' | '\n' | '"' | '\'' | '\\' | '>' | '<' | '~' | '|' | '&' | ';' | '$'
                     | '*' | '?' | '#' | '(' | ')' | '`'
             )
         });
-    if !needs_quotes {
-        return arg.to_string();
-    }
-    let escaped = arg
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('`', "\\`")
-        .replace('$', "\\$");
-    format!("\"{escaped}\"")
+    let exec_quoted = if !needs_quotes {
+        percent_escaped
+    } else {
+        let escaped = percent_escaped
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('`', "\\`")
+            .replace('$', "\\$");
+        format!("\"{escaped}\"")
+    };
+
+    // 3. Apply Desktop Entry `string` value escaping (`\` -> `\\`), which parsers decode
+    //    before Exec unquoting.
+    Ok(exec_quoted.replace('\\', "\\\\"))
 }
 
-pub fn render_linux_desktop_entry(target: &StartupTarget) -> String {
-    let mut exec_parts = vec![quote_desktop_exec_arg(&target.program.to_string_lossy())];
+pub fn render_linux_desktop_entry(target: &StartupTarget) -> Result<String> {
+    let mut exec_parts = vec![quote_desktop_exec_arg(&target.program.to_string_lossy())?];
     for arg in &target.args {
-        exec_parts.push(quote_desktop_exec_arg(arg));
+        exec_parts.push(quote_desktop_exec_arg(arg)?);
     }
     let exec_line = exec_parts.join(" ");
-    format!(
+    Ok(format!(
         "[Desktop Entry]\n\
          Type=Application\n\
          Version=1.0\n\
@@ -223,7 +250,7 @@ pub fn render_linux_desktop_entry(target: &StartupTarget) -> String {
          Exec={exec_line}\n\
          Terminal=false\n\
          X-GNOME-Autostart-enabled=true\n"
-    )
+    ))
 }
 
 pub fn parse_linux_desktop_exec(content: &str) -> Option<String> {
@@ -308,15 +335,15 @@ pub fn enable_macos_startup_in(home: &Path, target: &StartupTarget) -> Result<St
 
 pub fn disable_macos_startup_in(home: &Path) -> Result<StartupStatus> {
     let path = macos_launch_agent_path(home);
-    if path.exists() {
+    if path.symlink_metadata().is_ok() {
         fs::remove_file(&path)
             .with_context(|| format!("Failed to remove {}", path.display()))?;
     }
     Ok(macos_startup_status_in(home))
 }
 
-pub fn linux_startup_status_in(home: &Path) -> StartupStatus {
-    let path = linux_autostart_path(home);
+fn linux_startup_status_in_with_xdg(home: &Path, xdg_config_home: Option<&Path>) -> StartupStatus {
+    let path = linux_autostart_path_with_xdg(home, xdg_config_home);
     let raw = fs::read_to_string(&path).ok();
     let enabled = raw.as_deref().is_some_and(|s| s.contains("Exec="));
     let command = raw.as_deref().and_then(parse_linux_desktop_exec);
@@ -329,20 +356,39 @@ pub fn linux_startup_status_in(home: &Path) -> StartupStatus {
     }
 }
 
-pub fn enable_linux_startup_in(home: &Path, target: &StartupTarget) -> Result<StartupStatus> {
-    let path = linux_autostart_path(home);
-    let desktop = render_linux_desktop_entry(target);
+fn enable_linux_startup_in_with_xdg(
+    home: &Path,
+    xdg_config_home: Option<&Path>,
+    target: &StartupTarget,
+) -> Result<StartupStatus> {
+    let path = linux_autostart_path_with_xdg(home, xdg_config_home);
+    let desktop = render_linux_desktop_entry(target)?;
     write_file_atomic(&path, &desktop)?;
-    Ok(linux_startup_status_in(home))
+    Ok(linux_startup_status_in_with_xdg(home, xdg_config_home))
 }
 
-pub fn disable_linux_startup_in(home: &Path) -> Result<StartupStatus> {
-    let path = linux_autostart_path(home);
-    if path.exists() {
+fn disable_linux_startup_in_with_xdg(
+    home: &Path,
+    xdg_config_home: Option<&Path>,
+) -> Result<StartupStatus> {
+    let path = linux_autostart_path_with_xdg(home, xdg_config_home);
+    if path.symlink_metadata().is_ok() {
         fs::remove_file(&path)
             .with_context(|| format!("Failed to remove {}", path.display()))?;
     }
-    Ok(linux_startup_status_in(home))
+    Ok(linux_startup_status_in_with_xdg(home, xdg_config_home))
+}
+
+pub fn linux_startup_status_in(home: &Path) -> StartupStatus {
+    linux_startup_status_in_with_xdg(home, None)
+}
+
+pub fn enable_linux_startup_in(home: &Path, target: &StartupTarget) -> Result<StartupStatus> {
+    enable_linux_startup_in_with_xdg(home, None, target)
+}
+
+pub fn disable_linux_startup_in(home: &Path) -> Result<StartupStatus> {
+    disable_linux_startup_in_with_xdg(home, None)
 }
 
 #[cfg(target_os = "windows")]
@@ -456,7 +502,8 @@ pub fn startup_status() -> StartupStatus {
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         if let Some(home) = dirs::home_dir() {
-            return linux_startup_status_in(&home);
+            let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+            return linux_startup_status_in_with_xdg(&home, xdg.as_deref());
         }
         StartupStatus {
             enabled: false,
@@ -486,7 +533,8 @@ pub fn enable_startup() -> Result<StartupStatus> {
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let home = dirs::home_dir().context("Unable to find home directory")?;
-        enable_linux_startup_in(&home, &target)
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        enable_linux_startup_in_with_xdg(&home, xdg.as_deref(), &target)
     }
 }
 
@@ -503,7 +551,8 @@ pub fn disable_startup() -> Result<StartupStatus> {
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         let home = dirs::home_dir().context("Unable to find home directory")?;
-        disable_linux_startup_in(&home)
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
+        disable_linux_startup_in_with_xdg(&home, xdg.as_deref())
     }
 }
 
@@ -522,5 +571,101 @@ pub fn print_startup_status() {
     }
     if !st.enabled {
         println!("  Run `poke startup enable` to launch Poke Companion automatically at login.");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn c15_linux_desktop_entry_rejects_control_chars_and_escapes_percent_and_backslashes() {
+        // Control characters in program or args must be rejected (CWE-93 newline/control injection)
+        for bad in [
+            "/usr/bin/poke\nExec=/bin/evil",
+            "/usr/bin/poke\rExec=/bin/evil",
+            "/usr/bin/poke\0evil",
+            "/usr/bin/poke\tevil",
+            "/usr/bin/poke\x1bevil",
+        ] {
+            let t_prog = StartupTarget {
+                program: PathBuf::from(bad),
+                args: Vec::new(),
+            };
+            assert!(
+                render_linux_desktop_entry(&t_prog).is_err(),
+                "must reject control char in program: {bad:?}"
+            );
+
+            let t_arg = StartupTarget {
+                program: PathBuf::from("/usr/bin/poke"),
+                args: vec![bad.to_string()],
+            };
+            assert!(
+                render_linux_desktop_entry(&t_arg).is_err(),
+                "must reject control char in arg: {bad:?}"
+            );
+        }
+
+        // Literal `%` field codes escaped as `%%`
+        let pct_target = StartupTarget {
+            program: PathBuf::from("/home/red/100%u/poke"),
+            args: vec!["--tag=%f".to_string()],
+        };
+        let pct_desktop = render_linux_desktop_entry(&pct_target).unwrap();
+        assert_eq!(
+            parse_linux_desktop_exec(&pct_desktop).as_deref(),
+            Some("/home/red/100%%u/poke --tag=%%f")
+        );
+
+        // Two-layer Freedesktop escaping: Exec quoting (`\`, `"`, `` ` ``, `$`) + string value (`\` -> `\\`)
+        let complex = StartupTarget {
+            program: PathBuf::from(r#"/home/red/a\b $c "d" `e` %u/poke"#),
+            args: vec!["gui-internal".to_string()],
+        };
+        let complex_desktop = render_linux_desktop_entry(&complex).unwrap();
+        assert_eq!(
+            parse_linux_desktop_exec(&complex_desktop).as_deref(),
+            Some(r#""/home/red/a\\\\b \\$c \\"d\\" \\`e\\` %%u/poke" gui-internal"#)
+        );
+    }
+
+    #[test]
+    fn m35_linux_autostart_path_honors_absolute_xdg_config_home() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let custom_xdg = tmp.path().join("custom_xdg");
+
+        assert_eq!(
+            linux_autostart_path_with_xdg(&home, Some(&custom_xdg)),
+            custom_xdg.join("autostart").join(LINUX_AUTOSTART_FILENAME)
+        );
+        // Empty or relative XDG_CONFIG_HOME falls back to $HOME/.config per XDG Base Dir spec
+        assert_eq!(
+            linux_autostart_path_with_xdg(&home, Some(Path::new(""))),
+            home.join(".config").join("autostart").join(LINUX_AUTOSTART_FILENAME)
+        );
+        assert_eq!(
+            linux_autostart_path_with_xdg(&home, Some(Path::new("relative/cfg"))),
+            home.join(".config").join("autostart").join(LINUX_AUTOSTART_FILENAME)
+        );
+        assert_eq!(
+            linux_autostart_path(&home),
+            home.join(".config").join("autostart").join(LINUX_AUTOSTART_FILENAME)
+        );
+
+        // Roundtrip enable / status / disable with custom XDG dir
+        let target = StartupTarget {
+            program: PathBuf::from("/usr/local/bin/poke"),
+            args: vec!["gui-internal".to_string()],
+        };
+        let st = enable_linux_startup_in_with_xdg(&home, Some(&custom_xdg), &target).unwrap();
+        assert!(st.enabled);
+        assert!(custom_xdg.join("autostart").join(LINUX_AUTOSTART_FILENAME).is_file());
+        assert!(!home.join(".config").join("autostart").join(LINUX_AUTOSTART_FILENAME).exists());
+        let st_off = disable_linux_startup_in_with_xdg(&home, Some(&custom_xdg)).unwrap();
+        assert!(!st_off.enabled);
+        assert!(!custom_xdg.join("autostart").join(LINUX_AUTOSTART_FILENAME).exists());
     }
 }

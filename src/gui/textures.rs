@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,12 +21,16 @@ pub const DEFAULT_GIF_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub const DEFAULT_GIF_MAX_WIDTH: u32 = 256;
 pub const DEFAULT_GIF_MAX_HEIGHT: u32 = 256;
 pub const DEFAULT_GIF_MAX_FRAMES: usize = 200;
-pub const DEFAULT_GIF_MAX_TOTAL_PIXELS: u64 = 200 * 160 * 160;
+pub const DEFAULT_GIF_MAX_TOTAL_PIXELS: u64 = 2 * 1024 * 1024;
 
 pub const DEFAULT_ANIM_GPU_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_UPLOAD_FRAMES_PER_TICK: usize = 16;
 pub const DEFAULT_STATIC_CACHE_MAX_ENTRIES: usize = 256;
 pub const DEFAULT_SILHOUETTE_CACHE_MAX_ENTRIES: usize = 256;
+
+const DETACHED_SHUTDOWN_WAIT: Duration = Duration::from_millis(50);
+const MAX_TRACKED_INVALIDATED_RANGES: usize = 256;
+const DEFAULT_GIF_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 static GIF_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -171,12 +175,18 @@ pub struct GifPoolMetrics {
 struct PoolInner {
     epoch: u64,
     shutdown: bool,
+    invalidation_seq: u64,
+    full_invalidation_seq: u64,
+    invalidated_ranges: VecDeque<(u64, u16, u16)>,
+    next_job_id: u64,
+    loading_job_ids: HashMap<SpriteKey, u64>,
     states: HashMap<SpriteKey, GifKeyState>,
     failure_counts: HashMap<SpriteKey, u32>,
     pending_queue: VecDeque<(SpriteKey, u64)>,
     results: VecDeque<DecodedGifResult>,
     queued_result_bytes: usize,
     peak_queued_result_bytes: usize,
+    live_workers: usize,
     active_workers: usize,
     peak_workers: usize,
     total_fetches: u64,
@@ -185,28 +195,70 @@ struct PoolInner {
     wakeup: Option<WakeupCallback>,
 }
 
+impl PoolInner {
+    fn is_job_invalidated(
+        &self,
+        key: SpriteKey,
+        job_epoch: u64,
+        job_id: u64,
+        start_invalidation_seq: u64,
+    ) -> bool {
+        if self.shutdown || self.epoch != job_epoch {
+            return true;
+        }
+        if self.loading_job_ids.get(&key) != Some(&job_id) {
+            return true;
+        }
+        if start_invalidation_seq < self.full_invalidation_seq {
+            return true;
+        }
+        self.invalidated_ranges.iter().any(|&(seq, start_id, end_id)| {
+            seq > start_invalidation_seq && (start_id..=end_id).contains(&key.0)
+        })
+    }
+}
+
+type SharedPool = Arc<(Mutex<PoolInner>, Condvar)>;
+
 /// Bounded worker pool that keeps all animated GIF disk I/O, HTTP downloads, validation,
 /// decoding, and bounding-box trimming completely off the UI thread.
 pub struct AnimatedGifPool {
-    shared: Arc<(Mutex<PoolInner>, Condvar)>,
+    shared: SharedPool,
     config: Arc<GifPoolConfig>,
-    workers: Vec<JoinHandle<()>>,
+    workers: Vec<(Arc<AtomicBool>, JoinHandle<()>)>,
 }
 
 impl AnimatedGifPool {
     pub fn new(config: GifPoolConfig, wakeup: Option<WakeupCallback>) -> Self {
+        Self::new_with_worker_spawn(config, wakeup, gif_worker_loop)
+    }
+
+    fn new_with_worker_spawn<F>(
+        config: GifPoolConfig,
+        wakeup: Option<WakeupCallback>,
+        worker_fn: F,
+    ) -> Self
+    where
+        F: Fn(SharedPool, Arc<GifPoolConfig>, Arc<AtomicBool>) + Send + Sync + 'static,
+    {
         let worker_count = config.worker_count.max(1);
         let config = Arc::new(config);
         let shared = Arc::new((
             Mutex::new(PoolInner {
                 epoch: 1,
                 shutdown: false,
+                invalidation_seq: 0,
+                full_invalidation_seq: 0,
+                invalidated_ranges: VecDeque::new(),
+                next_job_id: 0,
+                loading_job_ids: HashMap::new(),
                 states: HashMap::new(),
                 failure_counts: HashMap::new(),
                 pending_queue: VecDeque::new(),
                 results: VecDeque::new(),
                 queued_result_bytes: 0,
                 peak_queued_result_bytes: 0,
+                live_workers: 0,
                 active_workers: 0,
                 peak_workers: 0,
                 total_fetches: 0,
@@ -217,15 +269,27 @@ impl AnimatedGifPool {
             Condvar::new(),
         ));
 
+        let worker_fn = Arc::new(worker_fn);
         let mut workers = Vec::with_capacity(worker_count);
         for idx in 0..worker_count {
             let shared_c = shared.clone();
             let cfg_c = config.clone();
-            if let Ok(handle) = thread::Builder::new()
+            let done = Arc::new(AtomicBool::new(false));
+            let done_c = done.clone();
+            let wf = worker_fn.clone();
+            if let Ok(mut inner) = shared.0.lock() {
+                inner.live_workers += 1;
+            }
+            match thread::Builder::new()
                 .name(format!("poke-gif-worker-{idx}"))
-                .spawn(move || gif_worker_loop(shared_c, cfg_c))
+                .spawn(move || wf(shared_c, cfg_c, done_c))
             {
-                workers.push(handle);
+                Ok(handle) => workers.push((done, handle)),
+                Err(_) => {
+                    if let Ok(mut inner) = shared.0.lock() {
+                        inner.live_workers = inner.live_workers.saturating_sub(1);
+                    }
+                }
             }
         }
 
@@ -307,6 +371,19 @@ impl AnimatedGifPool {
     pub fn invalidate_species_range(&self, start_id: u16, end_id: u16) {
         let (lock, cvar) = &*self.shared;
         if let Ok(mut inner) = lock.lock() {
+            inner.invalidation_seq = inner.invalidation_seq.saturating_add(1);
+            if inner.active_workers > 0 {
+                if inner.invalidated_ranges.len() >= MAX_TRACKED_INVALIDATED_RANGES {
+                    inner.full_invalidation_seq = inner.invalidation_seq;
+                    inner.invalidated_ranges.clear();
+                } else {
+                    let seq = inner.invalidation_seq;
+                    inner.invalidated_ranges.push_back((seq, start_id, end_id));
+                }
+            }
+            inner
+                .loading_job_ids
+                .retain(|&(id, _), _| id < start_id || id > end_id);
             inner
                 .states
                 .retain(|&(id, _), _| id < start_id || id > end_id);
@@ -339,6 +416,9 @@ impl AnimatedGifPool {
             inner.pending_queue.clear();
             inner.results.clear();
             inner.queued_result_bytes = 0;
+            inner.loading_job_ids.clear();
+            inner.invalidated_ranges.clear();
+            inner.full_invalidation_seq = inner.invalidation_seq;
             inner.states.clear();
             inner.failure_counts.clear();
             cvar.notify_all();
@@ -409,22 +489,74 @@ impl AnimatedGifPool {
                 cvar.notify_all();
             }
         }
-        for handle in self.workers.drain(..) {
+        for (_, handle) in self.workers.drain(..) {
             let _ = handle.join();
+        }
+    }
+
+    /// Signals shutdown, waits briefly (up to 50 ms) for idle workers to exit cleanly, joins
+    /// finished worker threads, and detaches any worker blocked on a slow HTTP socket read.
+    pub fn shutdown_detached(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut inner) = lock.lock() {
+            inner.shutdown = true;
+            inner.pending_queue.clear();
+            inner.results.clear();
+            inner.queued_result_bytes = 0;
+            cvar.notify_all();
+
+            if !self.workers.is_empty() {
+                let deadline = Instant::now() + DETACHED_SHUTDOWN_WAIT;
+                while inner.live_workers > 0 {
+                    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match cvar.wait_timeout(inner, remaining) {
+                        Ok((guard, _)) => inner = guard,
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        for (done, handle) in self.workers.drain(..) {
+            if done.load(Ordering::Acquire) || handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 }
 
 impl Drop for AnimatedGifPool {
     fn drop(&mut self) {
-        self.shutdown();
+        self.shutdown_detached();
+    }
+}
+
+struct WorkerExitGuard {
+    shared: SharedPool,
+    done: Arc<AtomicBool>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut inner) = lock.lock() {
+            inner.live_workers = inner.live_workers.saturating_sub(1);
+            cvar.notify_all();
+        }
     }
 }
 
 struct WorkerInFlightGuard {
-    shared: Arc<(Mutex<PoolInner>, Condvar)>,
+    shared: SharedPool,
     key: SpriteKey,
     epoch: u64,
+    job_id: u64,
     completed: bool,
 }
 
@@ -433,24 +565,52 @@ impl Drop for WorkerInFlightGuard {
         let (lock, cvar) = &*self.shared;
         if let Ok(mut inner) = lock.lock() {
             inner.active_workers = inner.active_workers.saturating_sub(1);
-            if !self.completed
-                && matches!(
-                    inner.states.get(&self.key),
-                    Some(GifKeyState::Loading { epoch }) if *epoch == self.epoch
-                )
-            {
-                inner.states.remove(&self.key);
+            if inner.active_workers == 0 {
+                inner.invalidated_ranges.clear();
+            }
+            if inner.loading_job_ids.get(&self.key) == Some(&self.job_id) {
+                inner.loading_job_ids.remove(&self.key);
+                if !self.completed
+                    && matches!(
+                        inner.states.get(&self.key),
+                        Some(GifKeyState::Loading { epoch }) if *epoch == self.epoch
+                    )
+                {
+                    inner.states.remove(&self.key);
+                }
             }
             cvar.notify_all();
         }
     }
 }
 
-fn gif_worker_loop(shared: Arc<(Mutex<PoolInner>, Condvar)>, config: Arc<GifPoolConfig>) {
+fn gif_worker_loop(shared: SharedPool, config: Arc<GifPoolConfig>, done: Arc<AtomicBool>) {
+    let connect_timeout = config.request_timeout.min(DEFAULT_GIF_CONNECT_TIMEOUT);
+    let agent = ureq::AgentBuilder::new()
+        .timeout(config.request_timeout)
+        .timeout_connect(connect_timeout)
+        .build();
+    gif_worker_loop_with_loader(shared, config, done, |key, cfg, is_cancelled| {
+        load_or_fetch_validated_gif(key, cfg, &agent, is_cancelled)
+    });
+}
+
+fn gif_worker_loop_with_loader<L>(
+    shared: SharedPool,
+    config: Arc<GifPoolConfig>,
+    done: Arc<AtomicBool>,
+    loader: L,
+) where
+    L: Fn(SpriteKey, &GifPoolConfig, &dyn Fn() -> bool) -> Result<(DecodedGif, bool)>,
+{
+    let _exit_guard = WorkerExitGuard {
+        shared: shared.clone(),
+        done,
+    };
     let (lock, cvar) = &*shared;
 
     loop {
-        let (key, job_epoch) = {
+        let (key, job_epoch, job_id, job_invalidation_seq) = {
             let Ok(mut inner) = lock.lock() else {
                 return;
             };
@@ -463,12 +623,16 @@ fn gif_worker_loop(shared: Arc<(Mutex<PoolInner>, Condvar)>, config: Arc<GifPool
                         inner.total_dropped_stale += 1;
                         continue;
                     }
+                    inner.next_job_id = inner.next_job_id.wrapping_add(1);
+                    let job_id = inner.next_job_id;
+                    let job_invalidation_seq = inner.invalidation_seq;
+                    inner.loading_job_ids.insert(key, job_id);
                     inner
                         .states
                         .insert(key, GifKeyState::Loading { epoch: job_epoch });
                     inner.active_workers += 1;
                     inner.peak_workers = inner.peak_workers.max(inner.active_workers);
-                    break (key, job_epoch);
+                    break (key, job_epoch, job_id, job_invalidation_seq);
                 }
                 inner = match cvar.wait(inner) {
                     Ok(g) => g,
@@ -481,27 +645,30 @@ fn gif_worker_loop(shared: Arc<(Mutex<PoolInner>, Condvar)>, config: Arc<GifPool
             shared: shared.clone(),
             key,
             epoch: job_epoch,
+            job_id,
             completed: false,
         };
 
-        let result = load_or_fetch_validated_gif(key, &config, || {
+        let is_cancelled = || {
             lock.lock()
-                .map(|inner| inner.shutdown || inner.epoch != job_epoch)
+                .map(|inner| {
+                    inner.is_job_invalidated(key, job_epoch, job_id, job_invalidation_seq)
+                })
                 .unwrap_or(true)
-        });
+        };
+        let result = loader(key, &config, &is_cancelled);
 
         match result {
             Ok((gif, fetched_from_network)) => {
                 let Ok(mut inner) = lock.lock() else {
                     return;
                 };
-                inner.failure_counts.remove(&key);
                 if fetched_from_network {
                     inner.total_fetches += 1;
                 }
-                // Wait for space in bounded result queue (unblocking immediately on shutdown or epoch bump).
-                while !inner.shutdown
-                    && inner.epoch == job_epoch
+                // Wait for space in bounded result queue (unblocking immediately on shutdown,
+                // epoch bump, or range invalidation).
+                while !inner.is_job_invalidated(key, job_epoch, job_id, job_invalidation_seq)
                     && (inner.results.len() >= config.max_result_entries.max(1)
                         || (inner.queued_result_bytes + gif.total_rgba_bytes
                             > config.max_result_bytes.max(1)
@@ -512,17 +679,22 @@ fn gif_worker_loop(shared: Arc<(Mutex<PoolInner>, Condvar)>, config: Arc<GifPool
                         Err(_) => return,
                     };
                 }
-                if inner.shutdown || inner.epoch != job_epoch {
+                if inner.is_job_invalidated(key, job_epoch, job_id, job_invalidation_seq) {
                     inner.total_dropped_stale += 1;
-                    if matches!(
-                        inner.states.get(&key),
-                        Some(GifKeyState::Loading { epoch }) if *epoch == job_epoch
-                    ) {
-                        inner.states.remove(&key);
+                    if inner.loading_job_ids.get(&key) == Some(&job_id) {
+                        inner.loading_job_ids.remove(&key);
+                        if matches!(
+                            inner.states.get(&key),
+                            Some(GifKeyState::Loading { epoch }) if *epoch == job_epoch
+                        ) {
+                            inner.states.remove(&key);
+                        }
                     }
                     guard.completed = true;
                     continue;
                 }
+                inner.loading_job_ids.remove(&key);
+                inner.failure_counts.remove(&key);
                 inner.queued_result_bytes += gif.total_rgba_bytes;
                 inner.peak_queued_result_bytes = inner
                     .peak_queued_result_bytes
@@ -546,17 +718,21 @@ fn gif_worker_loop(shared: Arc<(Mutex<PoolInner>, Condvar)>, config: Arc<GifPool
                 let Ok(mut inner) = lock.lock() else {
                     return;
                 };
-                if inner.shutdown || inner.epoch != job_epoch {
+                if inner.is_job_invalidated(key, job_epoch, job_id, job_invalidation_seq) {
                     inner.total_dropped_stale += 1;
-                    if matches!(
-                        inner.states.get(&key),
-                        Some(GifKeyState::Loading { epoch }) if *epoch == job_epoch
-                    ) {
-                        inner.states.remove(&key);
+                    if inner.loading_job_ids.get(&key) == Some(&job_id) {
+                        inner.loading_job_ids.remove(&key);
+                        if matches!(
+                            inner.states.get(&key),
+                            Some(GifKeyState::Loading { epoch }) if *epoch == job_epoch
+                        ) {
+                            inner.states.remove(&key);
+                        }
                     }
                     guard.completed = true;
                     continue;
                 }
+                inner.loading_job_ids.remove(&key);
                 inner.total_failures += 1;
                 let failures = *inner
                     .failure_counts
@@ -590,6 +766,7 @@ fn animated_gif_path(dir: &Path, key: SpriteKey) -> PathBuf {
 fn load_or_fetch_validated_gif<F>(
     key: SpriteKey,
     config: &GifPoolConfig,
+    agent: &ureq::Agent,
     is_cancelled: F,
 ) -> Result<(DecodedGif, bool)>
 where
@@ -618,9 +795,9 @@ where
         if is_cancelled() {
             bail!("cancelled");
         }
-        let resp = match ureq::get(url)
+        let resp = match agent
+            .get(url)
             .set("User-Agent", "poke-cli-wrapper/0.3")
-            .timeout(config.request_timeout)
             .call()
         {
             Ok(r) => r,
@@ -819,8 +996,25 @@ impl<T> AnimatedTextureCache<T> {
         self.entries.get(&key)
     }
 
+    fn pinned_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|(k, _)| self.pinned.contains(*k))
+            .map(|(_, e)| e.rgba_bytes)
+            .sum()
+    }
+
+    fn exceeds_unpinned_budget(&self, key: SpriteKey, rgba_bytes: usize) -> bool {
+        !self.pinned.contains(&key)
+            && rgba_bytes > self.max_bytes.saturating_sub(self.pinned_bytes())
+    }
+
     pub fn enqueue_decoded(&mut self, res: DecodedGifResult) {
         if res.epoch != self.epoch || res.gif.frames.is_empty() {
+            return;
+        }
+        if self.exceeds_unpinned_budget(res.key, res.gif.total_rgba_bytes) {
+            self.pending_uploads.retain(|p| p.key != res.key);
             return;
         }
         // Preserve an in-progress upload for the same key & epoch instead of resetting progress to 0.
@@ -863,6 +1057,9 @@ impl<T> AnimatedTextureCache<T> {
                 break;
             };
             if pending.epoch != self.epoch {
+                continue;
+            }
+            if self.exceeds_unpinned_budget(pending.key, pending.total_rgba_bytes) {
                 continue;
             }
             while budget_left > 0 {
@@ -935,7 +1132,9 @@ impl<T> AnimatedTextureCache<T> {
             if let Some(removed) = self.entries.remove(&victim_key) {
                 self.live_bytes = self.live_bytes.saturating_sub(removed.rgba_bytes);
                 self.evictions += 1;
-                evicted.push(victim_key);
+                if Some(victim_key) != protect_just_inserted {
+                    evicted.push(victim_key);
+                }
             }
         }
         evicted
@@ -1095,12 +1294,19 @@ impl TextureBank {
             let mut cfg = GifPoolConfig::default_for_dir(pet::animated_gif_cache_dir(paths));
             cfg.species_slugs = Arc::clone(&self.species_slugs);
             let pool = AnimatedGifPool::new(cfg, self.wakeup.clone());
-            if self.pack_epoch > 1 {
+            if self.pack_epoch != 1 {
                 pool.bump_epoch(self.pack_epoch);
             }
             self.pool = Some(pool);
         }
         self.pool.as_ref().expect("pool initialized")
+    }
+
+    /// Signals the background animated GIF worker pool to stop without blocking on slow HTTP reads.
+    pub fn shutdown_fast(&mut self) {
+        if let Some(ref mut pool) = self.pool {
+            pool.shutdown_detached();
+        }
     }
 
     /// Runs once at the beginning of each UI frame: updates pinned species (active partner +
@@ -1151,6 +1357,9 @@ impl TextureBank {
     /// Invalidates all stale animated worker results and GPU caches after a pack reset.
     pub fn on_pack_reset(&mut self) {
         self.pack_epoch = self.pack_epoch.wrapping_add(1);
+        if self.pack_epoch == 0 {
+            self.pack_epoch = 1;
+        }
         self.anim_cache.reset_epoch(self.pack_epoch);
         if let Some(ref pool) = self.pool {
             pool.bump_epoch(self.pack_epoch);
@@ -1161,7 +1370,14 @@ impl TextureBank {
         self.static_cache.clear();
         self.silhouette_cache.clear();
         self.ball_cache.clear();
-        self.anim_cache.clear();
+        self.pack_epoch = self.pack_epoch.wrapping_add(1);
+        if self.pack_epoch == 0 {
+            self.pack_epoch = 1;
+        }
+        self.anim_cache.reset_epoch(self.pack_epoch);
+        if let Some(ref pool) = self.pool {
+            pool.bump_epoch(self.pack_epoch);
+        }
     }
 
     /// Invalidates only textures whose species ID falls within `start_id..=end_id`.
@@ -1405,9 +1621,13 @@ pub fn decode_trimmed_gif_frames_capped(
             );
         }
 
-        for y in 0..h {
-            for x in 0..w {
-                if buf.get_pixel(x, y)[3] > 16 {
+        let raw = buf.as_raw();
+        let row_bytes = (w as usize) * 4;
+        for (y, row) in raw.chunks_exact(row_bytes).enumerate() {
+            let y = y as u32;
+            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                if px[3] > 16 {
+                    let x = x as u32;
                     min_x = min_x.min(x);
                     min_y = min_y.min(y);
                     max_x = max_x.max(x);
@@ -1433,6 +1653,7 @@ pub fn decode_trimmed_gif_frames_capped(
     let crop_w = (max_x - min_x + 1).max(1);
     let crop_h = (max_y - min_y + 1).max(1);
     let frame_bytes = (crop_w as usize) * (crop_h as usize) * 4;
+    let dst_stride = (crop_w as usize) * 4;
 
     let mut out = Vec::with_capacity(frames.len());
     for frame in frames {
@@ -1440,23 +1661,22 @@ pub fn decode_trimmed_gif_frames_capped(
         let delay = num.checked_div(den).map_or(90, |ms| ms.clamp(35, 600));
         let buf = frame.buffer();
         let (bw, bh) = buf.dimensions();
+        let raw = buf.as_raw();
+        let src_stride = (bw as usize) * 4;
         let mut rgba = vec![0u8; frame_bytes];
-        for y in 0..crop_h {
-            let sy = min_y + y;
-            if sy >= bh {
-                continue;
-            }
-            for x in 0..crop_w {
-                let sx = min_x + x;
-                if sx >= bw {
-                    continue;
+        if min_x < bw {
+            let copy_w = crop_w.min(bw - min_x) as usize;
+            let copy_bytes = copy_w * 4;
+            let src_x_off = (min_x as usize) * 4;
+            for y in 0..crop_h {
+                let sy = min_y + y;
+                if sy >= bh {
+                    break;
                 }
-                let p = buf.get_pixel(sx, sy);
-                let idx = ((y * crop_w + x) * 4) as usize;
-                rgba[idx] = p[0];
-                rgba[idx + 1] = p[1];
-                rgba[idx + 2] = p[2];
-                rgba[idx + 3] = p[3];
+                let src_start = (sy as usize) * src_stride + src_x_off;
+                let dst_start = (y as usize) * dst_stride;
+                rgba[dst_start..dst_start + copy_bytes]
+                    .copy_from_slice(&raw[src_start..src_start + copy_bytes]);
             }
         }
         out.push((rgba, delay));
@@ -1528,4 +1748,557 @@ pub fn build_pokeball_rgba(size: u32) -> Vec<u8> {
         }
     }
     rgba
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::codecs::gif::GifEncoder;
+    use image::{Delay, Frame, Rgba, RgbaImage};
+    use std::sync::mpsc;
+    use tempfile::TempDir;
+
+    fn make_decoded_gif(width: u32, height: u32, num_frames: usize, fill: u8) -> DecodedGif {
+        let frame_bytes = (width as usize) * (height as usize) * 4;
+        let frames = (0..num_frames)
+            .map(|_| (vec![fill; frame_bytes], 80u32))
+            .collect::<Vec<_>>();
+        DecodedGif {
+            width,
+            height,
+            frames,
+            total_rgba_bytes: frame_bytes * num_frames,
+        }
+    }
+
+    fn encode_rgba_frames_as_gif(frames: Vec<(RgbaImage, u32)>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut enc = GifEncoder::new(&mut bytes);
+            for (img, delay_ms) in frames {
+                let frame = Frame::from_parts(img, 0, 0, Delay::from_numer_denom_ms(delay_ms, 1));
+                enc.encode_frame(frame).unwrap();
+            }
+        }
+        bytes
+    }
+
+    fn reference_pixel_by_pixel_crop(bytes: &[u8], limits: &GifDecodeLimits) -> DecodedGif {
+        let decoder = GifDecoder::new(Cursor::new(bytes)).unwrap();
+        let mut frames = Vec::new();
+        let mut min_x = u32::MAX;
+        let mut min_y = u32::MAX;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        for frame_res in decoder.into_frames() {
+            assert!(frames.len() < limits.max_frames);
+            let frame = frame_res.unwrap();
+            let buf = frame.buffer();
+            let (w, h) = buf.dimensions();
+            for y in 0..h {
+                for x in 0..w {
+                    if buf.get_pixel(x, y)[3] > 16 {
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            frames.push(frame);
+        }
+        let (fw, fh) = frames[0].buffer().dimensions();
+        if min_x > max_x || min_y > max_y {
+            min_x = 0;
+            min_y = 0;
+            max_x = fw.saturating_sub(1);
+            max_y = fh.saturating_sub(1);
+        }
+        let crop_w = (max_x - min_x + 1).max(1);
+        let crop_h = (max_y - min_y + 1).max(1);
+        let frame_bytes = (crop_w as usize) * (crop_h as usize) * 4;
+        let mut out = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let (num, den) = frame.delay().numer_denom_ms();
+            let delay = num.checked_div(den).map_or(90, |ms| ms.clamp(35, 600));
+            let buf = frame.buffer();
+            let (bw, bh) = buf.dimensions();
+            let mut rgba = vec![0u8; frame_bytes];
+            for y in 0..crop_h {
+                let sy = min_y + y;
+                if sy >= bh {
+                    continue;
+                }
+                for x in 0..crop_w {
+                    let sx = min_x + x;
+                    if sx >= bw {
+                        continue;
+                    }
+                    let p = buf.get_pixel(sx, sy);
+                    let idx = ((y * crop_w + x) * 4) as usize;
+                    rgba[idx] = p[0];
+                    rgba[idx + 1] = p[1];
+                    rgba[idx + 2] = p[2];
+                    rgba[idx + 3] = p[3];
+                }
+            }
+            out.push((rgba, delay));
+        }
+        let total_rgba_bytes = out.len() * frame_bytes;
+        DecodedGif {
+            width: crop_w,
+            height: crop_h,
+            frames: out,
+            total_rgba_bytes,
+        }
+    }
+
+    #[test]
+    fn c5_oversized_unpinned_gif_does_not_livelock_or_mark_evicted() {
+        // Default decoded RGBA pixel budget must be <= half the default GPU budget (8 MiB <= 8 MiB).
+        const _: () = assert!(DEFAULT_GIF_MAX_TOTAL_PIXELS == 2 * 1024 * 1024);
+        const _: () =
+            assert!(DEFAULT_GIF_MAX_TOTAL_PIXELS * 4 <= (DEFAULT_ANIM_GPU_BUDGET_BYTES / 2) as u64);
+
+        let tmp = TempDir::new().unwrap();
+        let anim_dir = tmp.path().join("animated");
+        fs::create_dir_all(&anim_dir).unwrap();
+
+        // 8x8 x 4 frames = 1024 bytes RGBA per sprite on disk.
+        let gif_bytes = encode_rgba_frames_as_gif(
+            (0..4u8)
+                .map(|i| {
+                    (
+                        RgbaImage::from_pixel(8, 8, Rgba([i * 50, 120, 200, 255])),
+                        80,
+                    )
+                })
+                .collect(),
+        );
+        fs::write(anim_dir.join("25_0.gif"), &gif_bytes).unwrap();
+        fs::write(anim_dir.join("150_0.gif"), &gif_bytes).unwrap();
+
+        let mut cfg = GifPoolConfig::default_for_dir(anim_dir);
+        cfg.base_urls.clear();
+        cfg.worker_count = 1;
+        let mut pool = AnimatedGifPool::new(cfg, None);
+
+        // GPU budget = 1500 bytes: pinned #25 takes 1024 bytes, leaving 476 bytes for unpinned entries.
+        let mut cache: AnimatedTextureCache<usize> = AnimatedTextureCache::new(1500, 16);
+        let pinned_key = (25, false);
+        let big_unpinned_key = (150, false);
+        cache.set_pinned([pinned_key]);
+
+        // Load pinned #25 into cache first.
+        assert!(pool.request(pinned_key));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !cache.contains(pinned_key) && Instant::now() < deadline {
+            for res in pool.drain_results(4) {
+                cache.enqueue_decoded(res);
+            }
+            let evicted = cache.pump_uploads(|_, idx, _, _, _| idx);
+            for k in evicted {
+                pool.mark_evicted(k);
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cache.contains(pinned_key));
+        assert_eq!(cache.live_bytes(), 1024);
+
+        // Now request unpinned #150 (1024 bytes > remaining unpinned budget 476 bytes).
+        assert!(pool.request(big_unpinned_key));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !matches!(
+            pool.key_state(big_unpinned_key),
+            Some(GifKeyState::Ready { .. })
+        ) && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(
+            pool.key_state(big_unpinned_key),
+            Some(GifKeyState::Ready { .. })
+        ));
+
+        let mut uploads = 0usize;
+        for res in pool.drain_results(4) {
+            cache.enqueue_decoded(res);
+        }
+        // Oversized unpinned result must be dropped before uploading any frames.
+        assert!(!cache.has_pending_uploads());
+        let evicted = cache.pump_uploads(|_, idx, _, _, _| {
+            uploads += 1;
+            idx
+        });
+        assert_eq!(uploads, 0);
+        assert!(evicted.is_empty());
+        assert!(!cache.contains(big_unpinned_key));
+        assert!(cache.contains(pinned_key));
+
+        // Because mark_evicted was NOT called, subsequent UI frames do not re-queue #150.
+        assert!(!pool.request(big_unpinned_key));
+
+        // Multi-tick scenario: an unpinned upload starts fitting, then an already-cached entry
+        // becomes pinned between ticks so the remaining unpinned budget drops below rgba_bytes.
+        let mut cache2: AnimatedTextureCache<usize> = AnimatedTextureCache::new(1500, 2);
+        let unpinned_key = (6, false);
+        cache2.enqueue_decoded(DecodedGifResult {
+            key: pinned_key,
+            epoch: 1,
+            gif: make_decoded_gif(8, 8, 4, 2), // 1024 bytes, 4 frames -> 2 ticks at 2/tick
+        });
+        let _ = cache2.pump_uploads(|_, idx, _, _, _| idx);
+        let _ = cache2.pump_uploads(|_, idx, _, _, _| idx);
+        assert!(cache2.contains(pinned_key));
+        assert_eq!(cache2.pinned_bytes(), 0);
+
+        cache2.enqueue_decoded(DecodedGifResult {
+            key: unpinned_key,
+            epoch: 1,
+            gif: make_decoded_gif(8, 8, 4, 1), // 1024 bytes <= 1500 unpinned budget -> accepted
+        });
+        assert!(cache2.has_pending_uploads());
+        let _ = cache2.pump_uploads(|_, idx, _, _, _| idx); // uploads 2 of 4 frames
+        assert!(cache2.is_pending_upload(unpinned_key));
+
+        // Pin #25 between ticks: remaining unpinned budget drops to 1500 - 1024 = 476 < 1024.
+        cache2.set_pinned([pinned_key]);
+        let mut tick2_uploads = 0usize;
+        let evicted2 = cache2.pump_uploads(|_, idx, _, _, _| {
+            tick2_uploads += 1;
+            idx
+        });
+        assert_eq!(tick2_uploads, 0);
+        assert!(cache2.contains(pinned_key));
+        assert!(!cache2.contains(unpinned_key));
+        assert!(!cache2.has_pending_uploads());
+        assert!(evicted2.is_empty());
+
+        // Direct guard check: evict_to_budget never returns protect_just_inserted.
+        let mut cache3: AnimatedTextureCache<usize> = AnimatedTextureCache::new(500, 16);
+        cache3.entries.insert(
+            unpinned_key,
+            AnimatedEntry {
+                frames: vec![0],
+                delays_ms: vec![80],
+                total_ms: 80,
+                width: 8,
+                height: 8,
+                rgba_bytes: 1024,
+                last_used_tick: 1,
+            },
+        );
+        cache3.live_bytes = 1024;
+        let evicted3 = cache3.evict_to_budget(Some(unpinned_key));
+        assert!(!cache3.contains(unpinned_key));
+        assert!(
+            evicted3.is_empty(),
+            "self-evicted key must not be returned for pool.mark_evicted"
+        );
+
+        pool.shutdown_detached();
+    }
+
+    #[test]
+    fn m12_shutdown_detached_and_shutdown_fast_do_not_block_on_stuck_worker() {
+        let tmp = TempDir::new().unwrap();
+        let anim_dir = tmp.path().join("animated");
+        fs::create_dir_all(&anim_dir).unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let entered_tx = Arc::new(Mutex::new(entered_tx));
+
+        let mut cfg = GifPoolConfig::default_for_dir(anim_dir.clone());
+        cfg.base_urls.clear();
+        cfg.worker_count = 2;
+
+        let mut pool = AnimatedGifPool::new_with_worker_spawn(cfg, None, move |shared, cfg, done| {
+            let release_rx = release_rx.clone();
+            let entered_tx = entered_tx.clone();
+            gif_worker_loop_with_loader(shared, cfg, done, move |key, _, _| {
+                if key == (99, false) {
+                    let _ = entered_tx.lock().unwrap().send(());
+                    // Simulate a worker stuck in an 8s HTTP socket read.
+                    let _ = release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5));
+                    bail!("simulated timeout");
+                }
+                Ok((make_decoded_gif(4, 4, 1, 1), false))
+            });
+        });
+
+        assert!(pool.request((99, false)));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker should enter stuck loader");
+
+        // shutdown_detached must wait <=50ms (plus scheduling slack), join idle worker,
+        // and detach the stuck worker without blocking for 5 seconds.
+        let t0 = Instant::now();
+        pool.shutdown_detached();
+        let first_elapsed = t0.elapsed();
+        assert!(
+            first_elapsed < Duration::from_millis(500),
+            "shutdown_detached blocked too long on stuck worker: {:?}",
+            first_elapsed
+        );
+
+        // Second call (e.g. Drop after shutdown_fast) must be an instant no-op.
+        let t1 = Instant::now();
+        pool.shutdown_detached();
+        assert!(
+            t1.elapsed() < Duration::from_millis(20),
+            "repeated shutdown_detached should not wait again"
+        );
+
+        // Release the detached worker so it exits cleanly before test teardown.
+        let _ = release_tx.send(());
+
+        // Idle pool shutdown_detached exits promptly and leaves 0 active workers.
+        let mut idle_cfg = GifPoolConfig::default_for_dir(anim_dir);
+        idle_cfg.base_urls.clear();
+        idle_cfg.worker_count = 2;
+        let mut idle_pool = AnimatedGifPool::new(idle_cfg, None);
+        let t2 = Instant::now();
+        idle_pool.shutdown_detached();
+        assert!(t2.elapsed() < Duration::from_millis(200));
+        assert_eq!(idle_pool.metrics().active_workers, 0);
+
+        // TextureBank::shutdown_fast works both before and after pool initialization.
+        let mut bank = TextureBank::default();
+        bank.shutdown_fast();
+        let mut bank_cfg = GifPoolConfig::default_for_dir(tmp.path().join("bank_anim"));
+        bank_cfg.base_urls.clear();
+        bank_cfg.worker_count = 1;
+        bank.pool = Some(AnimatedGifPool::new(bank_cfg, None));
+        bank.shutdown_fast();
+        assert_eq!(bank.pool.as_ref().unwrap().metrics().active_workers, 0);
+    }
+
+    #[test]
+    fn m23_clear_bumps_epoch_and_inflight_invalidate_species_range_drops_stale() {
+        let tmp = TempDir::new().unwrap();
+        let anim_dir = tmp.path().join("animated");
+        fs::create_dir_all(&anim_dir).unwrap();
+
+        let gif_bytes = encode_rgba_frames_as_gif(vec![(
+            RgbaImage::from_pixel(8, 8, Rgba([10, 200, 30, 255])),
+            90,
+        )]);
+        fs::write(anim_dir.join("25_0.gif"), &gif_bytes).unwrap();
+
+        // Part A: TextureBank::clear advances pack_epoch and synchronizes AnimatedGifPool.
+        let mut bank_cfg = GifPoolConfig::default_for_dir(anim_dir.clone());
+        bank_cfg.base_urls.clear();
+        bank_cfg.worker_count = 1;
+        let mut bank = TextureBank {
+            pool: Some(AnimatedGifPool::new(bank_cfg, None)),
+            ..TextureBank::default()
+        };
+        assert!(bank.pool.as_ref().unwrap().request((25, false)));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !matches!(
+            bank.pool.as_ref().unwrap().key_state((25, false)),
+            Some(GifKeyState::Ready { epoch: 1 })
+        ) && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            bank.pool.as_ref().unwrap().key_state((25, false)),
+            Some(GifKeyState::Ready { epoch: 1 })
+        );
+
+        bank.clear();
+        assert_eq!(bank.pack_epoch, 2);
+        assert_eq!(bank.anim_cache.epoch, 2);
+        assert_eq!(bank.pool.as_ref().unwrap().key_state((25, false)), None);
+        assert!(
+            bank.pool.as_ref().unwrap().request((25, false)),
+            "after TextureBank::clear(), pool must accept re-requesting previously Ready keys"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !matches!(
+            bank.pool.as_ref().unwrap().key_state((25, false)),
+            Some(GifKeyState::Ready { epoch: 2 })
+        ) && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            bank.pool.as_ref().unwrap().key_state((25, false)),
+            Some(GifKeyState::Ready { epoch: 2 })
+        );
+        bank.shutdown_fast();
+
+        // Part B: In-flight invalidate_species_range drops stale worker result for in-range key
+        // while allowing out-of-range in-flight keys to succeed, and never clobbers a superseding job.
+        let (started_tx, started_rx) = mpsc::channel::<(SpriteKey, usize)>();
+        let gate_25_v1 = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_25_v2 = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_200 = Arc::new((Mutex::new(false), Condvar::new()));
+        let attempt_25 = Arc::new(AtomicU64::new(0));
+
+        let g25_1 = gate_25_v1.clone();
+        let g25_2 = gate_25_v2.clone();
+        let g200 = gate_200.clone();
+        let att25 = attempt_25.clone();
+        let stx = Arc::new(Mutex::new(started_tx));
+
+        let mut cfg = GifPoolConfig::default_for_dir(anim_dir);
+        cfg.base_urls.clear();
+        cfg.worker_count = 3;
+
+        let mut pool = AnimatedGifPool::new_with_worker_spawn(cfg, None, move |shared, cfg, done| {
+            let g25_1 = g25_1.clone();
+            let g25_2 = g25_2.clone();
+            let g200 = g200.clone();
+            let att25 = att25.clone();
+            let stx = stx.clone();
+            gif_worker_loop_with_loader(shared, cfg, done, move |key, _, _| {
+                if key == (25, false) {
+                    let n = att25.fetch_add(1, Ordering::SeqCst) as usize + 1;
+                    let _ = stx.lock().unwrap().send((key, n));
+                    let gate = if n == 1 { &g25_1 } else { &g25_2 };
+                    let mut open = gate.0.lock().unwrap();
+                    while !*open {
+                        open = gate.1.wait(open).unwrap();
+                    }
+                    Ok((make_decoded_gif(4, 4, 1, n as u8), false))
+                } else {
+                    let _ = stx.lock().unwrap().send((key, 1));
+                    let mut open = g200.0.lock().unwrap();
+                    while !*open {
+                        open = g200.1.wait(open).unwrap();
+                    }
+                    Ok((make_decoded_gif(4, 4, 1, 200), false))
+                }
+            });
+        });
+
+        assert!(pool.request((25, false)));
+        assert!(pool.request((200, false)));
+
+        let mut started = HashSet::new();
+        for _ in 0..2 {
+            started.insert(started_rx.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        assert!(started.contains(&((25, false), 1)));
+        assert!(started.contains(&((200, false), 1)));
+
+        // Invalidate Gen 1 (1..=151) while (25, false) v1 and (200, false) are both in-flight.
+        pool.invalidate_species_range(1, 151);
+        assert_eq!(pool.key_state((25, false)), None);
+        assert_eq!(
+            pool.key_state((200, false)),
+            Some(GifKeyState::Loading { epoch: 1 })
+        );
+
+        // Immediately re-request (25, false) so v2 starts loading on another worker BEFORE v1 finishes!
+        assert!(pool.request((25, false)));
+        assert_eq!(
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            ((25, false), 2)
+        );
+        assert_eq!(
+            pool.key_state((25, false)),
+            Some(GifKeyState::Loading { epoch: 1 })
+        );
+
+        // Release stale v1 FIRST and also release out-of-range (200, false).
+        {
+            *gate_25_v1.0.lock().unwrap() = true;
+            gate_25_v1.1.notify_all();
+            *gate_200.0.lock().unwrap() = true;
+            gate_200.1.notify_all();
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (pool.metrics().total_dropped_stale < 1
+            || pool.key_state((200, false)) != Some(GifKeyState::Ready { epoch: 1 }))
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(pool.metrics().total_dropped_stale, 1);
+        // Stale v1 must NOT clobber v2's Loading state or enqueue a stale result!
+        assert_eq!(
+            pool.key_state((25, false)),
+            Some(GifKeyState::Loading { epoch: 1 })
+        );
+        let drained = pool.drain_results(8);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].key, (200, false));
+        assert_eq!(drained[0].gif.frames[0].0[0], 200);
+
+        // Now release fresh v2 and verify it completes cleanly as Ready with v2 payload.
+        {
+            *gate_25_v2.0.lock().unwrap() = true;
+            gate_25_v2.1.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pool.key_state((25, false)) != Some(GifKeyState::Ready { epoch: 1 })
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            pool.key_state((25, false)),
+            Some(GifKeyState::Ready { epoch: 1 })
+        );
+        let drained_v2 = pool.drain_results(8);
+        assert_eq!(drained_v2.len(), 1);
+        assert_eq!(drained_v2[0].key, (25, false));
+        assert_eq!(drained_v2[0].gif.frames[0].0[0], 2);
+
+        pool.shutdown_detached();
+    }
+
+    #[test]
+    fn p11_row_wise_gif_crop_matches_pixel_by_pixel_reference() {
+        let limits = GifDecodeLimits::default();
+
+        // Case 1: Offset multi-frame union bbox (x: 3..13 -> 10px, y: 2..10 -> 8px on 16x14 canvas).
+        let mut f0 = RgbaImage::from_pixel(16, 14, Rgba([0, 0, 0, 0]));
+        for y in 4..10 {
+            for x in 3..9 {
+                f0.put_pixel(x, y, Rgba([x as u8 * 20, y as u8 * 15, 180, 255]));
+            }
+        }
+        let mut f1 = RgbaImage::from_pixel(16, 14, Rgba([0, 0, 0, 0]));
+        for y in 2..8 {
+            for x in 5..13 {
+                f1.put_pixel(x, y, Rgba([200, x as u8 * 10, y as u8 * 25, 255]));
+            }
+        }
+        let offset_gif = encode_rgba_frames_as_gif(vec![(f0, 60), (f1, 120)]);
+
+        // Case 2: Edge-touching pixels at (0, 0) and (w-1, h-1).
+        let mut edge = RgbaImage::from_pixel(10, 8, Rgba([0, 0, 0, 0]));
+        edge.put_pixel(0, 0, Rgba([12, 34, 56, 255]));
+        edge.put_pixel(9, 7, Rgba([210, 180, 90, 255]));
+        let edge_gif = encode_rgba_frames_as_gif(vec![(edge, 100)]);
+
+        // Case 3: Fully transparent GIF (fallback full-canvas bbox).
+        let blank = RgbaImage::from_pixel(6, 5, Rgba([0, 0, 0, 0]));
+        let blank_gif = encode_rgba_frames_as_gif(vec![(blank, 70)]);
+
+        let offset_actual = decode_trimmed_gif_frames_capped(&offset_gif, &limits).unwrap();
+        assert_eq!((offset_actual.width, offset_actual.height), (10, 8));
+
+        for gif in [&offset_gif, &edge_gif, &blank_gif] {
+            let actual = decode_trimmed_gif_frames_capped(gif, &limits).unwrap();
+            let expected = reference_pixel_by_pixel_crop(gif, &limits);
+            assert_eq!(actual.width, expected.width);
+            assert_eq!(actual.height, expected.height);
+            assert_eq!(actual.total_rgba_bytes, expected.total_rgba_bytes);
+            assert_eq!(actual.frames, expected.frames);
+        }
+    }
 }

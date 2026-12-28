@@ -320,3 +320,142 @@ fn compiled_cli_session_start_json_ack_and_startup_integrations_status() {
     assert!(int_stdout.contains("codex"));
     assert!(int_stdout.contains("gemini"));
 }
+
+#[test]
+fn compiled_cli_hook_emit_failed_tools_emit_snag_zero_exp_and_redact_detail() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let data_dir = tmp.path().join("data");
+    let paths = AppPaths {
+        config_dir: cfg_dir.clone(),
+        config_file: cfg_dir.join("config.toml"),
+        data_dir: data_dir.clone(),
+        db_file: data_dir.join("save.db"),
+        packs_dir: data_dir.join("packs"),
+        runtime_dir: data_dir.join("runtime"),
+    };
+    paths.ensure_dirs().unwrap();
+
+    let dex = Pokedex::load(&[1]).unwrap();
+    let mut store = Store::open(&paths.db_file, "Red").unwrap();
+    GameEngine::choose_starter(&mut store, &dex, 25, None, 99999).unwrap();
+
+    let snap0 = store.load_snapshot().unwrap();
+    let exp0 = snap0.active_partner.as_ref().unwrap().exp;
+    let total_exp0 = snap0.profile.total_exp_earned;
+    let act0 = store.load_activity(50).unwrap().len();
+
+    let poke_bin = env!("CARGO_BIN_EXE_poke");
+    let run_hook_stdin = |args: &[&str], stdin_json: &[u8]| {
+        let mut child = Command::new(poke_bin)
+            .args(args)
+            .env("POKE_CONFIG_DIR", &cfg_dir)
+            .env("POKE_DATA_DIR", &data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn poke hook-emit");
+        child.stdin.as_mut().unwrap().write_all(stdin_json).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. H22: Claude PostToolUse failure -> 0 EXP, no ToolBurst activity_log row, HitSnag speech
+    let claude_err = run_hook_stdin(
+        &["hook-emit", "--provider", "claude", "--event", "tool"],
+        br#"{"session_id":"c-snag","tool_name":"Bash","tool_response":{"is_error":true,"exit_code":1}}"#,
+    );
+    assert!(
+        claude_err.status.success(),
+        "claude failed tool hook exited non-zero: {}",
+        String::from_utf8_lossy(&claude_err.stderr)
+    );
+    let snap_after_claude = store.load_snapshot().unwrap();
+    assert_eq!(snap_after_claude.active_partner.as_ref().unwrap().exp, exp0);
+    assert_eq!(snap_after_claude.profile.total_exp_earned, total_exp0);
+    assert_eq!(store.load_activity(50).unwrap().len(), act0);
+    let mood_claude = poke_core::pet::read_cli_mood(&paths).expect("claude snag cli_mood.json");
+    assert_eq!(mood_claude.speech_tone.as_deref(), Some("snag"));
+    assert!(
+        mood_claude
+            .toast_text
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty()),
+        "expected HitSnag speech toast for Claude failed tool"
+    );
+
+    // 2. H22: Gemini AfterTool failure (camelCase) -> 0 EXP, no ToolBurst activity_log row, HitSnag speech
+    let gemini_err = run_hook_stdin(
+        &["hook-emit", "--provider", "gemini", "--event", "tool"],
+        br#"{"sessionId":"g-snag","toolName":"run_shell_command","toolResponse":{"isError":true,"exitCode":1}}"#,
+    );
+    assert!(
+        gemini_err.status.success(),
+        "gemini failed tool hook exited non-zero: {}",
+        String::from_utf8_lossy(&gemini_err.stderr)
+    );
+    let snap_after_gemini = store.load_snapshot().unwrap();
+    assert_eq!(snap_after_gemini.active_partner.as_ref().unwrap().exp, exp0);
+    assert_eq!(snap_after_gemini.profile.total_exp_earned, total_exp0);
+    assert_eq!(store.load_activity(50).unwrap().len(), act0);
+    let mood_gemini = poke_core::pet::read_cli_mood(&paths).expect("gemini snag cli_mood.json");
+    assert_eq!(mood_gemini.provider, "gemini");
+    assert_eq!(mood_gemini.speech_tone.as_deref(), Some("snag"));
+    assert!(
+        mood_gemini
+            .toast_text
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty()),
+        "expected HitSnag speech toast for Gemini failed tool"
+    );
+
+    // 3. H22 positive case: Non-error tool call still awards ToolBurst EXP and logs activity
+    let claude_ok = run_hook_stdin(
+        &["hook-emit", "--provider", "claude", "--event", "tool"],
+        br#"{"session_id":"c-ok","tool_name":"Bash","tool_response":{"is_error":false,"exit_code":0}}"#,
+    );
+    assert!(claude_ok.status.success());
+    let snap_after_ok = store.load_snapshot().unwrap();
+    assert!(
+        snap_after_ok.active_partner.as_ref().unwrap().exp > exp0,
+        "non-error tool call must award ToolBurst EXP"
+    );
+    assert!(snap_after_ok.profile.total_exp_earned > total_exp0);
+    let acts_after_ok = store.load_activity(50).unwrap();
+    assert_eq!(acts_after_ok.len(), act0 + 1);
+    assert_eq!(acts_after_ok[0].event_kind, "tool");
+
+    // 4. M24: `poke hook-emit --detail` with bearer token persists redacted summary into SQLite
+    let detail_out = Command::new(poke_bin)
+        .args([
+            "hook-emit",
+            "--provider",
+            "claude",
+            "--event",
+            "turn",
+            "--detail",
+            "Authorization: Bearer secret-tok-123",
+        ])
+        .env("POKE_CONFIG_DIR", &cfg_dir)
+        .env("POKE_DATA_DIR", &data_dir)
+        .output()
+        .expect("run poke hook-emit with secret detail");
+    assert!(detail_out.status.success());
+    let acts_after_detail = store.load_activity(50).unwrap();
+    assert_eq!(acts_after_detail.len(), act0 + 2);
+    for rec in &acts_after_detail {
+        assert!(
+            !rec.summary.contains("secret-tok-123"),
+            "secret token leaked into activity_log: {}",
+            rec.summary
+        );
+    }
+    assert!(
+        acts_after_detail[0].summary.contains("[redacted]"),
+        "expected redacted placeholder in summary: {}",
+        acts_after_detail[0].summary
+    );
+}

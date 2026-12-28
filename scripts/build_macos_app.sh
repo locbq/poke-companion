@@ -6,6 +6,17 @@ APP_NAME="PokeCompanion"
 TARGET_TRIPLE=""
 DMG_OUT=""
 TARBALL_OUT=""
+STAGE_DIR=""
+
+cleanup_dmg_stage() {
+  if [[ -n "${STAGE_DIR:-}" && -d "$STAGE_DIR" ]]; then
+    rm -rf "$STAGE_DIR"
+    STAGE_DIR=""
+  fi
+}
+trap cleanup_dmg_stage EXIT
+trap 'cleanup_dmg_stage; exit 130' INT
+trap 'cleanup_dmg_stage; exit 143' TERM
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -30,12 +41,46 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Read canonical version from Cargo.toml so Info.plist never drifts
-VERSION="$(python3 -c '
-import re, pathlib
-text = pathlib.Path("'"$ROOT_DIR"'/Cargo.toml").read_text(encoding="utf-8")
-m = re.search(r"^version\s*=\s*\"([^\"]+)\"", text, re.MULTILINE)
-print(m.group(1) if m else "0.2.0")
-')"
+VERSION="$(python3 - "$ROOT_DIR/Cargo.toml" <<'PY'
+import pathlib, re, sys
+
+cargo_toml = pathlib.Path(sys.argv[1])
+text = cargo_toml.read_text(encoding="utf-8")
+try:
+    import tomllib  # Python 3.11+
+except ImportError:
+    tomllib = None
+
+version = None
+if tomllib is not None:
+    data = tomllib.loads(text)
+    pkg = data.get("package")
+    if isinstance(pkg, dict) and isinstance(pkg.get("version"), str) and pkg["version"].strip():
+        version = pkg["version"].strip()
+else:
+    in_package = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        sec = re.match(r"^\[([^\]]+)\]", stripped)
+        if sec:
+            in_package = sec.group(1).strip() == "package"
+            continue
+        if in_package:
+            m = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
+            if m and m.group(1).strip():
+                version = m.group(1).strip()
+                break
+
+if not version:
+    sys.stderr.write(f"Failed to parse [package].version from {cargo_toml}\n")
+    sys.exit(1)
+print(version)
+PY
+)"
+if [[ -z "$VERSION" ]]; then
+  echo "Failed to parse package version from $ROOT_DIR/Cargo.toml" >&2
+  exit 1
+fi
 
 CARGO_FLAGS=(--release --locked)
 if [[ "${POKE_OFFLINE:-0}" == "1" ]]; then
@@ -132,9 +177,9 @@ def render_pokeball(size):
             buf[idx : idx + 4] = bytes(col)
     return buf
 
-pngs = {sz: encode_png(sz, sz, render_pokeball(sz)) for sz in (32, 64, 128, 256, 512)}
+pngs = {sz: encode_png(sz, sz, render_pokeball(sz)) for sz in (16, 32, 64, 128, 256, 512)}
 chunks = [
-    (b"icp4", pngs[32]),
+    (b"icp4", pngs[16]),
     (b"ic11", pngs[32]),
     (b"ic12", pngs[64]),
     (b"ic07", pngs[128]),
@@ -208,7 +253,7 @@ if [[ -n "$DMG_OUT" ]]; then
     -ov \
     -format UDZO \
     "$DMG_OUT"
-  rm -rf "$STAGE_DIR"
+  cleanup_dmg_stage
 fi
 
 if [[ -n "$TARBALL_OUT" ]]; then

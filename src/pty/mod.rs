@@ -2,10 +2,12 @@ pub mod emulator;
 
 use anyhow::{Context, Result};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -55,6 +57,19 @@ struct BoundedPtyInner {
     state: Mutex<BoundedPtyState>,
     not_full: Condvar,
     not_empty: Condvar,
+}
+
+impl BoundedPtyInner {
+    fn close_receiver(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.receiver_closed = true;
+            st.queue.clear();
+            st.queued_output_chunks = 0;
+            st.queued_output_bytes = 0;
+            self.not_full.notify_all();
+            self.not_empty.notify_all();
+        }
+    }
 }
 
 /// Bounded sender side applying backpressure directly to the PTY reader thread.
@@ -155,14 +170,7 @@ impl PtyReceiver {
 
     /// Explicitly closes the receiver to immediately unblock any PTY reader waiting on backpressure.
     pub fn close(&self) {
-        if let Ok(mut st) = self.inner.state.lock() {
-            st.receiver_closed = true;
-            st.queue.clear();
-            st.queued_output_chunks = 0;
-            st.queued_output_bytes = 0;
-            self.inner.not_full.notify_all();
-            self.inner.not_empty.notify_all();
-        }
+        self.inner.close_receiver();
     }
 
     pub fn has_pending(&self) -> bool {
@@ -295,10 +303,44 @@ fn is_normal_pty_eof_error(err: &std::io::Error) -> bool {
     false
 }
 
+/// RAII guard ensuring a newly spawned PTY child is killed and reaped if setup
+/// fails before ownership transfers to the waiter thread.
+struct KillOnDrop {
+    child: Option<Box<dyn Child + Send + Sync>>,
+}
+
+impl KillOnDrop {
+    fn new(child: Box<dyn Child + Send + Sync>) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+        self.child
+            .as_ref()
+            .expect("KillOnDrop still armed")
+            .clone_killer()
+    }
+
+    fn disarm(mut self) -> Box<dyn Child + Send + Sync> {
+        self.child.take().expect("KillOnDrop already disarmed")
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 pub struct PtyHandle {
+    channel: Arc<BoundedPtyInner>,
     master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>>,
     writer: Arc<Mutex<Option<Box<dyn Write + Send>>>>,
     killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
+    child_exited: Arc<AtomicBool>,
 }
 
 impl PtyHandle {
@@ -332,18 +374,33 @@ impl PtyHandle {
         Ok(())
     }
 
-    /// Terminates the wrapped child process and closes the PTY writer & master handles so
-    /// background reader/waiter threads unblock immediately (including Windows ConPTY).
+    /// Closes the bounded output channel, terminates the wrapped child process, and closes the PTY
+    /// writer & master handles so background reader/waiter threads unblock immediately without
+    /// deadlocking Windows ConPTY `ClosePseudoConsole` on a saturated output queue.
     pub fn cancel(&self) {
-        if let Ok(mut killer) = self.killer.lock() {
+        // 1. FIRST close the channel so any reader thread blocked in `send_output` wakes and drops
+        //    its pipe read handle before `master` is dropped (`ClosePseudoConsole`).
+        self.channel.close_receiver();
+        // 2. Kill the child if it has not already been reaped by the waiter thread.
+        if !self.child_exited.load(Ordering::Acquire)
+            && let Ok(mut killer) = self.killer.lock()
+        {
             let _ = killer.kill();
         }
+        // 3. Drop writer (signals EOF on stdin).
         if let Ok(mut writer) = self.writer.lock() {
             let _ = writer.take();
         }
+        // 4. Drop master (`ClosePseudoConsole` on Windows / close master fd on Unix).
         if let Ok(mut master) = self.master.lock() {
             let _ = master.take();
         }
+    }
+}
+
+impl Drop for PtyHandle {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -429,13 +486,14 @@ impl EmbeddedPty {
             cmd.env(k, v);
         }
 
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .with_context(|| format!("Failed to spawn '{program}' inside PTY"))?;
+        let child_guard = KillOnDrop::new(
+            pair.slave
+                .spawn_command(cmd)
+                .with_context(|| format!("Failed to spawn '{program}' inside PTY"))?,
+        );
         drop(pair.slave);
 
-        let killer = Arc::new(Mutex::new(child.clone_killer()));
+        let killer = Arc::new(Mutex::new(child_guard.clone_killer()));
         let mut reader = pair
             .master
             .try_clone_reader()
@@ -451,21 +509,28 @@ impl EmbeddedPty {
             Arc::new(Mutex::new(Some(writer)));
 
         let (tx, rx) = bounded_pty_channel(queue_capacity_chunks);
+        let channel = rx.inner.clone();
+        let child_exited = Arc::new(AtomicBool::new(false));
         let (wait_tx, wait_rx) = mpsc::sync_channel::<Result<i32, String>>(1);
 
         // Waiter thread: reaps child and records its exact exit code (or explicit wait error).
+        // `child_guard` moves into the closure and is disarmed only once the thread runs, so if
+        // `thread::Builder::spawn` fails the guard kills and reaps the child automatically.
         // On Windows ConPTY, once the child exits, explicitly drop writer + master so
         // ClosePseudoConsole flushes all remaining console output and delivers EOF cleanly
         // to the reader without an arbitrary timeout that truncates slow consumers.
         let master_for_waiter = master_arc.clone();
         let writer_for_waiter = writer_arc.clone();
+        let child_exited_for_waiter = child_exited.clone();
         thread::Builder::new()
             .name("poke-pty-waiter".to_string())
             .spawn(move || {
+                let mut child = child_guard.disarm();
                 let wait_res = child
                     .wait()
                     .map(|st| st.exit_code() as i32)
                     .map_err(|e| format!("Failed waiting for PTY child: {e}"));
+                child_exited_for_waiter.store(true, Ordering::Release);
                 let _ = wait_tx.send(wait_res);
                 #[cfg(target_os = "windows")]
                 {
@@ -483,10 +548,21 @@ impl EmbeddedPty {
             })
             .context("Failed to spawn PTY waiter thread")?;
 
+        // Build the RAII handle before spawning the reader thread so a reader spawn failure
+        // triggers `PtyHandle::drop` -> `cancel()` (killing the child and unblocking the waiter).
+        let handle = PtyHandle {
+            channel,
+            master: master_arc,
+            writer: writer_arc,
+            killer: killer.clone(),
+            child_exited: child_exited.clone(),
+        };
+
         // Reader thread: reads bounded 8 KiB chunks with direct backpressure until true EOF,
         // then coordinates with the waiter thread so every output byte is delivered strictly
         // before Exited(code) or Error(msg).
-        let killer_for_reader = killer.clone();
+        let killer_for_reader = killer;
+        let child_exited_for_reader = child_exited;
         thread::Builder::new()
             .name("poke-pty-reader".to_string())
             .spawn(move || {
@@ -516,7 +592,9 @@ impl EmbeddedPty {
                 drop(reader);
 
                 if consumer_closed {
-                    if let Ok(mut k) = killer_for_reader.lock() {
+                    if !child_exited_for_reader.load(Ordering::Acquire)
+                        && let Ok(mut k) = killer_for_reader.lock()
+                    {
                         let _ = k.kill();
                     }
                     return;
@@ -537,14 +615,7 @@ impl EmbeddedPty {
             })
             .context("Failed to spawn PTY reader thread")?;
 
-        Ok(Self {
-            handle: PtyHandle {
-                master: master_arc,
-                writer: writer_arc,
-                killer,
-            },
-            rx,
-        })
+        Ok(Self { handle, rx })
     }
 
     pub fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
@@ -556,42 +627,72 @@ impl EmbeddedPty {
     }
 
     pub fn cancel(&self) {
-        self.rx.close();
         self.handle.cancel();
     }
 }
 
 /// Checks whether a crossterm KeyEvent matches the configured focus hotkey string
-/// (e.g. "f2", "f3", "alt+p", "ctrl+]", "ctrl+g").
+/// (e.g. "f2", "f11", "alt+p", "ctrl+]", "ctrl+g").
 pub fn matches_focus_hotkey(ev: &KeyEvent, spec: &str) -> bool {
     let norm = spec.trim().to_lowercase();
     match norm.as_str() {
-        "f1" => ev.code == KeyCode::F(1),
-        "f2" => ev.code == KeyCode::F(2),
-        "f3" => ev.code == KeyCode::F(3),
-        "f4" => ev.code == KeyCode::F(4),
-        "f5" => ev.code == KeyCode::F(5),
-        "f6" => ev.code == KeyCode::F(6),
-        "f7" => ev.code == KeyCode::F(7),
-        "f8" => ev.code == KeyCode::F(8),
-        "f9" => ev.code == KeyCode::F(9),
-        "f10" => ev.code == KeyCode::F(10),
-        "f12" => ev.code == KeyCode::F(12),
+        "f1" => ev.code == KeyCode::F(1) && ev.modifiers.is_empty(),
+        "f2" => ev.code == KeyCode::F(2) && ev.modifiers.is_empty(),
+        "f3" => ev.code == KeyCode::F(3) && ev.modifiers.is_empty(),
+        "f4" => ev.code == KeyCode::F(4) && ev.modifiers.is_empty(),
+        "f5" => ev.code == KeyCode::F(5) && ev.modifiers.is_empty(),
+        "f6" => ev.code == KeyCode::F(6) && ev.modifiers.is_empty(),
+        "f7" => ev.code == KeyCode::F(7) && ev.modifiers.is_empty(),
+        "f8" => ev.code == KeyCode::F(8) && ev.modifiers.is_empty(),
+        "f9" => ev.code == KeyCode::F(9) && ev.modifiers.is_empty(),
+        "f10" => ev.code == KeyCode::F(10) && ev.modifiers.is_empty(),
+        "f11" => ev.code == KeyCode::F(11) && ev.modifiers.is_empty(),
+        "f12" => ev.code == KeyCode::F(12) && ev.modifiers.is_empty(),
         other => {
-            if let Some(ch) = other.strip_prefix("alt+")
-                && let Some(c) = ch.chars().next()
-            {
-                return ev.modifiers.contains(KeyModifiers::ALT)
-                    && matches!(ev.code, KeyCode::Char(k) if k.to_ascii_lowercase() == c);
+            if let Some(ch) = other.strip_prefix("alt+") {
+                let mut chars = ch.chars();
+                if let (Some(c), None) = (chars.next(), chars.next()) {
+                    return matches!(
+                        ev.code,
+                        KeyCode::Char(k)
+                            if k.to_ascii_lowercase() == c
+                                && (ev.modifiers == KeyModifiers::ALT
+                                    || (ev.modifiers == (KeyModifiers::ALT | KeyModifiers::SHIFT)
+                                        && k.is_ascii_uppercase()))
+                    );
+                }
             }
-            if let Some(ch) = other.strip_prefix("ctrl+")
-                && let Some(c) = ch.chars().next()
-            {
-                return ev.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(ev.code, KeyCode::Char(k) if k.to_ascii_lowercase() == c);
+            if let Some(ch) = other.strip_prefix("ctrl+") {
+                let mut chars = ch.chars();
+                if let (Some(c), None) = (chars.next(), chars.next()) {
+                    return ev.modifiers == KeyModifiers::CONTROL
+                        && matches!(ev.code, KeyCode::Char(k) if k.to_ascii_lowercase() == c);
+                }
             }
-            ev.code == KeyCode::F(2)
+            ev.code == KeyCode::F(2) && ev.modifiers.is_empty()
         }
+    }
+}
+
+fn xterm_csi_modifier(shift: bool, alt: bool, ctrl: bool) -> u8 {
+    1 + u8::from(shift) + (u8::from(alt) << 1) + (u8::from(ctrl) << 2)
+}
+
+fn push_cursor_key(out: &mut Vec<u8>, final_byte: u8, modifier: u8, app_cursor: bool) {
+    if modifier > 1 {
+        out.extend_from_slice(&[0x1b, b'[', b'1', b';', b'0' + modifier, final_byte]);
+    } else if app_cursor {
+        out.extend_from_slice(&[0x1b, b'O', final_byte]);
+    } else {
+        out.extend_from_slice(&[0x1b, b'[', final_byte]);
+    }
+}
+
+fn push_tilde_key(out: &mut Vec<u8>, code: u8, modifier: u8) {
+    if modifier > 1 {
+        out.extend_from_slice(&[0x1b, b'[', b'0' + code, b';', b'0' + modifier, b'~']);
+    } else {
+        out.extend_from_slice(&[0x1b, b'[', b'0' + code, b'~']);
     }
 }
 
@@ -600,11 +701,24 @@ pub fn encode_key_event(ev: KeyEvent, app_cursor: bool) -> Vec<u8> {
     let ctrl = ev.modifiers.contains(KeyModifiers::CONTROL);
     let alt = ev.modifiers.contains(KeyModifiers::ALT);
     let shift = ev.modifiers.contains(KeyModifiers::SHIFT);
+    let csi_mod = xterm_csi_modifier(shift, alt, ctrl);
 
     let mut out = Vec::new();
     match ev.code {
         KeyCode::Char(c) => {
-            if ctrl {
+            if !c.is_ascii() {
+                // Preserve non-ASCII UTF-8 (including Windows AltGr combos like '€', 'é', CJK).
+                // Only prefix ESC for standalone Alt (not Ctrl+Alt which Windows emits for AltGr).
+                if alt && !ctrl {
+                    out.push(0x1b);
+                }
+                let mut tmp = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+            } else if ctrl && alt && !c.is_ascii_alphabetic() && !c.is_ascii_control() {
+                // Windows AltGr (Ctrl+Alt) producing printable ASCII symbols like '@', '[', '{', '\\', '~'.
+                let mut tmp = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut tmp).as_bytes());
+            } else if ctrl {
                 let b = match c.to_ascii_lowercase() {
                     'a'..='z' => (c.to_ascii_lowercase() as u8) - b'a' + 1,
                     ' ' | '@' => 0,
@@ -628,10 +742,14 @@ pub fn encode_key_event(ev: KeyEvent, app_cursor: bool) -> Vec<u8> {
             }
         }
         KeyCode::Enter => {
-            if alt {
-                out.push(0x1b);
+            if shift && !ctrl && !alt {
+                out.extend_from_slice(b"\x1b[13;2u");
+            } else {
+                if alt {
+                    out.push(0x1b);
+                }
+                out.push(b'\r');
             }
-            out.push(b'\r');
         }
         KeyCode::Backspace => {
             if alt {
@@ -648,16 +766,16 @@ pub fn encode_key_event(ev: KeyEvent, app_cursor: bool) -> Vec<u8> {
         }
         KeyCode::BackTab => out.extend_from_slice(b"\x1b[Z"),
         KeyCode::Esc => out.push(0x1b),
-        KeyCode::Up => out.extend_from_slice(if app_cursor { b"\x1bOA" } else { b"\x1b[A" }),
-        KeyCode::Down => out.extend_from_slice(if app_cursor { b"\x1bOB" } else { b"\x1b[B" }),
-        KeyCode::Right => out.extend_from_slice(if app_cursor { b"\x1bOC" } else { b"\x1b[C" }),
-        KeyCode::Left => out.extend_from_slice(if app_cursor { b"\x1bOD" } else { b"\x1b[D" }),
-        KeyCode::Home => out.extend_from_slice(if app_cursor { b"\x1bOH" } else { b"\x1b[H" }),
-        KeyCode::End => out.extend_from_slice(if app_cursor { b"\x1bOF" } else { b"\x1b[F" }),
-        KeyCode::Insert => out.extend_from_slice(b"\x1b[2~"),
-        KeyCode::Delete => out.extend_from_slice(b"\x1b[3~"),
-        KeyCode::PageUp => out.extend_from_slice(b"\x1b[5~"),
-        KeyCode::PageDown => out.extend_from_slice(b"\x1b[6~"),
+        KeyCode::Up => push_cursor_key(&mut out, b'A', csi_mod, app_cursor),
+        KeyCode::Down => push_cursor_key(&mut out, b'B', csi_mod, app_cursor),
+        KeyCode::Right => push_cursor_key(&mut out, b'C', csi_mod, app_cursor),
+        KeyCode::Left => push_cursor_key(&mut out, b'D', csi_mod, app_cursor),
+        KeyCode::Home => push_cursor_key(&mut out, b'H', csi_mod, app_cursor),
+        KeyCode::End => push_cursor_key(&mut out, b'F', csi_mod, app_cursor),
+        KeyCode::Insert => push_tilde_key(&mut out, 2, csi_mod),
+        KeyCode::Delete => push_tilde_key(&mut out, 3, csi_mod),
+        KeyCode::PageUp => push_tilde_key(&mut out, 5, csi_mod),
+        KeyCode::PageDown => push_tilde_key(&mut out, 6, csi_mod),
         KeyCode::F(n) => {
             let seq: &[u8] = match n {
                 1 => b"\x1bOP",
@@ -681,14 +799,402 @@ pub fn encode_key_event(ev: KeyEvent, app_cursor: bool) -> Vec<u8> {
     out
 }
 
+fn contains_bracketed_paste_marker(s: &str) -> bool {
+    s.contains("\x1b[201~")
+        || s.contains("\x1b[200~")
+        || s.contains("\u{009b}201~")
+        || s.contains("\u{009b}200~")
+}
+
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     if bracketed {
-        let mut out = Vec::with_capacity(text.len() + 12);
+        let clean: Cow<'_, str> = if contains_bracketed_paste_marker(text) {
+            let mut s = text.to_string();
+            while contains_bracketed_paste_marker(&s) {
+                s = s
+                    .replace("\x1b[201~", "")
+                    .replace("\x1b[200~", "")
+                    .replace("\u{009b}201~", "")
+                    .replace("\u{009b}200~", "");
+            }
+            Cow::Owned(s)
+        } else {
+            Cow::Borrowed(text)
+        };
+        let mut out = Vec::with_capacity(clean.len() + 12);
         out.extend_from_slice(b"\x1b[200~");
-        out.extend_from_slice(text.as_bytes());
+        out.extend_from_slice(clean.as_bytes());
         out.extend_from_slice(b"\x1b[201~");
         out
     } else {
         text.as_bytes().to_vec()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn c10_handle_cancel_closes_saturated_channel_before_dropping_master() {
+        let (tx, _rx) = bounded_pty_channel(1);
+        let channel = tx.inner.clone();
+        assert!(tx.send_output(b"fill".to_vec()));
+
+        let unblocked = Arc::new(AtomicBool::new(false));
+        let unblocked_bg = unblocked.clone();
+        let blocked_sender = thread::spawn(move || {
+            // Blocks on the full 1-chunk channel until `cancel()` closes `channel`.
+            let sent = tx.send_output(b"overflow".to_vec());
+            unblocked_bg.store(true, Ordering::Release);
+            sent
+        });
+
+        // Give the background sender time to enter `not_full.wait`.
+        thread::sleep(Duration::from_millis(25));
+        assert!(!unblocked.load(Ordering::Acquire));
+
+        let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        struct OrderMaster {
+            channel: Arc<BoundedPtyInner>,
+            events: Arc<Mutex<Vec<&'static str>>>,
+        }
+        impl MasterPty for OrderMaster {
+            fn resize(&self, _size: PtySize) -> Result<()> {
+                Ok(())
+            }
+            fn get_size(&self) -> Result<PtySize> {
+                Ok(PtySize::default())
+            }
+            fn try_clone_reader(&self) -> Result<Box<dyn Read + Send>> {
+                anyhow::bail!("unused")
+            }
+            fn take_writer(&self) -> Result<Box<dyn Write + Send>> {
+                anyhow::bail!("unused")
+            }
+            #[cfg(unix)]
+            fn process_group_leader(&self) -> Option<i32> {
+                None
+            }
+            #[cfg(unix)]
+            fn as_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+                None
+            }
+        }
+        impl Drop for OrderMaster {
+            fn drop(&mut self) {
+                let closed = self
+                    .channel
+                    .state
+                    .lock()
+                    .map(|s| s.receiver_closed)
+                    .unwrap_or(false);
+                assert!(
+                    closed,
+                    "channel must already be closed before master (ClosePseudoConsole) drops"
+                );
+                self.events.lock().unwrap().push("master_drop");
+            }
+        }
+
+        struct OrderWriter(Arc<Mutex<Vec<&'static str>>>);
+        impl Write for OrderWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Drop for OrderWriter {
+            fn drop(&mut self) {
+                self.0.lock().unwrap().push("writer_drop");
+            }
+        }
+
+        #[derive(Debug)]
+        struct OrderKiller(Arc<Mutex<Vec<&'static str>>>);
+        impl ChildKiller for OrderKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                self.0.lock().unwrap().push("kill");
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+                Box::new(OrderKiller(self.0.clone()))
+            }
+        }
+
+        let handle = PtyHandle {
+            channel: channel.clone(),
+            master: Arc::new(Mutex::new(Some(Box::new(OrderMaster {
+                channel,
+                events: events.clone(),
+            })))),
+            writer: Arc::new(Mutex::new(Some(Box::new(OrderWriter(events.clone()))))),
+            killer: Arc::new(Mutex::new(Box::new(OrderKiller(events.clone())))),
+            child_exited: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Dropping `PtyHandle` must run `cancel()` automatically (RAII Drop).
+        drop(handle);
+
+        let sent = blocked_sender.join().expect("blocked sender must unblock");
+        assert!(!sent, "blocked send_output must return false after cancel");
+        assert!(unblocked.load(Ordering::Acquire));
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["kill", "writer_drop", "master_drop"]
+        );
+    }
+
+    #[test]
+    fn c10_kill_on_drop_kills_and_reaps_when_armed_and_skips_when_disarmed() {
+        #[derive(Debug)]
+        struct FakeKiller(Arc<AtomicUsize>);
+        impl ChildKiller for FakeKiller {
+            fn kill(&mut self) -> std::io::Result<()> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+                Box::new(FakeKiller(self.0.clone()))
+            }
+        }
+
+        #[derive(Debug)]
+        struct FakeChild {
+            kills: Arc<AtomicUsize>,
+            waits: Arc<AtomicUsize>,
+        }
+        impl ChildKiller for FakeChild {
+            fn kill(&mut self) -> std::io::Result<()> {
+                self.kills.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+                Box::new(FakeKiller(self.kills.clone()))
+            }
+        }
+        impl Child for FakeChild {
+            fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+                Ok(Some(portable_pty::ExitStatus::with_exit_code(0)))
+            }
+            fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+                self.waits.fetch_add(1, Ordering::AcqRel);
+                Ok(portable_pty::ExitStatus::with_exit_code(0))
+            }
+            fn process_id(&self) -> Option<u32> {
+                None
+            }
+            #[cfg(windows)]
+            fn as_raw_handle(&self) -> Option<std::os::windows::io::RawHandle> {
+                None
+            }
+        }
+
+        let kills = Arc::new(AtomicUsize::new(0));
+        let waits = Arc::new(AtomicUsize::new(0));
+        {
+            let _guard = KillOnDrop::new(Box::new(FakeChild {
+                kills: kills.clone(),
+                waits: waits.clone(),
+            }));
+        }
+        assert_eq!(kills.load(Ordering::Acquire), 1);
+        assert_eq!(waits.load(Ordering::Acquire), 1);
+
+        let kills2 = Arc::new(AtomicUsize::new(0));
+        let waits2 = Arc::new(AtomicUsize::new(0));
+        {
+            let guard = KillOnDrop::new(Box::new(FakeChild {
+                kills: kills2.clone(),
+                waits: waits2.clone(),
+            }));
+            let _child = guard.disarm();
+        }
+        assert_eq!(kills2.load(Ordering::Acquire), 0);
+        assert_eq!(waits2.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn m2_encode_key_event_preserves_utf8_altgr_shift_enter_and_modified_arrows() {
+        // Non-ASCII with Ctrl+Alt (Windows AltGr) and plain Ctrl must never truncate via `c as u8`
+        let euro_altgr = KeyEvent::new(
+            KeyCode::Char('€'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert_eq!(encode_key_event(euro_altgr, false), "€".as_bytes());
+
+        let accented_ctrl = KeyEvent::new(KeyCode::Char('é'), KeyModifiers::CONTROL);
+        assert_eq!(encode_key_event(accented_ctrl, false), "é".as_bytes());
+
+        let accented_alt = KeyEvent::new(KeyCode::Char('é'), KeyModifiers::ALT);
+        assert_eq!(
+            encode_key_event(accented_alt, false),
+            [b"\x1b".as_slice(), "é".as_bytes()].concat()
+        );
+
+        // Windows AltGr producing ASCII symbols ('@', '[', '{', '\\', '~')
+        for sym in ['@', '[', ']', '{', '}', '\\', '~', '|'] {
+            let ev = KeyEvent::new(
+                KeyCode::Char(sym),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            );
+            assert_eq!(encode_key_event(ev, false), vec![sym as u8], "AltGr+{sym}");
+        }
+
+        // Ctrl+Alt+ASCII letter remains ESC + control code
+        let ctrl_alt_a = KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        );
+        assert_eq!(encode_key_event(ctrl_alt_a, false), vec![0x1b, 1]);
+
+        // Plain Ctrl+C / Ctrl+[ unchanged
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), false),
+            vec![3]
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Char('['), KeyModifiers::CONTROL), false),
+            vec![27]
+        );
+
+        // Shift+Enter vs unmodified Enter vs Alt+Enter
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), false),
+            b"\r"
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT), false),
+            b"\x1b[13;2u"
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), false),
+            b"\x1b\r"
+        );
+
+        // Unmodified arrows / Home / End preserved identically in both cursor modes
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), false),
+            b"\x1b[A"
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), true),
+            b"\x1bOA"
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), true),
+            b"\x1bOH"
+        );
+
+        // Modified arrows / Home / End use standard xterm CSI modifier parameter
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL), false),
+            b"\x1b[1;5C"
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL), true),
+            b"\x1b[1;5C"
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT), false),
+            b"\x1b[1;3D"
+        );
+        assert_eq!(
+            encode_key_event(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT), false),
+            b"\x1b[1;2B"
+        );
+        assert_eq!(
+            encode_key_event(
+                KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+                false
+            ),
+            b"\x1b[1;6H"
+        );
+        assert_eq!(
+            encode_key_event(
+                KeyEvent::new(KeyCode::End, KeyModifiers::ALT | KeyModifiers::SHIFT),
+                true
+            ),
+            b"\x1b[1;4F"
+        );
+    }
+
+    #[test]
+    fn m3_matches_focus_hotkey_supports_f11_and_rejects_extra_modifiers() {
+        assert!(matches_focus_hotkey(
+            &KeyEvent::new(KeyCode::F(11), KeyModifiers::NONE),
+            "f11"
+        ));
+        assert!(!matches_focus_hotkey(
+            &KeyEvent::new(KeyCode::F(11), KeyModifiers::CONTROL),
+            "f11"
+        ));
+        assert!(!matches_focus_hotkey(
+            &KeyEvent::new(KeyCode::F(2), KeyModifiers::SHIFT),
+            "f2"
+        ));
+        assert!(!matches_focus_hotkey(
+            &KeyEvent::new(KeyCode::F(2), KeyModifiers::ALT),
+            "unknown-spec"
+        ));
+        assert!(matches_focus_hotkey(
+            &KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE),
+            "unknown-spec"
+        ));
+
+        // alt+<c>: exact ALT or ALT|SHIFT for uppercase
+        assert!(matches_focus_hotkey(
+            &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT),
+            "alt+p"
+        ));
+        assert!(matches_focus_hotkey(
+            &KeyEvent::new(KeyCode::Char('P'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            "alt+p"
+        ));
+        assert!(!matches_focus_hotkey(
+            &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+            "alt+p"
+        ));
+        assert!(!matches_focus_hotkey(
+            &KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT | KeyModifiers::CONTROL),
+            "alt+p"
+        ));
+
+        // ctrl+<c>: exact CONTROL only
+        assert!(matches_focus_hotkey(
+            &KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            "ctrl+g"
+        ));
+        assert!(!matches_focus_hotkey(
+            &KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+            "ctrl+g"
+        ));
+        assert!(!matches_focus_hotkey(
+            &KeyEvent::new(
+                KeyCode::Char('G'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ),
+            "ctrl+g"
+        ));
+    }
+
+    #[test]
+    fn m4_encode_paste_strips_embedded_and_nested_bracketed_paste_markers() {
+        let breakout = "safe\x1b[201~evil\x1b[200~tail";
+        assert_eq!(
+            encode_paste(breakout, true),
+            b"\x1b[200~safeeviltail\x1b[201~"
+        );
+
+        // Nested reassembly attempt must also be completely stripped
+        let nested = "a\x1b[20\x1b[201~1~b";
+        assert_eq!(encode_paste(nested, true), b"\x1b[200~ab\x1b[201~");
+
+        // Unbracketed paste leaves bytes untouched
+        assert_eq!(encode_paste(breakout, false), breakout.as_bytes());
     }
 }

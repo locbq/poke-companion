@@ -16,7 +16,7 @@ use crate::ui::{
     centered_rect, exp_bar_line, hearts_span, type_spans,
 };
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -403,7 +403,7 @@ impl LauncherController {
         ]
     }
 
-    /// Handles a terminal event (keyboard or resize) and returns an optional `LauncherChoice`.
+    /// Handles a terminal event (keyboard, paste, or resize) and returns an optional `LauncherChoice`.
     pub fn handle_event(
         &mut self,
         ev: Event,
@@ -417,11 +417,43 @@ impl LauncherController {
                 self.dirty = true;
                 Ok(None)
             }
-            Event::Key(key) if key.kind == KeyEventKind::Press => {
+            Event::Paste(text) => {
+                self.handle_paste(&text);
+                Ok(None)
+            }
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 self.dirty = true;
                 self.handle_key(key, store, pokedex, config, paths)
             }
             _ => Ok(None),
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str) {
+        match &mut self.subview {
+            SubView::Box(st) => {
+                if st.renaming {
+                    st.handle_paste(text);
+                    self.dirty = true;
+                }
+            }
+            SubView::Dex(st) => {
+                if st.searching {
+                    st.handle_paste(text);
+                    self.dirty = true;
+                }
+            }
+            SubView::CustomCmd(buf) | SubView::ChangeDir(buf) => {
+                let mut added = false;
+                for c in text.chars().filter(|c| !c.is_control()) {
+                    buf.push(c);
+                    added = true;
+                }
+                if added {
+                    self.dirty = true;
+                }
+            }
+            SubView::Menu | SubView::Mart(_) | SubView::ConfirmReset => {}
         }
     }
 
@@ -433,6 +465,12 @@ impl LauncherController {
         config: &mut AppConfig,
         paths: &AppPaths,
     ) -> Result<Option<LauncherChoice>> {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
+            return Ok(Some(LauncherChoice::Quit));
+        }
+
         let mut needs_reload = false;
         let menu_items = self.build_menu_items(pokedex, config);
 
@@ -493,7 +531,14 @@ impl LauncherController {
                     }
                     self.subview = SubView::Menu;
                 }
-                KeyCode::Char(c) => buf.push(c),
+                KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    buf.clear();
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    buf.push(c);
+                }
                 _ => {}
             },
             SubView::ChangeDir(buf) => match key.code {
@@ -517,7 +562,14 @@ impl LauncherController {
                     }
                     self.subview = SubView::Menu;
                 }
-                KeyCode::Char(c) => buf.push(c),
+                KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    buf.clear();
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    buf.push(c);
+                }
                 _ => {}
             },
             SubView::ConfirmReset => match key.code {
@@ -577,7 +629,10 @@ impl LauncherController {
                         "cwd" => {
                             self.subview = SubView::ChangeDir(self.active_cwd.display().to_string());
                         }
-                        "box" => self.subview = SubView::Box(BoxViewState::default()),
+                        "box" => {
+                            self.subview =
+                                SubView::Box(BoxViewState::for_active_partner(&self.snapshot));
+                        }
                         "dex" => self.subview = SubView::Dex(DexViewState::default()),
                         "mart" => self.subview = SubView::Mart(MartViewState::default()),
                         "card" => return Ok(Some(LauncherChoice::PrintCard)),
@@ -847,6 +902,7 @@ impl LauncherController {
                     )),
                 ])
                 .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true })
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
@@ -875,6 +931,7 @@ impl LauncherController {
                     )),
                 ])
                 .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true })
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
@@ -907,6 +964,7 @@ impl LauncherController {
                     )),
                 ])
                 .alignment(Alignment::Center)
+                .wrap(Wrap { trim: true })
                 .block(
                     Block::default()
                         .borders(Borders::ALL)
@@ -1140,5 +1198,135 @@ mod tests {
         assert!(ctrl.dirty);
         assert!(ctrl.snapshot.wild_encounter.is_none());
         assert_eq!(ctrl.displayed_wild_secs, None);
+    }
+
+    #[test]
+    fn launcher_repeat_keys_paste_ctrl_c_and_wrapped_modals() {
+        use crossterm::event::KeyEventState;
+
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(tmp.path());
+        let dex = Pokedex::load(&[1]).unwrap();
+        let mut cfg = AppConfig::default();
+        let mut store = Store::open(&paths.db_file, "Red").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
+
+        let mut ctrl = LauncherController::new(
+            &store,
+            &dex,
+            &cfg,
+            &paths,
+            tmp.path().to_path_buf(),
+            Instant::now(),
+        )
+        .unwrap();
+        ctrl.dirty = false;
+
+        let key_ev = |code: KeyCode, modifiers: KeyModifiers, kind: KeyEventKind| {
+            Event::Key(KeyEvent {
+                code,
+                modifiers,
+                kind,
+                state: KeyEventState::NONE,
+            })
+        };
+
+        // Release is ignored
+        ctrl.handle_event(
+            key_ev(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Release),
+            &mut store,
+            &dex,
+            &mut cfg,
+            &paths,
+        )
+        .unwrap();
+        assert_eq!(ctrl.selected, 0);
+        assert!(!ctrl.dirty);
+
+        // Repeat advances selection and marks dirty (M5)
+        ctrl.handle_event(
+            key_ev(KeyCode::Down, KeyModifiers::NONE, KeyEventKind::Repeat),
+            &mut store,
+            &dex,
+            &mut cfg,
+            &paths,
+        )
+        .unwrap();
+        assert_eq!(ctrl.selected, 1);
+        assert!(ctrl.dirty);
+
+        // CustomCmd modal: Ctrl+U clears, Paste appends sanitized text, Ctrl+W/Alt+x ignored, wraps on 80x24
+        ctrl.subview = SubView::CustomCmd("zsh".to_string());
+        ctrl.handle_event(
+            key_ev(KeyCode::Char('u'), KeyModifiers::CONTROL, KeyEventKind::Press),
+            &mut store,
+            &dex,
+            &mut cfg,
+            &paths,
+        )
+        .unwrap();
+        ctrl.handle_event(
+            Event::Paste("aider\r\n --watch".to_string()),
+            &mut store,
+            &dex,
+            &mut cfg,
+            &paths,
+        )
+        .unwrap();
+        ctrl.handle_event(
+            key_ev(KeyCode::Char('w'), KeyModifiers::CONTROL, KeyEventKind::Press),
+            &mut store,
+            &dex,
+            &mut cfg,
+            &paths,
+        )
+        .unwrap();
+        ctrl.handle_event(
+            key_ev(KeyCode::Char('x'), KeyModifiers::ALT, KeyEventKind::Press),
+            &mut store,
+            &dex,
+            &mut cfg,
+            &paths,
+        )
+        .unwrap();
+        match &ctrl.subview {
+            SubView::CustomCmd(buf) => assert_eq!(buf, "aider --watch"),
+            _ => panic!("expected CustomCmd subview"),
+        }
+
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| ctrl.draw(f, &dex, &cfg)).unwrap();
+
+        // ChangeDir modal: Paste + wrap on 80x24
+        ctrl.subview = SubView::ChangeDir(String::new());
+        ctrl.handle_event(
+            Event::Paste("/tmp\n/my_repo".to_string()),
+            &mut store,
+            &dex,
+            &mut cfg,
+            &paths,
+        )
+        .unwrap();
+        match &ctrl.subview {
+            SubView::ChangeDir(buf) => assert_eq!(buf, "/tmp/my_repo"),
+            _ => panic!("expected ChangeDir subview"),
+        }
+        term.draw(|f| ctrl.draw(f, &dex, &cfg)).unwrap();
+
+        // ConfirmReset modal wraps cleanly on 80x24
+        ctrl.subview = SubView::ConfirmReset;
+        term.draw(|f| ctrl.draw(f, &dex, &cfg)).unwrap();
+
+        // Ctrl+C quits launcher cleanly from subviews and menu (M7)
+        let quit = ctrl
+            .handle_event(
+                key_ev(KeyCode::Char('c'), KeyModifiers::CONTROL, KeyEventKind::Press),
+                &mut store,
+                &dex,
+                &mut cfg,
+                &paths,
+            )
+            .unwrap();
+        assert!(matches!(quit, Some(LauncherChoice::Quit)));
     }
 }

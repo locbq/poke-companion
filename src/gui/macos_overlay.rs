@@ -47,11 +47,45 @@ pub fn cocoa_rect_to_egui_rect(
     Rect::from_min_max(Pos2::new(min_x, min_y), Pos2::new(max_x, max_y))
 }
 
-/// Returns the usable work-area rectangle (in `egui`/`winit` global coordinates) of the monitor
-/// currently containing `point`, supporting arbitrary multi-monitor arrangements (including
-/// negative X/Y secondary displays and portrait monitors).
-pub fn screen_bounds_for_point(point: Pos2, fallback_size: Vec2) -> Rect {
-    if let Some(r) = imp::screen_bounds_for_point(point) {
+/// Converts a logical `egui`/`winit` desktop point into physical Windows screen pixels.
+pub fn win_logical_point_to_physical(point: Pos2, scale: f32) -> (i32, i32) {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale.max(0.5)
+    } else {
+        1.0
+    };
+    ((point.x * s).round() as i32, (point.y * s).round() as i32)
+}
+
+/// Converts a physical Windows monitor work-area rectangle (`RECT`) into logical `egui`/`winit`
+/// desktop coordinates given the monitor's scale factor (`dpi / 96.0`).
+pub fn win_physical_rect_to_logical(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    scale: f32,
+) -> Rect {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale.max(0.5)
+    } else {
+        1.0
+    };
+    Rect::from_min_max(
+        Pos2::new(left as f32 / s, top as f32 / s),
+        Pos2::new(right as f32 / s, bottom as f32 / s),
+    )
+}
+
+/// Returns the usable work-area rectangle (in `egui`/`winit` logical global coordinates) of the
+/// monitor currently containing `point`, supporting arbitrary multi-monitor arrangements (including
+/// negative X/Y secondary displays, portrait monitors, and Windows HiDPI scaling).
+pub fn screen_bounds_for_point(
+    point: Pos2,
+    pixels_per_point: f32,
+    fallback_size: Vec2,
+) -> Rect {
+    if let Some(r) = imp::screen_bounds_for_point(point, pixels_per_point) {
         return r;
     }
     Rect::from_min_size(Pos2::ZERO, fallback_size)
@@ -68,7 +102,7 @@ mod imp {
     };
     use std::collections::HashSet;
 
-    pub fn screen_bounds_for_point(point: Pos2) -> Option<Rect> {
+    pub fn screen_bounds_for_point(point: Pos2, _pixels_per_point: f32) -> Option<Rect> {
         let mtm = MainThreadMarker::new()?;
         let screens = NSScreen::screens(mtm);
         if screens.is_empty() {
@@ -120,11 +154,12 @@ mod imp {
             Self::default()
         }
 
-        pub fn sync(&mut self, bring_hub_front: bool) {
+        pub fn sync(&mut self, bring_hub_front: bool) -> bool {
             let Some(mtm) = MainThreadMarker::new() else {
-                return;
+                return !bring_hub_front;
             };
             let app = NSApplication::sharedApplication(mtm);
+            let mut focused_hub = !bring_hub_front;
 
             if app.activationPolicy() != NSApplicationActivationPolicy::Accessory {
                 app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
@@ -170,6 +205,7 @@ mod imp {
                         #[allow(deprecated)]
                         app.activateIgnoringOtherApps(true);
                         win.makeKeyAndOrderFront(None);
+                        focused_hub = true;
                     }
                     continue;
                 }
@@ -214,13 +250,16 @@ mod imp {
             }
 
             self.bound_visible.retain(|p| live_visible_ptrs.contains(p));
+            focused_hub
         }
     }
 }
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::is_transparent_overlay_title;
+    use super::{
+        is_transparent_overlay_title, win_logical_point_to_physical, win_physical_rect_to_logical,
+    };
     use eframe::egui::{Pos2, Rect};
     use std::cell::RefCell;
     use std::collections::HashSet;
@@ -299,6 +338,16 @@ mod imp {
         ) -> i32;
     }
 
+    #[link(name = "shcore")]
+    unsafe extern "system" {
+        fn GetDpiForMonitor(
+            hmonitor: isize,
+            dpi_type: u32,
+            dpi_x: *mut u32,
+            dpi_y: *mut u32,
+        ) -> i32;
+    }
+
     /// Enables DWM per-pixel alpha compositing on an OpenGL/WGL window without blurring behind it
     /// (identical to `winit`'s root-window `with_transparent(true)` setup, restoring transparency
     /// that `glutin_winit::finalize_window` strips on Windows secondary viewports).
@@ -372,16 +421,17 @@ mod imp {
         });
     }
 
-    pub fn screen_bounds_for_point(point: Pos2) -> Option<Rect> {
+    pub fn screen_bounds_for_point(point: Pos2, pixels_per_point: f32) -> Option<Rect> {
         const MONITOR_DEFAULTTONEAREST: u32 = 2;
+        const MDT_EFFECTIVE_DPI: u32 = 0;
+        let fallback_scale = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+            pixels_per_point.max(0.5)
+        } else {
+            1.0
+        };
+        let (px, py) = win_logical_point_to_physical(point, fallback_scale);
         unsafe {
-            let hm = MonitorFromPoint(
-                Point {
-                    x: point.x.round() as i32,
-                    y: point.y.round() as i32,
-                },
-                MONITOR_DEFAULTTONEAREST,
-            );
+            let hm = MonitorFromPoint(Point { x: px, y: py }, MONITOR_DEFAULTTONEAREST);
             if hm == 0 {
                 return None;
             }
@@ -404,9 +454,21 @@ mod imp {
             if GetMonitorInfoW(hm, &mut info) == 0 {
                 return None;
             }
-            Some(Rect::from_min_max(
-                Pos2::new(info.rc_work.left as f32, info.rc_work.top as f32),
-                Pos2::new(info.rc_work.right as f32, info.rc_work.bottom as f32),
+            let mut dpi_x: u32 = 0;
+            let mut dpi_y: u32 = 0;
+            let mon_scale = if GetDpiForMonitor(hm, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0
+                && dpi_x >= 48
+            {
+                (dpi_x as f32 / 96.0).max(0.5)
+            } else {
+                fallback_scale
+            };
+            Some(win_physical_rect_to_logical(
+                info.rc_work.left,
+                info.rc_work.top,
+                info.rc_work.right,
+                info.rc_work.bottom,
+                mon_scale,
             ))
         }
     }
@@ -421,7 +483,7 @@ mod imp {
             Self::default()
         }
 
-        pub fn sync(&mut self, _bring_hub_front: bool) {
+        pub fn sync(&mut self, _bring_hub_front: bool) -> bool {
             struct EnumState {
                 my_pid: u32,
                 live_visible: Vec<isize>,
@@ -466,6 +528,7 @@ mod imp {
                 }
             }
             self.styled_visible.retain(|h| live_set.contains(h));
+            true
         }
     }
 }
@@ -476,7 +539,7 @@ mod imp {
 
     pub fn ensure_overlay_transparency(_title: &str) {}
 
-    pub fn screen_bounds_for_point(_point: Pos2) -> Option<Rect> {
+    pub fn screen_bounds_for_point(_point: Pos2, _pixels_per_point: f32) -> Option<Rect> {
         None
     }
 
@@ -488,8 +551,56 @@ mod imp {
             Self
         }
 
-        pub fn sync(&mut self, _bring_hub_front: bool) {}
+        pub fn sync(&mut self, _bring_hub_front: bool) -> bool {
+            true
+        }
     }
 }
 
 pub use imp::OverlaySync;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win_hidpi_logical_to_physical_and_rect_roundtrip() {
+        // 150% DPI scaling on a 3840x2160 monitor (work area minus 60px taskbar -> 2100px)
+        assert_eq!(
+            win_logical_point_to_physical(Pos2::new(1280.0, 720.0), 1.5),
+            (1920, 1080)
+        );
+        let logical_150 = win_physical_rect_to_logical(0, 0, 3840, 2100, 1.5);
+        assert_eq!(logical_150.min, Pos2::new(0.0, 0.0));
+        assert_eq!(logical_150.max, Pos2::new(2560.0, 1400.0));
+
+        // 200% DPI scaling on a secondary monitor positioned to the left (negative X)
+        assert_eq!(
+            win_logical_point_to_physical(Pos2::new(-500.0, 250.0), 2.0),
+            (-1000, 500)
+        );
+        let logical_left = win_physical_rect_to_logical(-3840, 0, 0, 2160, 2.0);
+        assert_eq!(logical_left.min, Pos2::new(-1920.0, 0.0));
+        assert_eq!(logical_left.max, Pos2::new(0.0, 1080.0));
+
+        // 125% DPI scaling
+        assert_eq!(
+            win_logical_point_to_physical(Pos2::new(800.0, 400.0), 1.25),
+            (1000, 500)
+        );
+        let logical_125 = win_physical_rect_to_logical(0, 0, 2500, 1500, 1.25);
+        assert_eq!(logical_125.max, Pos2::new(2000.0, 1200.0));
+
+        // Non-finite or <= 0 scale safely falls back to 1.0 (no NaN / Inf / div-by-zero)
+        assert_eq!(
+            win_logical_point_to_physical(Pos2::new(100.0, 200.0), 0.0),
+            (100, 200)
+        );
+        assert_eq!(
+            win_logical_point_to_physical(Pos2::new(100.0, 200.0), f32::NAN),
+            (100, 200)
+        );
+        let fallback_rect = win_physical_rect_to_logical(0, 0, 1920, 1080, f32::INFINITY);
+        assert_eq!(fallback_rect.max, Pos2::new(1920.0, 1080.0));
+    }
+}

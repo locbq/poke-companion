@@ -7,7 +7,7 @@ use crate::ui::{
     EXP_CYAN, GB_GOLD, HP_GREEN, MUTED, POKE_RED, SOFT_WHITE, TerminalGuard, type_spans,
 };
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -86,13 +86,32 @@ impl StarterPickerState {
         filtered.get(idx).copied()
     }
 
+    fn handle_paste(&mut self, text: &str) {
+        if self.naming_mode {
+            let remaining = MAX_NICKNAME_CHARS.saturating_sub(self.nickname.chars().count());
+            self.nickname
+                .extend(text.chars().filter(|c| !c.is_control()).take(remaining));
+        } else {
+            let prev_len = self.query.len();
+            self.query.extend(text.chars().filter(|c| !c.is_control()));
+            if self.query.len() != prev_len {
+                self.selected_idx = 0;
+            }
+        }
+    }
+
     fn handle_event(&mut self, ev: Event) -> StarterOutcome {
         match ev {
             Event::Resize(_, _) => {
                 self.dirty = true;
                 StarterOutcome::Continue
             }
-            Event::Key(key) if key.kind == KeyEventKind::Press => {
+            Event::Paste(text) => {
+                self.handle_paste(&text);
+                self.dirty = true;
+                StarterOutcome::Continue
+            }
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                 self.dirty = true;
                 self.handle_key(key)
             }
@@ -101,6 +120,12 @@ impl StarterPickerState {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> StarterOutcome {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
+            return StarterOutcome::Cancel;
+        }
+
         let filtered_len = self.filtered().len();
         if self.selected_idx >= filtered_len && filtered_len > 0 {
             self.selected_idx = filtered_len - 1;
@@ -128,7 +153,13 @@ impl StarterPickerState {
                 KeyCode::Backspace => {
                     self.nickname.pop();
                 }
-                KeyCode::Char(c) if self.nickname.chars().count() < MAX_NICKNAME_CHARS => {
+                KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.nickname.clear();
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && self.nickname.chars().count() < MAX_NICKNAME_CHARS =>
+                {
                     self.nickname.push(c);
                 }
                 _ => {}
@@ -173,7 +204,13 @@ impl StarterPickerState {
                     self.query.pop();
                     self.selected_idx = 0;
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.query.clear();
+                    self.selected_idx = 0;
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
                     self.query.push(c);
                     self.selected_idx = 0;
                 }
@@ -424,13 +461,22 @@ pub fn run_starter_picker(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyEventState, KeyModifiers};
+    use crossterm::event::KeyEventState;
 
     fn key_event(code: KeyCode, kind: KeyEventKind) -> Event {
         Event::Key(KeyEvent {
             code,
             modifiers: KeyModifiers::NONE,
             kind,
+            state: KeyEventState::NONE,
+        })
+    }
+
+    fn key_mod(code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::Key(KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         })
     }
@@ -535,5 +581,59 @@ mod tests {
         // Key press marks dirty
         state.handle_event(press(KeyCode::Down));
         assert!(state.dirty);
+        assert_eq!(state.selected_idx, 1);
+        state.dirty = false;
+
+        // Key repeat is also handled and marks dirty (M5)
+        state.handle_event(key_event(KeyCode::Down, KeyEventKind::Repeat));
+        assert!(state.dirty);
+        assert_eq!(state.selected_idx, 2);
+    }
+
+    #[test]
+    fn starter_picker_paste_and_ctrl_shortcuts() {
+        let dex = Pokedex::load(&[1]).unwrap();
+        let starters: Vec<Species> = dex.starter_choices().into_iter().cloned().collect();
+        let mut state = StarterPickerState::new(starters);
+        state.dirty = false;
+
+        // Paste in search mode filters query and strips control chars
+        state.handle_event(Event::Paste("char\r\nmander".to_string()));
+        assert!(state.dirty);
+        assert_eq!(state.query, "charmander");
+
+        // Ctrl+W / Alt+x do not insert literal characters
+        state.handle_event(key_mod(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        state.handle_event(key_mod(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert_eq!(state.query, "charmander");
+
+        // Ctrl+U clears query
+        state.handle_event(key_mod(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(state.query.is_empty());
+
+        // Ctrl+C cancels cleanly in search mode
+        assert_eq!(
+            state.handle_event(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            StarterOutcome::Cancel
+        );
+
+        // Enter naming mode: paste enforces 16-char Unicode cap and strips control chars
+        state.handle_event(press(KeyCode::Enter));
+        assert!(state.naming_mode);
+        state.handle_event(Event::Paste("ピカ\n\tチュウ★é漢字あいうえおệňEXTRA".to_string()));
+        assert_eq!(state.nickname, "ピカチュウ★é漢字あいうえおệň");
+        assert_eq!(state.nickname.chars().count(), 16);
+
+        // Ctrl+W / Alt+x do not insert, Ctrl+U clears, Ctrl+C cancels without inserting 'c'
+        state.handle_event(key_mod(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert!(state.nickname.is_empty());
+        state.handle_event(key_mod(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        state.handle_event(key_mod(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert!(state.nickname.is_empty());
+        assert_eq!(
+            state.handle_event(key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            StarterOutcome::Cancel
+        );
+        assert!(state.nickname.is_empty());
     }
 }

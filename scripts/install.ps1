@@ -1,6 +1,29 @@
 # One-line installer for Poke Companion on Windows (x64).
 # Usage: irm https://raw.githubusercontent.com/locbq/poke-companion/master/scripts/install.ps1 | iex
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+# Opt into TLS 1.2 for Windows PowerShell 5.1 (GitHub rejects TLS 1.0/1.1).
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+function Get-RunningPokeProcesses {
+    param([Parameter(Mandatory = $true)][string]$TargetDir)
+    $NormalizedDir = [System.IO.Path]::GetFullPath($TargetDir).TrimEnd('\', '/') + '\'
+    return @(Get-Process -Name "poke-gui", "poke" -ErrorAction SilentlyContinue | Where-Object {
+        $ProcPath = $null
+        try {
+            $ProcPath = $_.Path
+        } catch {
+            $ProcPath = $null
+        }
+        if ($ProcPath) {
+            $ProcPath.StartsWith($NormalizedDir, [System.StringComparison]::OrdinalIgnoreCase)
+        } else {
+            # If .Path is inaccessible (e.g. 32-bit PowerShell inspecting a 64-bit process),
+            # conservatively assume the running process may belong to this installation.
+            $true
+        }
+    })
+}
 
 $Repo = if ($env:POKE_REPO) { $env:POKE_REPO } else { "locbq/poke-companion" }
 $InstallDir = if ($env:POKE_INSTALL_DIR) { $env:POKE_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\PokeCompanion" }
@@ -32,6 +55,7 @@ $BackupDir = Join-Path $WorkDir "prev"
 New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
 
 $Swapped = $false
+$RollbackFailed = $false
 
 try {
     $ZipPath = Join-Path $WorkDir $AssetName
@@ -75,6 +99,34 @@ try {
 
     Write-Host "==> Installing to $InstallDir (with rollback protection)..." -ForegroundColor Cyan
     if (Test-Path -Path $InstallDir) {
+        $RunningProcs = @(Get-RunningPokeProcesses -TargetDir $InstallDir)
+        if ($RunningProcs.Count -gt 0) {
+            Write-Host "==> Stopping running Poke Companion before upgrade..." -ForegroundColor Cyan
+            $InstalledPoke = Join-Path $InstallDir "poke.exe"
+            if (Test-Path -Path $InstalledPoke -PathType Leaf) {
+                $PrevErrorAction = $ErrorActionPreference
+                try {
+                    $ErrorActionPreference = "SilentlyContinue"
+                    & $InstalledPoke pet --stop 2>$null | Out-Null
+                } catch {
+                    # Best-effort graceful stop; ignore if the prior binary cannot be executed.
+                } finally {
+                    $ErrorActionPreference = $PrevErrorAction
+                }
+            }
+
+            $StopDeadline = [DateTime]::UtcNow.AddSeconds(3)
+            while ([DateTime]::UtcNow -lt $StopDeadline) {
+                if (@(Get-RunningPokeProcesses -TargetDir $InstallDir).Count -eq 0) {
+                    break
+                }
+                Start-Sleep -Milliseconds 150
+            }
+
+            if (@(Get-RunningPokeProcesses -TargetDir $InstallDir).Count -gt 0) {
+                Write-Warning "Poke Companion still appears to be running under $InstallDir. Close any active Poke Companion windows or CLI sessions if file replacement fails."
+            }
+        }
         Move-Item -Path $InstallDir -Destination $BackupDir
     }
 
@@ -92,13 +144,97 @@ try {
 
     if ($env:POKE_SKIP_SHELL_INTEGRATION -ne "1") {
         # Update User PATH and Start Menu shortcut only AFTER the swap succeeds.
-        $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        if (-not $UserPath) { $UserPath = "" }
-        $Parts = $UserPath -split ";" | Where-Object { $_ -ne "" }
-        if ($Parts -notcontains $InstallDir) {
-            $NewPath = ($Parts + $InstallDir) -join ";"
-            [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
-            $env:Path = "$env:Path;$InstallDir"
+        # Read/write HKCU\Environment directly via .NET Registry APIs so REG_EXPAND_SZ
+        # entries (e.g. %USERPROFILE%\...) are preserved verbatim and never flattened to REG_SZ.
+        $PathUpdated = $false
+        $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+        if ($null -eq $EnvKey) {
+            $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+        }
+        try {
+            $ValueNames = @($EnvKey.GetValueNames())
+            $HasPath = $ValueNames -contains "Path"
+            $PathValueName = "Path"
+            $PathKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+            $RawUserPath = ""
+            if ($HasPath) {
+                $MatchedName = $ValueNames | Where-Object {
+                    [string]::Equals($_, "Path", [System.StringComparison]::OrdinalIgnoreCase)
+                } | Select-Object -First 1
+                if ($MatchedName) {
+                    $PathValueName = $MatchedName
+                }
+                $ExistingKind = $EnvKey.GetValueKind($PathValueName)
+                if ($ExistingKind -eq [Microsoft.Win32.RegistryValueKind]::String -or
+                    $ExistingKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString) {
+                    $PathKind = $ExistingKind
+                }
+                $RawVal = $EnvKey.GetValue($PathValueName, "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                if ($null -ne $RawVal) {
+                    $RawUserPath = [string]$RawVal
+                }
+            }
+
+            $Parts = @($RawUserPath -split ";" | Where-Object { $_.Trim() -ne "" })
+            $NormalizedInstallDir = $InstallDir.TrimEnd('\', '/')
+            $AlreadyInPath = $false
+            foreach ($Part in $Parts) {
+                $TrimmedPart = $Part.Trim().TrimEnd('\', '/')
+                $ExpandedPart = [Environment]::ExpandEnvironmentVariables($TrimmedPart).TrimEnd('\', '/')
+                if ($TrimmedPart.Equals($NormalizedInstallDir, [System.StringComparison]::OrdinalIgnoreCase) -or
+                    $ExpandedPart.Equals($NormalizedInstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $AlreadyInPath = $true
+                    break
+                }
+            }
+
+            if (-not $AlreadyInPath) {
+                $NewPath = ($Parts + $InstallDir) -join ";"
+                $EnvKey.SetValue($PathValueName, $NewPath, $PathKind)
+                $PathUpdated = $true
+            }
+        } finally {
+            if ($null -ne $EnvKey) {
+                $EnvKey.Close()
+            }
+        }
+
+        if ($PathUpdated) {
+            $CurrentParts = @($env:Path -split ";" | Where-Object { $_ -ne "" })
+            if ($CurrentParts -notcontains $InstallDir) {
+                $env:Path = if ($env:Path) { "$env:Path;$InstallDir" } else { $InstallDir }
+            }
+
+            # Best-effort WM_SETTINGCHANGE broadcast so Explorer and new terminals observe the updated PATH.
+            try {
+                if (-not ("PokeCompanionInstaller.NativeMethods" -as [type])) {
+                    Add-Type -Namespace "PokeCompanionInstaller" -Name "NativeMethods" -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+public static extern IntPtr SendMessageTimeout(
+    IntPtr hWnd,
+    uint Msg,
+    UIntPtr wParam,
+    string lParam,
+    uint fuFlags,
+    uint uTimeout,
+    out UIntPtr lpdwResult
+);
+'@
+                }
+                [UIntPtr]$BroadcastResult = [UIntPtr]::Zero
+                [void][PokeCompanionInstaller.NativeMethods]::SendMessageTimeout(
+                    [IntPtr]0xffff,
+                    [uint32]0x001A,
+                    [UIntPtr]::Zero,
+                    "Environment",
+                    [uint32]0x0002,
+                    [uint32]2000,
+                    [ref]$BroadcastResult
+                )
+            } catch {
+                # Non-fatal: new shells still read HKCU\Environment directly on startup.
+            }
+
             Write-Host "==> Added $InstallDir to your User PATH." -ForegroundColor Green
         }
 
@@ -119,14 +255,28 @@ try {
     Write-Host ""
     Write-Host "Launch now from Start Menu ('Poke Companion') or run 'poke' in a new terminal." -ForegroundColor Yellow
 } catch {
+    $OriginalError = $_
     if (-not $Swapped -and (Test-Path -Path $BackupDir)) {
         Write-Warning "Installation failed; restoring previous installation at $InstallDir..."
-        if (Test-Path -Path $InstallDir) {
-            Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction SilentlyContinue
+        try {
+            if (Test-Path -Path $InstallDir) {
+                Remove-Item -Path $InstallDir -Recurse -Force -ErrorAction Stop
+            }
+            Move-Item -Path $BackupDir -Destination $InstallDir -ErrorAction Stop
+            if (-not (Test-Path -Path $InstallDir)) {
+                throw "Previous installation was not found at $InstallDir after restore."
+            }
+        } catch {
+            $RollbackFailed = $true
+            Write-Warning "Failed to automatically restore previous installation to $InstallDir ($($_.Exception.Message))."
+            Write-Warning "Your previous installation has been preserved at: $BackupDir"
         }
-        Move-Item -Path $BackupDir -Destination $InstallDir -ErrorAction SilentlyContinue
     }
-    throw
+    throw $OriginalError
 } finally {
-    Remove-Item -Path $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not $RollbackFailed -and -not (-not $Swapped -and (Test-Path -Path $BackupDir))) {
+        Remove-Item -Path $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    } else {
+        Write-Warning "Preserving $WorkDir because rollback did not complete; your previous installation remains at: $BackupDir"
+    }
 }

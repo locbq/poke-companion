@@ -424,8 +424,9 @@ fn handle_hook_emit(
     let mut tracker = SessionTaskTracker::new(config.hud.custom_ticket_pattern.clone());
     tracker.set_pinned_task(pet::load_pinned_task(&paths));
 
-    // Non-EXP prompt/snag hook events update ephemeral speech without inflating EXP.
-    if event == "prompt" || event == "snag" {
+    // Non-EXP prompt/snag hook events (including failed tool hooks whose resolved phase is
+    // `TaskPhase::HitSnag`) update ephemeral speech without inflating EXP.
+    if is_non_exp_hook_speech_event(event, &sig) {
         if config.hud.pet_speech
             && config.hud.task_aware_speech
             && let Some(ref upd) = sig.task_update
@@ -485,7 +486,17 @@ fn handle_hook_emit(
             display.and_then(|d| d.ticket),
         );
     }
+    poke_core::audio::flush_sfx(Duration::from_millis(1500));
     Ok(())
+}
+
+fn is_non_exp_hook_speech_event(event: &str, sig: &poke_core::signals::SignalEvent) -> bool {
+    event == "prompt"
+        || event == "snag"
+        || sig
+            .task_update
+            .as_ref()
+            .is_some_and(|u| u.phase == TaskPhase::HitSnag)
 }
 
 fn print_status(store: &mut Store, pokedex: &Pokedex, paths: &AppPaths) -> Result<()> {
@@ -813,5 +824,40 @@ mod tests {
 
         let with_tui = Cli::try_parse_sanitized(["poke", "--tui"]).unwrap();
         assert!(!should_launch_desktop_gui(&with_tui));
+    }
+
+    #[test]
+    fn tool_hook_hit_snag_is_treated_as_non_exp_speech_event() {
+        let snag_sig = poke_core::signals::hooks::resolve_hook_emit_with_context(
+            "claude",
+            "tool",
+            None,
+            None,
+            Some(r#"{"tool_name":"Bash","tool_response":{"is_error":true,"exit_code":1,"stderr":"test failed"}}"#),
+            None,
+            None,
+        )
+        .expect("resolved snag signal");
+        assert_eq!(
+            snag_sig.task_update.as_ref().map(|u| u.phase),
+            Some(TaskPhase::HitSnag)
+        );
+        assert!(is_non_exp_hook_speech_event("tool", &snag_sig));
+
+        let ok_sig = poke_core::signals::hooks::resolve_hook_emit_with_context(
+            "claude",
+            "tool",
+            None,
+            None,
+            Some(r#"{"tool_name":"Edit","tool_input":{"file_path":"/tmp/auth.rs"}}"#),
+            None,
+            None,
+        )
+        .expect("resolved ok tool signal");
+        assert_eq!(
+            ok_sig.task_update.as_ref().map(|u| u.phase),
+            Some(TaskPhase::Doing)
+        );
+        assert!(!is_non_exp_hook_speech_event("tool", &ok_sig));
     }
 }

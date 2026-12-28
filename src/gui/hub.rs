@@ -77,6 +77,42 @@ impl HubState {
     }
 }
 
+const HUB_PANEL_FILL: Color32 = Color32::from_rgb(16, 20, 31);
+
+fn ensure_hub_visuals(ctx: &egui::Context) -> bool {
+    if ctx.style().visuals.panel_fill != HUB_PANEL_FILL {
+        let mut visuals = egui::Visuals::dark();
+        visuals.panel_fill = HUB_PANEL_FILL;
+        visuals.window_fill = Color32::from_rgb(20, 26, 40);
+        ctx.set_visuals(visuals);
+        true
+    } else {
+        false
+    }
+}
+
+impl HubState {
+    pub fn enforce_starter_tab_guard(&mut self, needs_starter: bool) {
+        if needs_starter && matches!(self.active_tab, HubTab::Box | HubTab::Pokedex | HubTab::Mart)
+        {
+            self.active_tab = HubTab::Starter;
+        }
+    }
+
+    pub fn sanitize_gen_filters(&mut self, enabled_generations: &[u8]) {
+        if let Some(g) = self.starter_gen_filter
+            && !enabled_generations.contains(&g)
+        {
+            self.starter_gen_filter = None;
+        }
+        if let Some(g) = self.dex_gen_filter
+            && !enabled_generations.contains(&g)
+        {
+            self.dex_gen_filter = None;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_trainer_hub_viewport(
     root_ctx: &egui::Context,
@@ -93,13 +129,12 @@ pub fn render_trainer_hub_viewport(
     pinned_task: Option<&PinnedTask>,
     connector_statuses: &[ConnectorStatus],
     startup_enabled: bool,
+    focus_now: bool,
     elapsed_ms: u64,
 ) -> Vec<GuiAction> {
     let mut actions = Vec::new();
     let needs_starter = snapshot.active_partner.is_none();
-    if needs_starter {
-        hub.active_tab = HubTab::Starter;
-    }
+    hub.enforce_starter_tab_guard(needs_starter);
 
     let builder = egui::ViewportBuilder::default()
         .with_title("Poke Companion — Trainer Hub")
@@ -116,10 +151,12 @@ pub fn render_trainer_hub_viewport(
                 return;
             }
 
-            let mut visuals = egui::Visuals::dark();
-            visuals.panel_fill = Color32::from_rgb(16, 20, 31);
-            visuals.window_fill = Color32::from_rgb(20, 26, 40);
-            ctx.set_visuals(visuals);
+            if focus_now {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+
+            let _ = ensure_hub_visuals(ctx);
 
             egui::TopBottomPanel::top("hub_top_bar")
                 .frame(
@@ -210,7 +247,7 @@ pub fn render_trainer_hub_viewport(
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::NONE
-                        .fill(Color32::from_rgb(16, 20, 31))
+                        .fill(HUB_PANEL_FILL)
                         .inner_margin(egui::Margin::same(14)),
                 )
                 .show(ctx, |ui| match hub.active_tab {
@@ -395,11 +432,7 @@ fn render_starter_tab(
     elapsed_ms: u64,
     actions: &mut Vec<GuiAction>,
 ) {
-    if let Some(g) = hub.starter_gen_filter
-        && !config.gameplay.enabled_generations.contains(&g)
-    {
-        hub.starter_gen_filter = None;
-    }
+    hub.sanitize_gen_filters(&config.gameplay.enabled_generations);
 
     let starters = pokedex.starter_choices();
     let q = hub.starter_query.trim().to_ascii_lowercase();
@@ -703,33 +736,46 @@ fn render_box_tab(
         );
         cols[0].add_space(6.0);
 
-        egui::ScrollArea::vertical()
-            .id_salt("box_grid_scroll")
-            .show(&mut cols[0], |ui| {
-                let gap = 8.0;
-                let (cols_n, cell_w) =
-                    responsive_grid_metrics(ui.available_width(), 102.0, gap, 2, 5);
-                let inner_w = (cell_w - 14.0).max(70.0);
-                egui::Grid::new("box_sprite_grid")
-                    .spacing([gap, gap])
-                    .show(ui, |ui| {
-                        for (idx, mon) in snapshot.box_pokemon.iter().enumerate() {
-                            let is_active = Some(mon.id) == active_id;
-                            let is_sel = Some(mon.id) == hub.box_selected_id;
-                            let ready =
-                                !all_ready_evolutions(mon, pokedex, &snapshot.inventory).is_empty();
-                            let sp_name = pokedex
-                                .get(mon.species_id)
-                                .map(|s| s.name.as_str())
-                                .unwrap_or("Pokemon");
+        let gap = 8.0;
+        let (cols_n, cell_w) = responsive_grid_metrics(cols[0].available_width(), 102.0, gap, 2, 5);
+        let num_rows = snapshot.box_pokemon.len().div_ceil(cols_n);
+        let row_h = 104.0;
+        let row_w = cols_n as f32 * cell_w + (cols_n.saturating_sub(1) as f32) * gap;
 
-                            let frame = egui::Frame::NONE
-                                .fill(if is_sel {
+        show_virtual_species_rows(
+            &mut cols[0],
+            "box_grid_scroll",
+            row_h,
+            gap,
+            num_rows,
+            |ui, row_range| {
+                for row_idx in row_range {
+                    let start = row_idx * cols_n;
+                    let end = (start + cols_n).min(snapshot.box_pokemon.len());
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(row_w, row_h),
+                        egui::Layout::left_to_right(egui::Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for mon in &snapshot.box_pokemon[start..end] {
+                                let is_active = Some(mon.id) == active_id;
+                                let is_sel = Some(mon.id) == hub.box_selected_id;
+                                let ready = !all_ready_evolutions(
+                                    mon,
+                                    pokedex,
+                                    &snapshot.inventory,
+                                )
+                                .is_empty();
+                                let sp_name = pokedex
+                                    .get(mon.species_id)
+                                    .map(|s| s.name.as_str())
+                                    .unwrap_or("Pokemon");
+                                let fill = if is_sel {
                                     Color32::from_rgb(46, 56, 86)
                                 } else {
                                     Color32::from_rgb(24, 30, 46)
-                                })
-                                .stroke(Stroke::new(
+                                };
+                                let stroke = Stroke::new(
                                     if is_sel || is_active { 2.0_f32 } else { 1.0_f32 },
                                     if is_active {
                                         Color32::from_rgb(255, 214, 74)
@@ -738,63 +784,60 @@ fn render_box_tab(
                                     } else {
                                         Color32::from_rgb(46, 56, 78)
                                     },
-                                ))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(egui::Margin::same(6));
-
-                            let resp = frame
-                                .show(ui, |ui| {
-                                    ui.vertical_centered(|ui| {
-                                        ui.set_width(inner_w);
-                                        ui.set_max_width(inner_w);
-                                        ui.set_min_height(92.0);
-                                        let tex = textures.get_static(
-                                            ctx,
-                                            sprites,
-                                            mon.species_id,
-                                            mon.is_shiny,
-                                        );
-                                        draw_centered_sprite_slot(ui, &tex, 56.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(format!(
-                                                    "{}{}",
-                                                    mon.display_name(sp_name),
-                                                    if mon.is_shiny { " ★" } else { "" }
-                                                ))
-                                                .size(11.0)
-                                                .strong()
-                                                .color(Color32::from_rgb(240, 245, 255)),
-                                            )
-                                            .truncate(),
-                                        );
-                                        let badge = if ready {
-                                            format!("Lv.{} ★ EVOLVE", mon.level)
-                                        } else if is_active {
-                                            format!("Lv.{} ACTIVE", mon.level)
-                                        } else {
-                                            format!("Lv.{}", mon.level)
-                                        };
-                                        ui.label(
-                                            RichText::new(badge).size(10.0).color(if ready {
-                                                Color32::from_rgb(255, 214, 74)
-                                            } else {
-                                                Color32::from_rgb(144, 158, 186)
-                                            }),
-                                        );
-                                    });
-                                })
-                                .response
-                                .interact(egui::Sense::click());
-                            if resp.clicked() {
-                                hub.box_selected_id = Some(mon.id);
+                                );
+                                let tex = textures.get_static(
+                                    ctx,
+                                    sprites,
+                                    mon.species_id,
+                                    mon.is_shiny,
+                                );
+                                let title = format!(
+                                    "{}{}",
+                                    mon.display_name(sp_name),
+                                    if mon.is_shiny { " ★" } else { "" }
+                                );
+                                let badge = if ready {
+                                    format!("Lv.{} ★ EVOLVE", mon.level)
+                                } else if is_active && mon.everstone {
+                                    format!("Lv.{} ACTIVE • Ever", mon.level)
+                                } else if is_active {
+                                    format!("Lv.{} ACTIVE", mon.level)
+                                } else if mon.everstone {
+                                    format!("Lv.{} Everstone", mon.level)
+                                } else {
+                                    format!("Lv.{}", mon.level)
+                                };
+                                if draw_virtual_species_card(
+                                    ui,
+                                    cell_w,
+                                    row_h,
+                                    fill,
+                                    stroke,
+                                    &tex,
+                                    &title,
+                                    11.0,
+                                    true,
+                                    Color32::from_rgb(240, 245, 255),
+                                    &badge,
+                                    10.0,
+                                    if ready {
+                                        Color32::from_rgb(255, 214, 74)
+                                    } else if is_active {
+                                        Color32::from_rgb(186, 224, 255)
+                                    } else {
+                                        Color32::from_rgb(144, 158, 186)
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    hub.box_selected_id = Some(mon.id);
+                                }
                             }
-                            if (idx + 1) % cols_n == 0 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-            });
+                        },
+                    );
+                }
+            },
+        );
 
         // Right: Selected Pokemon Detail & Actions (scrollable)
         egui::ScrollArea::vertical()
@@ -972,6 +1015,8 @@ fn render_pokedex_tab(
     textures: &mut TextureBank,
     elapsed_ms: u64,
 ) {
+    hub.sanitize_gen_filters(&config.gameplay.enabled_generations);
+
     ui.horizontal_wrapped(|ui| {
         ui.label("Search:");
         ui.add(
@@ -2233,5 +2278,144 @@ mod tests {
             last_rect.max.y,
             bottom_inner_rect.max.y
         );
+    }
+
+    #[test]
+    fn needs_starter_allows_connections_and_settings_but_snaps_gameplay_tabs() {
+        let mut hub = HubState::new("Red", true, None, None);
+
+        for allowed in [HubTab::Starter, HubTab::Connections, HubTab::Settings] {
+            hub.active_tab = allowed;
+            hub.enforce_starter_tab_guard(true);
+            assert_eq!(
+                hub.active_tab, allowed,
+                "{allowed:?} must remain open when needs_starter is true"
+            );
+        }
+
+        for blocked in [HubTab::Box, HubTab::Pokedex, HubTab::Mart] {
+            hub.active_tab = blocked;
+            hub.enforce_starter_tab_guard(true);
+            assert_eq!(
+                hub.active_tab,
+                HubTab::Starter,
+                "{blocked:?} must snap back to Starter when needs_starter is true"
+            );
+        }
+
+        for any_tab in [
+            HubTab::Starter,
+            HubTab::Box,
+            HubTab::Pokedex,
+            HubTab::Mart,
+            HubTab::Connections,
+            HubTab::Settings,
+        ] {
+            hub.active_tab = any_tab;
+            hub.enforce_starter_tab_guard(false);
+            assert_eq!(
+                hub.active_tab, any_tab,
+                "{any_tab:?} must stay unchanged when partner already exists"
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_generation_clears_dex_and_starter_gen_filters() {
+        let mut hub = HubState::new("Red", false, None, None);
+        hub.dex_gen_filter = Some(3);
+        hub.starter_gen_filter = Some(2);
+
+        // Enabled generations stay intact.
+        hub.sanitize_gen_filters(&[1, 2, 3]);
+        assert_eq!(hub.dex_gen_filter, Some(3));
+        assert_eq!(hub.starter_gen_filter, Some(2));
+
+        // Disabling Gen 3 clears only dex_gen_filter.
+        hub.sanitize_gen_filters(&[1, 2]);
+        assert_eq!(hub.dex_gen_filter, None);
+        assert_eq!(hub.starter_gen_filter, Some(2));
+
+        // Disabling Gen 2 clears starter_gen_filter too.
+        hub.sanitize_gen_filters(&[1]);
+        assert_eq!(hub.dex_gen_filter, None);
+        assert_eq!(hub.starter_gen_filter, None);
+    }
+
+    #[test]
+    fn virtual_box_grid_only_visits_visible_rows_for_large_box() {
+        let ctx = egui::Context::default();
+        let tex = test_sprite_texture(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(460.0, 360.0));
+        let total_pokemon = 400_usize;
+        let gap = 8.0;
+        let row_h = 104.0;
+        let mut cards_drawn = 0_usize;
+
+        let input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (cols_n, cell_w) =
+                    responsive_grid_metrics(ui.available_width(), 102.0, gap, 2, 5);
+                let num_rows = total_pokemon.div_ceil(cols_n);
+                let row_w = cols_n as f32 * cell_w + (cols_n.saturating_sub(1) as f32) * gap;
+                show_virtual_species_rows(
+                    ui,
+                    "test_box_virtual_scroll",
+                    row_h,
+                    gap,
+                    num_rows,
+                    |ui, row_range| {
+                        for row_idx in row_range {
+                            let start = row_idx * cols_n;
+                            let end = (start + cols_n).min(total_pokemon);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(row_w, row_h),
+                                egui::Layout::left_to_right(egui::Align::Min),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for idx in start..end {
+                                        let _ = draw_virtual_species_card(
+                                            ui,
+                                            cell_w,
+                                            row_h,
+                                            Color32::from_rgb(24, 30, 46),
+                                            Stroke::new(1.0_f32, Color32::from_rgb(46, 56, 78)),
+                                            &tex,
+                                            &format!("Mon {idx}"),
+                                            11.0,
+                                            true,
+                                            Color32::from_rgb(240, 245, 255),
+                                            "Lv.10",
+                                            10.0,
+                                            Color32::from_rgb(144, 158, 186),
+                                        );
+                                        cards_drawn += 1;
+                                    }
+                                },
+                            );
+                        }
+                    },
+                );
+            });
+        });
+
+        assert!(cards_drawn > 0, "visible PC Box cards must be rendered");
+        assert!(
+            cards_drawn < 40,
+            "virtualized PC Box should draw only visible rows (got {cards_drawn} of {total_pokemon}), staying well under the 256-entry static texture LRU cap"
+        );
+    }
+
+    #[test]
+    fn hub_visuals_applied_once_per_context() {
+        let ctx = egui::Context::default();
+        assert_ne!(ctx.style().visuals.panel_fill, HUB_PANEL_FILL);
+        assert!(ensure_hub_visuals(&ctx));
+        assert_eq!(ctx.style().visuals.panel_fill, HUB_PANEL_FILL);
+        assert!(!ensure_hub_visuals(&ctx));
     }
 }

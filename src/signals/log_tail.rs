@@ -85,7 +85,7 @@ impl FileIdentity {
 
 struct TrackedFile {
     identity: FileIdentity,
-    session_key: String,
+    canonical_session_id: Option<String>,
     is_whole_json: bool,
     prefix_hash: Option<u64>,
     offset: u64,
@@ -94,6 +94,7 @@ struct TrackedFile {
     whole_json_mtime: Option<SystemTime>,
     whole_json_len: u64,
     whole_json_counts: Option<GeminiJsonBaseline>,
+    file_mtime: SystemTime,
     last_activity: Instant,
 }
 
@@ -108,6 +109,7 @@ struct GeminiJsonBaseline {
 #[derive(Debug, Clone)]
 struct GeminiJsonSnapshot {
     baseline: GeminiJsonBaseline,
+    session_id: Option<String>,
     latest_user_prompt: Option<String>,
     latest_tool_action: Option<(ToolAction, Option<PathBuf>)>,
     latest_error_text: Option<String>,
@@ -206,18 +208,19 @@ impl ProviderLogTracker {
             return (Vec::new(), Vec::new());
         }
 
-        // 1. Cheap directory mtime check: only scan directories whose mtime actually changed!
+        // 1. Cheap directory mtime check: only scan directories whose mtime actually changed,
+        //    and prune deleted directories so we never stat them forever.
         let mut changed_dirs = Vec::new();
         let watched_keys: Vec<PathBuf> = self.watched_dirs.keys().cloned().collect();
         for dir in watched_keys {
             self.metrics.file_stats += 1;
             let cur_mtime = fs::metadata(&dir).and_then(|m| m.modified()).ok();
             let prev_mtime = self.watched_dirs.get(&dir).copied().flatten();
-            if cur_mtime != prev_mtime {
+            if cur_mtime.is_none() {
+                self.watched_dirs.remove(&dir);
+            } else if cur_mtime != prev_mtime {
                 self.watched_dirs.insert(dir.clone(), cur_mtime);
-                if cur_mtime.is_some() {
-                    changed_dirs.push(dir);
-                }
+                changed_dirs.push(dir);
             }
         }
         // Also check direct root files (e.g. ~/.codex/history.jsonl) or roots that newly appeared
@@ -226,6 +229,7 @@ impl ProviderLogTracker {
                 self.metrics.file_stats += 1;
                 if let Ok(meta) = fs::metadata(&root) {
                     if meta.is_dir() {
+                        self.watched_dirs.insert(root.clone(), meta.modified().ok());
                         changed_dirs.push(root);
                     } else if meta.is_file() && is_target_log_file(&root, self.adapter_key) {
                         self.register_discovered_file(root, &meta, false, now);
@@ -236,7 +240,8 @@ impl ProviderLogTracker {
 
         let mut discovered_any = false;
         for dir in changed_dirs {
-            if self.scan_single_dir(&dir, false, now) {
+            let depth = dir_depth_from_roots(&self.roots, &dir);
+            if self.scan_single_dir(&dir, depth, false, now) {
                 discovered_any = true;
             }
         }
@@ -355,11 +360,15 @@ impl ProviderLogTracker {
             return;
         };
         for entry in entries.flatten() {
+            let is_symlink = entry.file_type().is_ok_and(|ft| ft.is_symlink());
             let path = entry.path();
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if meta.is_dir() {
+                if is_symlink {
+                    continue;
+                }
                 self.walk_for_candidates(&path, depth + 1, candidates);
             } else if is_target_log_file(&path, self.adapter_key) {
                 let fmtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
@@ -368,22 +377,30 @@ impl ProviderLogTracker {
         }
     }
 
-    fn scan_single_dir(&mut self, dir: &Path, seed_at_eof: bool, now: Instant) -> bool {
+    fn scan_single_dir(&mut self, dir: &Path, depth: usize, seed_at_eof: bool, now: Instant) -> bool {
+        if depth > 4 {
+            return false;
+        }
         self.metrics.dir_visits += 1;
         let Ok(entries) = fs::read_dir(dir) else {
             return false;
         };
+        let now_sys = SystemTime::now();
         let mut found_new = false;
         for entry in entries.flatten() {
+            let is_symlink = entry.file_type().is_ok_and(|ft| ft.is_symlink());
             let path = entry.path();
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if meta.is_dir() {
+                if is_symlink || depth >= 4 {
+                    continue;
+                }
                 if !self.watched_dirs.contains_key(&path) {
                     let dmtime = meta.modified().ok();
                     self.watched_dirs.insert(path.clone(), dmtime);
-                    if self.scan_single_dir(&path, seed_at_eof, now) {
+                    if self.scan_single_dir(&path, depth + 1, seed_at_eof, now) {
                         found_new = true;
                     }
                 }
@@ -391,8 +408,7 @@ impl ProviderLogTracker {
             {
                 let fresh = meta
                     .modified()
-                    .map(|t| SystemTime::now().duration_since(t).unwrap_or_default() < Duration::from_secs(30))
-                    .unwrap_or(false);
+                    .is_ok_and(|t| is_fresh_file(t, now_sys));
                 self.register_discovered_file(path, &meta, seed_at_eof || !fresh, now);
                 found_new = true;
             }
@@ -417,14 +433,14 @@ impl ProviderLogTracker {
             }
         }
 
+        let now_sys = SystemTime::now();
         let mut found_new = false;
         candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
         for (_, path, meta) in candidates.into_iter().take(MAX_ACTIVE_FILES) {
             if !self.tracked.contains_key(&path) {
                 let fresh = meta
                     .modified()
-                    .map(|t| SystemTime::now().duration_since(t).unwrap_or_default() < Duration::from_secs(30))
-                    .unwrap_or(false);
+                    .is_ok_and(|t| is_fresh_file(t, now_sys));
                 self.register_discovered_file(path, &meta, !fresh, now);
                 found_new = true;
             }
@@ -440,7 +456,8 @@ impl ProviderLogTracker {
         now: Instant,
     ) {
         let identity = FileIdentity::from_meta(&path, meta);
-        let session_key = format!("{}:{}", normalize_provider_key(&self.provider_id), identity.opaque_hex());
+        let file_mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let mut canonical_session_id = initial_canonical_session_id(&path, self.adapter_key);
         let whole_json = is_whole_json_file(&path);
 
         let (offset, prefix_hash, whole_json_mtime, whole_json_len, whole_json_counts) =
@@ -450,6 +467,9 @@ impl ProviderLogTracker {
                     let len = meta.len();
                     let snap = read_and_parse_gemini_json(&path, &mut self.metrics);
                     if let Some(s) = snap {
+                        if let Some(sid) = s.session_id {
+                            canonical_session_id = Some(sid);
+                        }
                         (0, None, mtime, len, Some(s.baseline))
                     } else {
                         // Partial/corrupt JSON at seed time: leave baseline unset so next valid parse establishes it.
@@ -481,7 +501,7 @@ impl ProviderLogTracker {
             path,
             TrackedFile {
                 identity,
-                session_key,
+                canonical_session_id,
                 is_whole_json: whole_json,
                 prefix_hash,
                 offset,
@@ -490,6 +510,7 @@ impl ProviderLogTracker {
                 whole_json_mtime,
                 whole_json_len,
                 whole_json_counts,
+                file_mtime,
                 last_activity: now,
             },
         );
@@ -499,14 +520,14 @@ impl ProviderLogTracker {
         if self.tracked.len() <= MAX_ACTIVE_FILES {
             return;
         }
-        let mut order: Vec<(Instant, PathBuf)> = self
+        let mut order: Vec<(SystemTime, Instant, PathBuf)> = self
             .tracked
             .iter()
-            .map(|(p, t)| (t.last_activity, p.clone()))
+            .map(|(p, t)| (t.file_mtime, t.last_activity, p.clone()))
             .collect();
-        order.sort_by_key(|(ts, _)| *ts);
+        order.sort_by_key(|(mtime, ts, _)| (*mtime, *ts));
         let to_remove = self.tracked.len().saturating_sub(MAX_ACTIVE_FILES);
-        for (_, path) in order.into_iter().take(to_remove) {
+        for (_, _, path) in order.into_iter().take(to_remove) {
             self.tracked.remove(&path);
         }
     }
@@ -525,6 +546,9 @@ impl ProviderLogTracker {
         task_updates: &mut Vec<TaskUpdate>,
     ) {
         let mtime = meta.modified().ok();
+        if let Some(t) = mtime {
+            tf.file_mtime = t;
+        }
         let len = meta.len();
         if tf.whole_json_counts.is_some()
             && mtime == tf.whole_json_mtime
@@ -541,6 +565,7 @@ impl ProviderLogTracker {
         tf.whole_json_mtime = mtime;
         tf.whole_json_len = len;
         tf.last_activity = now;
+        tf.canonical_session_id = snap.session_id;
 
         let Some(prev) = tf.whole_json_counts else {
             // Baseline established after a partial seed file became valid JSON.
@@ -548,6 +573,9 @@ impl ProviderLogTracker {
             return;
         };
         tf.whole_json_counts = Some(snap.baseline);
+
+        let session_key = canonical_session_key(provider_id, tf.canonical_session_id.as_deref());
+        let file_id_hex = tf.identity.opaque_hex();
 
         // Extract prompt ticket/topic if present
         let (prompt_ticket, prompt_topic) = match snap.latest_user_prompt.as_deref() {
@@ -565,7 +593,7 @@ impl ProviderLogTracker {
         {
             task_updates.push(TaskUpdate {
                 provider: provider_id.to_string(),
-                session_key: Some(tf.session_key.clone()),
+                session_key: session_key.clone(),
                 phase: TaskPhase::Starting,
                 ticket: prompt_ticket.clone(),
                 topic: prompt_topic.clone(),
@@ -584,7 +612,7 @@ impl ProviderLogTracker {
                 .unwrap_or_else(|| "command failed".to_string());
             task_updates.push(TaskUpdate {
                 provider: provider_id.to_string(),
-                session_key: Some(tf.session_key.clone()),
+                session_key: session_key.clone(),
                 phase: TaskPhase::HitSnag,
                 ticket: prompt_ticket.clone(),
                 topic: prompt_topic.clone(),
@@ -602,11 +630,11 @@ impl ProviderLogTracker {
                 kind: TaskSignalKind::AiTurn,
                 summary: format!("{} turn completed", display_provider(provider_id)),
                 source: SignalSource::Log,
-                event_key: Some(format!("json:{}:{}:turn:{turns}", adapter_key, tf.session_key)),
-                session_key: Some(tf.session_key.clone()),
+                event_key: Some(format!("json:{}:{}:turn:{turns}", adapter_key, file_id_hex)),
+                session_key: session_key.clone(),
                 task_update: Some(TaskUpdate {
                     provider: provider_id.to_string(),
-                    session_key: Some(tf.session_key.clone()),
+                    session_key,
                     phase: TaskPhase::Finished,
                     ticket: prompt_ticket,
                     topic: prompt_topic,
@@ -627,11 +655,11 @@ impl ProviderLogTracker {
                 kind: TaskSignalKind::ToolBurst,
                 summary: format!("{} tool execution", display_provider(provider_id)),
                 source: SignalSource::Log,
-                event_key: Some(format!("json:{}:{}:tool:{tools}", adapter_key, tf.session_key)),
-                session_key: Some(tf.session_key.clone()),
+                event_key: Some(format!("json:{}:{}:tool:{tools}", adapter_key, file_id_hex)),
+                session_key: session_key.clone(),
                 task_update: Some(TaskUpdate {
                     provider: provider_id.to_string(),
-                    session_key: Some(tf.session_key.clone()),
+                    session_key,
                     phase: TaskPhase::Doing,
                     ticket: prompt_ticket,
                     topic: prompt_topic,
@@ -659,6 +687,9 @@ impl ProviderLogTracker {
     ) {
         let cur_identity = FileIdentity::from_meta(path, meta);
         let cur_len = meta.len();
+        if let Ok(t) = meta.modified() {
+            tf.file_mtime = t;
+        }
 
         // Detect rotation or truncation explicitly via identity, size, or 64-byte header prefix change.
         let mut rotated = cur_identity != tf.identity || cur_len < tf.offset;
@@ -671,11 +702,7 @@ impl ProviderLogTracker {
 
         if rotated {
             tf.identity = cur_identity;
-            tf.session_key = format!(
-                "{}:{}",
-                normalize_provider_key(provider_id),
-                cur_identity.opaque_hex()
-            );
+            tf.canonical_session_id = initial_canonical_session_id(path, adapter_key);
             tf.offset = 0;
             tf.partial_buf.clear();
             tf.skip_until_newline = false;
@@ -753,38 +780,22 @@ impl ProviderLogTracker {
                 }
 
                 let (extracted_id, extracted_session) = extract_json_event_and_session(trimmed);
-                let session_key = extracted_session
-                    .map(|s| format!("{}:{}", normalize_provider_key(provider_id), hash_hex(&s)))
-                    .unwrap_or_else(|| tf.session_key.clone());
+                if let Some(sid) = extracted_session {
+                    tf.canonical_session_id = Some(sid);
+                }
+                let session_key =
+                    canonical_session_key(provider_id, tf.canonical_session_id.as_deref());
 
                 if is_codex_history {
+                    // H17: Codex `history.jsonl` logs user prompt submissions, not completed turns.
+                    // Emit only a non-EXP `Starting` TaskUpdate so turns are never prematurely
+                    // announced or double-counted against `sessions/*.jsonl`.
                     let (ticket, topic) =
                         extract_codex_history_prompt(trimmed, custom_ticket_pattern);
-                    let event_key = match extracted_id {
-                        Some(id) => format!(
-                            "evt:{}:{}:{}",
-                            normalize_provider_key(provider_id),
-                            TaskSignalKind::AiTurn.key(),
-                            hash_hex(&id)
-                        ),
-                        None => format!(
-                            "jsonl:{}:{}:{}:{}",
-                            adapter_key,
-                            tf.identity.opaque_hex(),
-                            TaskSignalKind::AiTurn.key(),
-                            line_end_offset
-                        ),
-                    };
-                    events.push(SignalEvent {
-                        provider: provider_id.to_string(),
-                        kind: TaskSignalKind::AiTurn,
-                        summary: "Codex prompt completed".to_string(),
-                        source: SignalSource::Log,
-                        event_key: Some(event_key),
-                        session_key: Some(session_key.clone()),
-                        task_update: Some(TaskUpdate {
+                    if ticket.is_some() || topic.is_some() {
+                        task_updates.push(TaskUpdate {
                             provider: provider_id.to_string(),
-                            session_key: Some(session_key),
+                            session_key,
                             phase: TaskPhase::Starting,
                             ticket,
                             topic,
@@ -792,13 +803,13 @@ impl ProviderLogTracker {
                             snag: None,
                             commit_subject: None,
                             cwd_hint: None,
-                        }),
-                    });
+                        });
+                    }
                 } else {
                     let parsed = parse_log_line_details(
                         adapter_key,
                         provider_id,
-                        Some(session_key.clone()),
+                        session_key.clone(),
                         trimmed,
                         custom_ticket_pattern,
                     );
@@ -825,7 +836,7 @@ impl ProviderLogTracker {
                             summary,
                             source: SignalSource::Log,
                             event_key: Some(event_key),
-                            session_key: Some(session_key),
+                            session_key,
                             task_update: parsed.task_update,
                         });
                     } else if let Some(upd) = parsed.task_update {
@@ -897,16 +908,29 @@ impl DesktopActivityTracker {
             return false;
         }
 
-        // Fast check: stat watched directories only (zero read_dir calls while idle!)
+        // Fast check: stat watched directories only (zero read_dir calls while idle!),
+        // pruning deleted directories so they are not stat'd forever.
         let mut dir_changed = false;
         let dirs: Vec<PathBuf> = self.dir_mtimes.keys().cloned().collect();
         for dir in dirs {
             self.metrics.file_stats += 1;
             let cur = fs::metadata(&dir).and_then(|m| m.modified()).ok();
             let prev = self.dir_mtimes.get(&dir).copied().flatten();
-            if cur != prev {
+            if cur.is_none() {
+                self.dir_mtimes.remove(&dir);
+                dir_changed = true;
+            } else if cur != prev {
                 self.dir_mtimes.insert(dir, cur);
-                if cur.is_some() {
+                dir_changed = true;
+            }
+        }
+        for root in self.roots.clone() {
+            if !self.dir_mtimes.contains_key(&root) {
+                self.metrics.file_stats += 1;
+                if let Ok(meta) = fs::metadata(&root)
+                    && meta.is_dir()
+                {
+                    self.dir_mtimes.insert(root, meta.modified().ok());
                     dir_changed = true;
                 }
             }
@@ -916,19 +940,20 @@ impl DesktopActivityTracker {
             self.reconcile_backoff = RECONCILE_MIN_BACKOFF;
             self.last_reconcile = now;
             let newest = self.walk_mtimes(false);
-            if newest.is_some() && newest != self.last_newest {
-                self.last_newest = newest;
-                return true;
-            }
-            return false;
+            let is_burst =
+                newest.is_some_and(|n| self.last_newest.is_none_or(|prev| n > prev));
+            self.last_newest = newest;
+            return is_burst;
         }
 
         if now.duration_since(self.last_reconcile) >= self.reconcile_backoff {
             self.last_reconcile = now;
             self.metrics.reconcile_walks += 1;
             let newest = self.walk_mtimes(false);
-            if newest.is_some() && newest != self.last_newest {
-                self.last_newest = newest;
+            let is_burst =
+                newest.is_some_and(|n| self.last_newest.is_none_or(|prev| n > prev));
+            self.last_newest = newest;
+            if is_burst {
                 self.reconcile_backoff = RECONCILE_MIN_BACKOFF;
                 return true;
             }
@@ -940,10 +965,19 @@ impl DesktopActivityTracker {
 
     fn walk_mtimes(&mut self, record_dirs: bool) -> Option<SystemTime> {
         let mut best: Option<SystemTime> = None;
+        let mut visited: HashSet<PathBuf> = HashSet::new();
         for root in self.roots.clone() {
+            if visited.contains(&root) {
+                continue;
+            }
             self.metrics.file_stats += 1;
-            if root.exists() {
-                self.walk_dir_mtime(&root, 0, record_dirs, &mut best);
+            if let Ok(meta) = fs::metadata(&root)
+                && meta.is_dir()
+            {
+                if record_dirs || !self.dir_mtimes.contains_key(&root) {
+                    self.dir_mtimes.insert(root.clone(), meta.modified().ok());
+                }
+                self.walk_dir_mtime(&root, 0, record_dirs, &mut visited, &mut best);
             }
         }
         best
@@ -954,25 +988,30 @@ impl DesktopActivityTracker {
         dir: &Path,
         depth: usize,
         record_dirs: bool,
+        visited: &mut HashSet<PathBuf>,
         best: &mut Option<SystemTime>,
     ) {
-        if depth > 2 {
+        if depth > 2 || !visited.insert(dir.to_path_buf()) {
             return;
-        }
-        if record_dirs || !self.dir_mtimes.contains_key(dir) {
-            let dmtime = fs::metadata(dir).and_then(|m| m.modified()).ok();
-            self.dir_mtimes.insert(dir.to_path_buf(), dmtime);
         }
         self.metrics.dir_visits += 1;
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
+            let is_symlink = entry.file_type().is_ok_and(|ft| ft.is_symlink());
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             if meta.is_dir() {
-                self.walk_dir_mtime(&entry.path(), depth + 1, record_dirs, best);
+                if is_symlink || depth >= 2 {
+                    continue;
+                }
+                let child = entry.path();
+                if record_dirs || !self.dir_mtimes.contains_key(&child) {
+                    self.dir_mtimes.insert(child.clone(), meta.modified().ok());
+                }
+                self.walk_dir_mtime(&child, depth + 1, record_dirs, visited, best);
             } else if let Ok(mtime) = meta.modified()
                 && best.map(|b| mtime > b).unwrap_or(true)
             {
@@ -990,6 +1029,17 @@ pub fn parse_gemini_json_counts(raw: &str) -> Option<(usize, usize)> {
 
 fn parse_gemini_json_snapshot(raw: &str) -> Option<GeminiJsonSnapshot> {
     let val: Value = serde_json::from_str(raw).ok()?;
+    let session_id = val.as_object().and_then(|root| {
+        ["sessionId", "session_id"]
+            .iter()
+            .find_map(|k| {
+                root.get(*k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+    });
     let mut snap = GeminiJsonSnapshot {
         baseline: GeminiJsonBaseline {
             turns: 0,
@@ -997,6 +1047,7 @@ fn parse_gemini_json_snapshot(raw: &str) -> Option<GeminiJsonSnapshot> {
             user_msgs: 0,
             errors: 0,
         },
+        session_id,
         latest_user_prompt: None,
         latest_tool_action: None,
         latest_error_text: None,
@@ -1110,23 +1161,123 @@ fn read_prefix_hash(path: &Path, metrics: &mut LogTailMetrics) -> Option<u64> {
     Some(fnv1a_64(&buf[..n]))
 }
 
+fn non_empty_str_field(map: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|k| {
+        map.get(*k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    })
+}
+
 fn extract_json_event_and_session(line: &str) -> (Option<String>, Option<String>) {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line) else {
         return (None, None);
     };
-    let event_id = ["uuid", "turn_id", "turn-id", "message_id", "requestId", "id"]
-        .iter()
-        .find_map(|k| map.get(*k).and_then(Value::as_str).map(str::to_string))
-        .or_else(|| {
-            map.get("message")
-                .and_then(Value::as_object)
-                .and_then(|m| m.get("id").and_then(Value::as_str))
-                .map(str::to_string)
-        });
-    let session_id = ["sessionId", "session_id", "thread-id", "thread_id", "conversation_id"]
-        .iter()
-        .find_map(|k| map.get(*k).and_then(Value::as_str).map(str::to_string));
+    let payload_obj = map.get("payload").and_then(Value::as_object);
+    let event_id = non_empty_str_field(
+        &map,
+        &["uuid", "turn_id", "turn-id", "message_id", "requestId", "id"],
+    )
+    .or_else(|| {
+        payload_obj.and_then(|p| {
+            non_empty_str_field(
+                p,
+                &["turn_id", "turn-id", "uuid", "message_id", "requestId"],
+            )
+        })
+    })
+    .or_else(|| {
+        map.get("message")
+            .and_then(Value::as_object)
+            .and_then(|m| non_empty_str_field(m, &["id"]))
+    });
+
+    let session_id = non_empty_str_field(
+        &map,
+        &[
+            "sessionId",
+            "session_id",
+            "thread-id",
+            "thread_id",
+            "conversation_id",
+        ],
+    )
+    .or_else(|| {
+        payload_obj.and_then(|p| {
+            non_empty_str_field(
+                p,
+                &[
+                    "thread_id",
+                    "thread-id",
+                    "session_id",
+                    "sessionId",
+                    "conversation_id",
+                ],
+            )
+            .or_else(|| {
+                (map.get("type").and_then(Value::as_str) == Some("session_meta"))
+                    .then(|| non_empty_str_field(p, &["id"]))
+                    .flatten()
+            })
+        })
+    });
     (event_id, session_id)
+}
+
+fn is_uuid_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !b.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_codex_filename_uuid(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    if !stem.starts_with("rollout-") || stem.len() <= 36 {
+        return None;
+    }
+    let split = stem.len() - 36;
+    if stem.as_bytes()[split - 1] != b'-' {
+        return None;
+    }
+    let candidate = &stem[split..];
+    is_uuid_str(candidate).then(|| candidate.to_string())
+}
+
+fn initial_canonical_session_id(path: &Path, adapter_key: &str) -> Option<String> {
+    if adapter_key == "codex" {
+        extract_codex_filename_uuid(path)
+    } else {
+        None
+    }
+}
+
+fn canonical_session_key(provider_id: &str, canonical_session_id: Option<&str>) -> Option<String> {
+    canonical_session_id.map(|s| format!("{}:{}", normalize_provider_key(provider_id), hash_hex(s)))
+}
+
+fn is_fresh_file(mtime: SystemTime, now_sys: SystemTime) -> bool {
+    matches!(now_sys.duration_since(mtime), Ok(age) if age < Duration::from_secs(30))
+}
+
+fn dir_depth_from_roots(roots: &[PathBuf], dir: &Path) -> usize {
+    roots
+        .iter()
+        .filter_map(|root| dir.strip_prefix(root).ok().map(|rel| rel.components().count()))
+        .min()
+        .unwrap_or(0)
 }
 
 pub fn is_whole_json_file(path: &Path) -> bool {
@@ -1321,5 +1472,360 @@ mod tests {
           ]
         }"#;
         assert_eq!(parse_gemini_json_counts(non_empty), Some((3, 4)));
+    }
+
+    #[test]
+    fn c9_nested_codex_payload_rollout_uuid_gemini_session_id_and_none_fallback() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+        let t0 = Instant::now();
+
+        // 1. Nested Codex session_meta.payload.id + nested payload.turn_id
+        let codex_dir = tmp.path().join("codex_nested");
+        fs::create_dir_all(&codex_dir).unwrap();
+        let sess_file = codex_dir.join("session.jsonl");
+        fs::write(&sess_file, "").unwrap();
+        let mut tracker = ProviderLogTracker::new("codex", "codex", vec![codex_dir.clone()], t0);
+        tracker.set_enabled(true);
+        assert!(tracker.poll(t0).is_empty());
+
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&sess_file).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"session_meta","payload":{{"id":"sess-nested-1","cwd":"/repo"}}}}"#
+            )
+            .unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"event_msg","payload":{{"type":"task_complete","turn_id":"turn-nested-9"}}}}"#
+            )
+            .unwrap();
+        }
+        let evs = tracker.poll(t0 + Duration::from_secs(2));
+        assert_eq!(evs.len(), 1);
+        assert_eq!(
+            evs[0].session_key.as_deref(),
+            Some(format!("codex:{}", hash_hex("sess-nested-1")).as_str())
+        );
+        assert_eq!(
+            evs[0].event_key.as_deref(),
+            Some(format!("evt:codex:turn:{}", hash_hex("turn-nested-9")).as_str())
+        );
+
+        // Rotation resets cached canonical_session_id; a new file without canonical ID yields None
+        let rot_tmp = codex_dir.join("rot.tmp");
+        fs::write(
+            &rot_tmp,
+            "{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n",
+        )
+        .unwrap();
+        fs::rename(&rot_tmp, &sess_file).unwrap();
+        let rot_evs = tracker.poll(t0 + Duration::from_secs(4));
+        assert_eq!(rot_evs.len(), 1);
+        assert_eq!(
+            rot_evs[0].session_key, None,
+            "missing canonical session ID must emit None (not inode fallback)"
+        );
+        assert!(
+            rot_evs[0]
+                .event_key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("jsonl:codex:"))
+        );
+
+        // 2. Codex rollout filename UUID recovers canonical session_key even when seeded at EOF
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let rollout_dir = tmp.path().join("codex_rollout");
+        fs::create_dir_all(&rollout_dir).unwrap();
+        let rollout_file = rollout_dir.join(format!("rollout-2025-10-01T12-00-00-{uuid}.jsonl"));
+        fs::write(
+            &rollout_file,
+            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"ignored-before-seed\"}}\n",
+        )
+        .unwrap();
+        let mut r_tracker =
+            ProviderLogTracker::new("codex", "codex", vec![rollout_dir.clone()], t0);
+        r_tracker.set_enabled(true);
+        assert!(r_tracker.poll(t0).is_empty());
+        {
+            let mut f = fs::OpenOptions::new()
+                .append(true)
+                .open(&rollout_file)
+                .unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"event_msg","payload":{{"type":"task_complete","turn_id":"turn-r1"}}}}"#
+            )
+            .unwrap();
+        }
+        let r_evs = r_tracker.poll(t0 + Duration::from_secs(2));
+        assert_eq!(r_evs.len(), 1);
+        assert_eq!(
+            r_evs[0].session_key.as_deref(),
+            Some(format!("codex:{}", hash_hex(uuid)).as_str())
+        );
+
+        // 3. Gemini whole-JSON extracts root sessionId and emits None when absent
+        let gem_dir = tmp.path().join("gemini_sess");
+        fs::create_dir_all(&gem_dir).unwrap();
+        let g_with = gem_dir.join("with_sid.json");
+        let g_without = gem_dir.join("without_sid.json");
+        fs::write(&g_with, r#"{"sessionId":"gem-session-7","messages":[]}"#).unwrap();
+        fs::write(&g_without, r#"{"messages":[]}"#).unwrap();
+
+        let mut g_tracker =
+            ProviderLogTracker::new("gemini", "gemini", vec![gem_dir.clone()], t0);
+        g_tracker.set_enabled(true);
+        assert!(g_tracker.poll(t0).is_empty());
+
+        fs::write(
+            &g_with,
+            r#"{"sessionId":"gem-session-7","messages":[{"type":"gemini","text":"done"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            &g_without,
+            r#"{"messages":[{"type":"gemini","text":"done"}]}"#,
+        )
+        .unwrap();
+
+        let g_evs = g_tracker.poll(t0 + Duration::from_secs(2));
+        assert_eq!(g_evs.len(), 2);
+        let expected_gem_key = Some(format!("gemini:{}", hash_hex("gem-session-7")));
+        assert!(g_evs.iter().any(|e| e.session_key == expected_gem_key));
+        assert!(g_evs.iter().any(|e| e.session_key.is_none()));
+
+        // 4. End-to-end C9 cross-source dedup: Hook event (with canonical session_key) +
+        //    Log event without canonical session ID (session_key == None) awards EXP only ONCE!
+        let cfg = crate::config::AppConfig::default();
+        let dex = crate::data::Pokedex::load(&[1]).unwrap();
+        let mut store = crate::db::Store::open(&tmp.path().join("c9_dedup.db"), "Red").unwrap();
+        crate::game::GameEngine::choose_starter(&mut store, &dex, 25, None, 99999).unwrap();
+
+        let hook_ev = crate::signals::hooks::resolve_hook_emit_event(
+            "codex",
+            "turn",
+            None,
+            Some(r#"{"type":"agent-turn-complete","turn-id":"turn-no-log-id","thread-id":"thread-hook-only"}"#),
+        )
+        .unwrap();
+        assert!(hook_ev.session_key.is_some());
+        assert!(rot_evs[0].session_key.is_none());
+
+        let r1 =
+            crate::game::GameEngine::award_signal_event(&mut store, &dex, &cfg, &hook_ev).unwrap();
+        let r2 =
+            crate::game::GameEngine::award_signal_event(&mut store, &dex, &cfg, &rot_evs[0])
+                .unwrap();
+        assert!(r1.exp_gained > 0);
+        assert_eq!(
+            r2.exp_gained, 0,
+            "log event with session_key: None must deduplicate against hook event"
+        );
+    }
+
+    #[test]
+    fn h15_depth_cap_skips_symlink_dirs_and_prunes_deleted_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("claude_root");
+        // Depth 1..6 nested dirs
+        let d4 = root.join("d1").join("d2").join("d3").join("d4");
+        let d6 = d4.join("d5").join("d6");
+        fs::create_dir_all(&d6).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // Symlink cycle back to root must not recurse infinitely
+            symlink(&root, root.join("d1").join("cycle")).unwrap();
+        }
+
+        let t0 = Instant::now();
+        let mut tracker = ProviderLogTracker::new("claude_code", "claude", vec![root.clone()], t0);
+        tracker.set_enabled(true);
+        assert!(tracker.poll(t0).is_empty());
+
+        // Depth 4 is watched, depth 5 and 6 are NOT watched
+        assert!(tracker.watched_dirs.contains_key(&d4));
+        assert!(!tracker.watched_dirs.contains_key(&d4.join("d5")));
+        assert!(!tracker.watched_dirs.contains_key(&d6));
+
+        // Creating a new nested dir under d4 (depth 5) must NOT be recursed into by scan_single_dir
+        let d5_new = d4.join("d5_new");
+        fs::create_dir_all(&d5_new).unwrap();
+        fs::write(
+            d5_new.join("too_deep.jsonl"),
+            "{\"type\":\"assistant\",\"stop_reason\":\"end_turn\"}\n",
+        )
+        .unwrap();
+        let evs = tracker.poll(t0 + Duration::from_secs(2));
+        assert!(evs.is_empty());
+        assert!(!tracker.watched_dirs.contains_key(&d5_new));
+
+        // Deleting a watched subdir prunes it from watched_dirs on the next poll
+        let temp_sub = root.join("ephemeral");
+        fs::create_dir_all(&temp_sub).unwrap();
+        let _ = tracker.poll(t0 + Duration::from_secs(4));
+        assert!(tracker.watched_dirs.contains_key(&temp_sub));
+        fs::remove_dir_all(&temp_sub).unwrap();
+        let _ = tracker.poll(t0 + Duration::from_secs(6));
+        assert!(
+            !tracker.watched_dirs.contains_key(&temp_sub),
+            "deleted directory must be pruned from watched_dirs"
+        );
+    }
+
+    #[test]
+    fn h17_codex_history_jsonl_emits_only_non_exp_starting_task_update() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+        let history = tmp.path().join("history.jsonl");
+        fs::write(&history, "").unwrap();
+
+        let t0 = Instant::now();
+        let mut tracker = ProviderLogTracker::new("codex", "codex", vec![history.clone()], t0);
+        tracker.set_enabled(true);
+        let (evs0, upds0) = tracker.poll_with_tasks(t0, None);
+        assert!(evs0.is_empty() && upds0.is_empty());
+
+        {
+            let mut f = fs::OpenOptions::new().append(true).open(&history).unwrap();
+            writeln!(f, r#"{{"text":"Fix PROJ-404 login crash"}}"#).unwrap();
+            writeln!(f, r#"{{"ignored":true}}"#).unwrap();
+        }
+        let (evs, upds) = tracker.poll_with_tasks(t0 + Duration::from_secs(2), None);
+        assert!(
+            evs.is_empty(),
+            "history.jsonl must never emit an AiTurn SignalEvent"
+        );
+        assert_eq!(upds.len(), 1);
+        assert_eq!(upds[0].phase, TaskPhase::Starting);
+        assert_eq!(upds[0].ticket.as_deref(), Some("PROJ-404"));
+    }
+
+    #[test]
+    fn h18_future_mtime_is_not_fresh_and_eviction_prefers_newest_file_mtime() {
+        let now_sys = SystemTime::now();
+        assert!(is_fresh_file(now_sys - Duration::from_secs(5), now_sys));
+        assert!(!is_fresh_file(now_sys - Duration::from_secs(60), now_sys));
+        assert!(
+            !is_fresh_file(now_sys + Duration::from_secs(60), now_sys),
+            "future mtime must not be treated as fresh (must seed at EOF)"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let t0 = Instant::now();
+        let mut tracker =
+            ProviderLogTracker::new("claude_code", "claude", vec![tmp.path().to_path_buf()], t0);
+        // Insert MAX_ACTIVE_FILES + 2 tracked entries where oldest file_mtime has the NEWEST last_activity
+        let base_sys = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let oldest_path = tmp.path().join("oldest_mtime.jsonl");
+        for i in 0..(MAX_ACTIVE_FILES + 2) {
+            let p = if i == 0 {
+                oldest_path.clone()
+            } else {
+                tmp.path().join(format!("f_{i:02}.jsonl"))
+            };
+            tracker.tracked.insert(
+                p,
+                TrackedFile {
+                    identity: FileIdentity {
+                        #[cfg(unix)]
+                        dev: 1,
+                        #[cfg(unix)]
+                        ino: i as u64 + 1,
+                        #[cfg(not(unix))]
+                        created_ns: i as u128,
+                        #[cfg(not(unix))]
+                        path_hash: i as u64,
+                    },
+                    canonical_session_id: None,
+                    is_whole_json: false,
+                    prefix_hash: None,
+                    offset: 0,
+                    partial_buf: Vec::new(),
+                    skip_until_newline: false,
+                    whole_json_mtime: None,
+                    whole_json_len: 0,
+                    whole_json_counts: None,
+                    file_mtime: base_sys + Duration::from_secs(i as u64 * 10),
+                    // Give oldest_mtime the most recent last_activity to prove file_mtime wins!
+                    last_activity: if i == 0 {
+                        t0 + Duration::from_secs(999)
+                    } else {
+                        t0
+                    },
+                },
+            );
+        }
+        tracker.evict_excess_tracked();
+        assert_eq!(tracker.tracked.len(), MAX_ACTIVE_FILES);
+        assert!(
+            !tracker.tracked.contains_key(&oldest_path),
+            "eviction must evict oldest file_mtime to agree with reconcile_tree"
+        );
+    }
+
+    #[test]
+    fn m26_desktop_tracker_ignores_file_deletion_prunes_dirs_and_dedups_overlapping_roots() {
+        let tmp = TempDir::new().unwrap();
+        let app_root = tmp.path().join("Claude");
+        let logs_dir = app_root.join("logs");
+        let sub_dir = logs_dir.join("sub");
+        fs::create_dir_all(&sub_dir).unwrap();
+
+        let f_old = logs_dir.join("old.log");
+        let f_new = logs_dir.join("new.log");
+        fs::write(&f_old, "old").unwrap();
+        // Ensure distinct mtime on f_new using File::set_modified
+        fs::write(&f_new, "new").unwrap();
+        let base_t = SystemTime::now() - Duration::from_secs(60);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&f_old)
+            .unwrap()
+            .set_modified(base_t)
+            .unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&f_new)
+            .unwrap()
+            .set_modified(base_t + Duration::from_secs(20))
+            .unwrap();
+
+        let t0 = Instant::now();
+        // Overlapping roots [Claude/logs, Claude] just like connector_paths_for("claude_desktop")
+        let mut tracker = DesktopActivityTracker::new(vec![logs_dir.clone(), app_root.clone()], t0);
+        tracker.set_enabled(true);
+        assert!(!tracker.poll_burst(t0));
+        // 3 unique dirs: logs_dir, sub_dir, app_root — logs_dir must NOT be walked twice!
+        assert_eq!(tracker.metrics.dir_visits, 3);
+        assert!(tracker.dir_mtimes.contains_key(&sub_dir));
+
+        // Delete deleted subdir -> pruned from dir_mtimes, no burst
+        fs::remove_dir_all(&sub_dir).unwrap();
+        assert!(!tracker.poll_burst(t0 + Duration::from_secs(2)));
+        assert!(!tracker.dir_mtimes.contains_key(&sub_dir));
+
+        // Delete newest file -> must NOT award burst, and last_newest updates downward
+        fs::remove_file(&f_new).unwrap();
+        assert!(
+            !tracker.poll_burst(t0 + Duration::from_secs(4)),
+            "file deletion must not trigger AiTurn burst"
+        );
+        assert_eq!(tracker.last_newest, Some(base_t));
+
+        // Delete remaining file -> no burst, last_newest becomes None
+        fs::remove_file(&f_old).unwrap();
+        assert!(!tracker.poll_burst(t0 + Duration::from_secs(6)));
+        assert_eq!(tracker.last_newest, None);
+
+        // Fresh write after deletions triggers burst
+        let f_fresh = logs_dir.join("fresh.log");
+        fs::write(&f_fresh, "fresh").unwrap();
+        assert!(tracker.poll_burst(t0 + Duration::from_secs(8)));
     }
 }

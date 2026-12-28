@@ -7,7 +7,7 @@ use crate::ui::{
     type_spans,
 };
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -284,8 +284,29 @@ impl DexViewState {
         );
     }
 
+    /// Handles bracketed paste text into the search query when searching.
+    pub fn handle_paste(&mut self, text: &str) {
+        if !self.searching {
+            return;
+        }
+        let mut added = false;
+        for c in text.chars().filter(|c| !c.is_control()) {
+            self.query.push(c);
+            added = true;
+        }
+        if added {
+            self.selected = 0;
+        }
+    }
+
     /// Returns true if the user requested closing the view.
     pub fn handle_key(&mut self, key: KeyEvent, pokedex: &Pokedex) -> bool {
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('c' | 'C'))
+        {
+            return true;
+        }
+
         let total_len = self.filtered_species(pokedex).len();
         if self.searching {
             match key.code {
@@ -296,7 +317,13 @@ impl DexViewState {
                     self.query.pop();
                     self.selected = 0;
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.query.clear();
+                    self.selected = 0;
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
                     self.query.push(c);
                     self.selected = 0;
                 }
@@ -377,7 +404,13 @@ pub fn run_standalone_dex(store: &mut Store, pokedex: &Pokedex) -> Result<()> {
                 Event::Resize(_, _) => {
                     dirty = true;
                 }
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                Event::Paste(text) => {
+                    if state.searching {
+                        state.handle_paste(&text);
+                        dirty = true;
+                    }
+                }
+                Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                     dirty = true;
                     if state.handle_key(key, pokedex) {
                         return Ok(());
@@ -437,5 +470,41 @@ mod tests {
         );
         assert_eq!(snap.caught_species_count(), 1);
         assert_eq!(known_rev, snap.profile.revision);
+    }
+
+    #[test]
+    fn dex_paste_ctrl_c_and_ctrl_modifiers_in_search() {
+        let dex = Pokedex::load(&[1]).unwrap();
+        let mut state = DexViewState {
+            selected: 5,
+            ..Default::default()
+        };
+
+        // Paste ignored when not searching
+        state.handle_paste("pikachu");
+        assert!(state.query.is_empty());
+
+        // Ctrl+C closes when browsing
+        assert!(state.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), &dex));
+
+        // Enter search mode and paste text with control chars
+        assert!(!state.handle_key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE), &dex));
+        assert!(state.searching);
+        state.handle_paste("pika\r\n\tchu");
+        assert_eq!(state.query, "pikachu");
+        assert_eq!(state.selected, 0);
+
+        // Ctrl+W / Alt+x do not insert literal characters
+        assert!(!state.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL), &dex));
+        assert!(!state.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT), &dex));
+        assert_eq!(state.query, "pikachu");
+
+        // Ctrl+U clears query
+        assert!(!state.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), &dex));
+        assert!(state.query.is_empty());
+
+        // Ctrl+C closes cleanly even while searching without inserting 'c'
+        assert!(state.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), &dex));
+        assert!(state.query.is_empty());
     }
 }

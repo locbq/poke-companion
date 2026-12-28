@@ -95,7 +95,11 @@ impl EvolutionCeremony {
         let fallback_mon = root_ctx
             .input(|i| i.viewport().monitor_size)
             .unwrap_or(Vec2::new(1440.0, 900.0));
-        let screen = screen_bounds_for_point(pet_outer_rect.center(), fallback_mon);
+        let screen = screen_bounds_for_point(
+            pet_outer_rect.center(),
+            root_ctx.pixels_per_point(),
+            fallback_mon,
+        );
         let pos = Pos2::new(
             (screen.center().x - win_w * 0.5).clamp(screen.left() + 10.0, (screen.right() - win_w - 10.0).max(screen.left() + 10.0)),
             (screen.center().y - win_h * 0.5).clamp(screen.top() + 10.0, (screen.bottom() - win_h - 10.0).max(screen.top() + 10.0)),
@@ -120,6 +124,17 @@ impl EvolutionCeremony {
                 let t = self.elapsed();
                 let is_reveal = t >= FLASH_DURATION_SECS;
                 let reveal_t = (t - FLASH_DURATION_SECS).max(0.0);
+
+                if ctx.input(|i| {
+                    i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)
+                }) {
+                    if is_reveal {
+                        self.dismissed = true;
+                    } else {
+                        self.cancelled = true;
+                    }
+                    return;
+                }
 
                 let [tr, tg, tb] = self.to_primary_rgb;
 
@@ -405,17 +420,87 @@ impl EvolutionCeremony {
     }
 }
 
-pub fn draw_sparkle_star(painter: &egui::Painter, c: Pos2, r: f32, color: Color32) {
+/// Decomposes a 4-point sparkle star centered at `c` with radius `r` into 4 non-overlapping
+/// strictly convex kites fanning from `c` (avoiding concave `Shape::convex_polygon` corruption
+/// and avoiding double-alpha overlap on translucent colors).
+pub fn sparkle_star_kites(c: Pos2, r: f32) -> [[Pos2; 4]; 4] {
     let inner = r * 0.28;
-    let pts = vec![
-        Pos2::new(c.x, c.y - r),
-        Pos2::new(c.x + inner, c.y - inner),
-        Pos2::new(c.x + r, c.y),
-        Pos2::new(c.x + inner, c.y + inner),
-        Pos2::new(c.x, c.y + r),
-        Pos2::new(c.x - inner, c.y + inner),
-        Pos2::new(c.x - r, c.y),
-        Pos2::new(c.x - inner, c.y - inner),
-    ];
-    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+    let top = Pos2::new(c.x, c.y - r);
+    let right = Pos2::new(c.x + r, c.y);
+    let bot = Pos2::new(c.x, c.y + r);
+    let left = Pos2::new(c.x - r, c.y);
+    let ne = Pos2::new(c.x + inner, c.y - inner);
+    let se = Pos2::new(c.x + inner, c.y + inner);
+    let sw = Pos2::new(c.x - inner, c.y + inner);
+    let nw = Pos2::new(c.x - inner, c.y - inner);
+    [
+        [c, nw, top, ne],
+        [c, ne, right, se],
+        [c, se, bot, sw],
+        [c, sw, left, nw],
+    ]
+}
+
+pub fn draw_sparkle_star(painter: &egui::Painter, c: Pos2, r: f32, color: Color32) {
+    if !r.is_finite() || r <= 0.0 {
+        return;
+    }
+    for kite in sparkle_star_kites(c, r) {
+        painter.add(egui::Shape::convex_polygon(
+            kite.to_vec(),
+            color,
+            Stroke::NONE,
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cross_2d(a: Pos2, b: Pos2, c: Pos2) -> f32 {
+        (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+    }
+
+    fn quad_area(q: &[Pos2; 4]) -> f32 {
+        let mut sum = 0.0_f32;
+        for i in 0..4 {
+            let p1 = q[i];
+            let p2 = q[(i + 1) % 4];
+            sum += p1.x * p2.y - p2.x * p1.y;
+        }
+        0.5 * sum.abs()
+    }
+
+    #[test]
+    fn sparkle_star_kites_are_strictly_convex_and_partition_star_area() {
+        let center = Pos2::new(50.0, 80.0);
+        let r = 10.0_f32;
+        let inner = r * 0.28;
+        let kites = sparkle_star_kites(center, r);
+
+        let mut total_area = 0.0_f32;
+        for kite in &kites {
+            assert_eq!(kite[0], center);
+            // Every consecutive corner turn must have strictly positive cross product (CW in screen coords).
+            for i in 0..4 {
+                let a = kite[i];
+                let b = kite[(i + 1) % 4];
+                let c = kite[(i + 2) % 4];
+                let cp = cross_2d(a, b, c);
+                assert!(
+                    cp > 0.0,
+                    "kite corner {i} must be strictly convex, got cross={cp} for {kite:?}"
+                );
+            }
+            total_area += quad_area(kite);
+        }
+
+        // Exact area of 4-point star = 4 * (r * inner) = 4 * 10 * 2.8 = 112.0 (zero overlap!).
+        let expected_area = 4.0 * r * inner;
+        assert!(
+            (total_area - expected_area).abs() < 1e-3,
+            "expected exact non-overlapping star area {expected_area}, got {total_area}"
+        );
+    }
 }

@@ -9,7 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};
 
 const CODEX_NOTIFY_MARKER: &str = " # poke-cli-wrapper hook";
-const CODEX_NOTIFY_CMD: &[&str] = &[
+const CODEX_NOTIFY_CMD_UNIX: &[&str] = &[
+    "/bin/sh",
+    "-c",
+    "PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/Applications/PokeCompanion.app/Contents/MacOS:$HOME/Applications/PokeCompanion.app/Contents/MacOS:$PATH\"; if command -v poke >/dev/null 2>&1; then exec poke hook-emit --provider codex --event turn --auto-launch \"$@\"; fi",
+    "_",
+];
+const CODEX_NOTIFY_CMD_WINDOWS: &[&str] = &[
     "poke",
     "hook-emit",
     "--provider",
@@ -18,7 +24,7 @@ const CODEX_NOTIFY_CMD: &[&str] = &[
     "turn",
     "--auto-launch",
 ];
-const CODEX_NOTIFY_CMD_LEGACY: &[&str] = &[
+const CODEX_NOTIFY_CMD_LEGACY_6: &[&str] = &[
     "poke",
     "hook-emit",
     "--provider",
@@ -27,28 +33,113 @@ const CODEX_NOTIFY_CMD_LEGACY: &[&str] = &[
     "turn",
 ];
 
-const CLAUDE_HOOK_EVENTS: &[(&str, &str)] = &[
-    (
-        "SessionStart",
-        "poke hook-emit --provider claude --event session-start --auto-launch",
-    ),
-    ("Stop", "poke hook-emit --provider claude --event stop"),
-    (
-        "PostToolUse",
-        "poke hook-emit --provider claude --event tool",
-    ),
+#[cfg(unix)]
+const CODEX_NOTIFY_CMD: &[&str] = CODEX_NOTIFY_CMD_UNIX;
+#[cfg(not(unix))]
+const CODEX_NOTIFY_CMD: &[&str] = CODEX_NOTIFY_CMD_WINDOWS;
+
+pub fn expected_codex_notify_cmd() -> &'static [&'static str] {
+    CODEX_NOTIFY_CMD
+}
+
+struct JsonHookSpec {
+    event: &'static str,
+    cmd: &'static str,
+    legacy_cmds: &'static [&'static str],
+}
+
+const CLAUDE_SESSION_START_BARE: &str =
+    "poke hook-emit --provider claude --event session-start --auto-launch";
+const CLAUDE_STOP_BARE: &str = "poke hook-emit --provider claude --event stop";
+const CLAUDE_TOOL_BARE: &str = "poke hook-emit --provider claude --event tool";
+
+const CLAUDE_SESSION_START_UNIX: &str = "PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/Applications/PokeCompanion.app/Contents/MacOS:$HOME/Applications/PokeCompanion.app/Contents/MacOS:$PATH\" poke hook-emit --provider claude --event session-start --auto-launch";
+const CLAUDE_STOP_UNIX: &str = "PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/Applications/PokeCompanion.app/Contents/MacOS:$HOME/Applications/PokeCompanion.app/Contents/MacOS:$PATH\" poke hook-emit --provider claude --event stop";
+const CLAUDE_TOOL_UNIX: &str = "PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/Applications/PokeCompanion.app/Contents/MacOS:$HOME/Applications/PokeCompanion.app/Contents/MacOS:$PATH\" poke hook-emit --provider claude --event tool";
+
+#[cfg(unix)]
+const CLAUDE_HOOK_EVENTS: &[JsonHookSpec] = &[
+    JsonHookSpec {
+        event: "SessionStart",
+        cmd: CLAUDE_SESSION_START_UNIX,
+        legacy_cmds: &[CLAUDE_SESSION_START_BARE],
+    },
+    JsonHookSpec {
+        event: "Stop",
+        cmd: CLAUDE_STOP_UNIX,
+        legacy_cmds: &[CLAUDE_STOP_BARE],
+    },
+    JsonHookSpec {
+        event: "PostToolUse",
+        cmd: CLAUDE_TOOL_UNIX,
+        legacy_cmds: &[CLAUDE_TOOL_BARE],
+    },
 ];
 
-const GEMINI_HOOK_EVENTS: &[(&str, &str)] = &[
-    (
-        "SessionStart",
-        "poke hook-emit --provider gemini --event session-start --auto-launch",
-    ),
-    (
-        "AfterAgent",
-        "poke hook-emit --provider gemini --event stop",
-    ),
-    ("AfterTool", "poke hook-emit --provider gemini --event tool"),
+#[cfg(not(unix))]
+const CLAUDE_HOOK_EVENTS: &[JsonHookSpec] = &[
+    JsonHookSpec {
+        event: "SessionStart",
+        cmd: CLAUDE_SESSION_START_BARE,
+        legacy_cmds: &[CLAUDE_SESSION_START_UNIX],
+    },
+    JsonHookSpec {
+        event: "Stop",
+        cmd: CLAUDE_STOP_BARE,
+        legacy_cmds: &[CLAUDE_STOP_UNIX],
+    },
+    JsonHookSpec {
+        event: "PostToolUse",
+        cmd: CLAUDE_TOOL_BARE,
+        legacy_cmds: &[CLAUDE_TOOL_UNIX],
+    },
+];
+
+const GEMINI_SESSION_START_BARE: &str =
+    "poke hook-emit --provider gemini --event session-start --auto-launch";
+const GEMINI_STOP_BARE: &str = "poke hook-emit --provider gemini --event stop";
+const GEMINI_TOOL_BARE: &str = "poke hook-emit --provider gemini --event tool";
+
+const GEMINI_SESSION_START_UNIX: &str = "PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/Applications/PokeCompanion.app/Contents/MacOS:$HOME/Applications/PokeCompanion.app/Contents/MacOS:$PATH\" poke hook-emit --provider gemini --event session-start --auto-launch";
+const GEMINI_STOP_UNIX: &str = "PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/Applications/PokeCompanion.app/Contents/MacOS:$HOME/Applications/PokeCompanion.app/Contents/MacOS:$PATH\" poke hook-emit --provider gemini --event stop";
+const GEMINI_TOOL_UNIX: &str = "PATH=\"$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/bin:/opt/homebrew/bin:/Applications/PokeCompanion.app/Contents/MacOS:$HOME/Applications/PokeCompanion.app/Contents/MacOS:$PATH\" poke hook-emit --provider gemini --event tool";
+
+#[cfg(unix)]
+const GEMINI_HOOK_EVENTS: &[JsonHookSpec] = &[
+    JsonHookSpec {
+        event: "SessionStart",
+        cmd: GEMINI_SESSION_START_UNIX,
+        legacy_cmds: &[GEMINI_SESSION_START_BARE],
+    },
+    JsonHookSpec {
+        event: "AfterAgent",
+        cmd: GEMINI_STOP_UNIX,
+        legacy_cmds: &[GEMINI_STOP_BARE],
+    },
+    JsonHookSpec {
+        event: "AfterTool",
+        cmd: GEMINI_TOOL_UNIX,
+        legacy_cmds: &[GEMINI_TOOL_BARE],
+    },
+];
+
+#[cfg(not(unix))]
+const GEMINI_HOOK_EVENTS: &[JsonHookSpec] = &[
+    JsonHookSpec {
+        event: "SessionStart",
+        cmd: GEMINI_SESSION_START_BARE,
+        legacy_cmds: &[GEMINI_SESSION_START_UNIX],
+    },
+    JsonHookSpec {
+        event: "AfterAgent",
+        cmd: GEMINI_STOP_BARE,
+        legacy_cmds: &[GEMINI_STOP_UNIX],
+    },
+    JsonHookSpec {
+        event: "AfterTool",
+        cmd: GEMINI_TOOL_BARE,
+        legacy_cmds: &[GEMINI_TOOL_UNIX],
+    },
 ];
 
 pub const POKECOMPANION_SKILL_MD: &str =
@@ -60,7 +151,7 @@ pub const AGY_HOOKS_JSON_WINDOWS: &str = r#"{
     "SessionStart": [
       {
         "type": "command",
-        "command": "poke hook-emit --provider agy --event session-start --auto-launch --json-ack",
+        "command": "poke hook-emit --provider agy --event session-start --auto-launch --json-ack 2>nul || echo {}",
         "timeout": 5
       }
     ]
@@ -81,6 +172,7 @@ static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 pub enum CodexHookState {
     NotInstalled,
     Installed,
+    LegacyInstalled,
     Misplaced,
     CustomNotify,
     InvalidConfig,
@@ -275,12 +367,12 @@ pub fn resolve_hook_emit_with_context(
     use crate::signals::log_tail::{hash_hex, normalize_provider_key};
     use crate::signals::task_context::{
         TaskPhase, TaskUpdate, classify_snag, classify_tool_call, extract_ticket, extract_topic,
-        sanitize_commit_subject, unwrap_user_prompt,
+        redact_secrets, sanitize_commit_subject, unwrap_user_prompt,
     };
     use crate::signals::{SignalEvent, SignalSource};
 
     let summary = detail
-        .map(str::to_string)
+        .map(redact_secrets)
         .unwrap_or_else(|| format!("{provider} {event} event"));
 
     let mut extracted_event_id: Option<String> = None;
@@ -346,21 +438,17 @@ pub fn resolve_hook_emit_with_context(
             }
         }
 
-        // Tool error / snag detection in hook payload
-        let resp_error = map
+        // Tool error / snag detection in hook payload (both Claude snake_case and Gemini camelCase)
+        let tool_resp_obj = map
             .get("tool_response")
-            .and_then(Value::as_object)
-            .is_some_and(|r| {
-                r.get("is_error").and_then(Value::as_bool) == Some(true)
-                    || r.get("exit_code").and_then(Value::as_i64).is_some_and(|c| c != 0)
-            })
-            || map.get("is_error").and_then(Value::as_bool) == Some(true);
+            .or_else(|| map.get("toolResponse"))
+            .and_then(Value::as_object);
+        let resp_error = tool_resp_obj.is_some_and(object_indicates_hook_error)
+            || object_indicates_hook_error(&map);
         if resp_error {
-            let err_txt = map
-                .get("tool_response")
-                .and_then(|r| r.get("stderr").or_else(|| r.get("content")).or_else(|| r.get("error")))
-                .and_then(Value::as_str)
-                .or_else(|| map.get("error").and_then(Value::as_str))
+            let err_txt = tool_resp_obj
+                .and_then(extract_hook_error_text)
+                .or_else(|| extract_hook_error_text(&map))
                 .unwrap_or("");
             extracted_snag = Some(classify_snag(err_txt));
         }
@@ -452,8 +540,11 @@ pub fn codex_hook_state_in(home: &Path) -> CodexHookState {
         return CodexHookState::InvalidConfig;
     };
     if let Some(root_notify) = doc.get("notify") {
-        if is_owned_codex_notify(root_notify) {
+        if is_current_codex_notify(root_notify) {
             return CodexHookState::Installed;
+        }
+        if is_owned_codex_notify(root_notify) {
+            return CodexHookState::LegacyInstalled;
         }
         return CodexHookState::CustomNotify;
     }
@@ -514,10 +605,12 @@ pub fn integration_status(provider: &str) -> ProviderIntegrationStatus {
 pub fn is_hook_installed_in(home: &Path, provider: &str) -> bool {
     match normalize_integration_provider(provider) {
         Some("agy") => {
-            let hooks_path = agy_plugin_dir_in(home).join("hooks.json");
-            fs::read_to_string(&hooks_path)
+            let plugin_dir = agy_plugin_dir_in(home);
+            let plugin_ok = plugin_dir.join("plugin.json").is_file();
+            let hooks_ok = fs::read_to_string(plugin_dir.join("hooks.json"))
                 .map(|s| s.contains(AGY_HOOK_NAME))
-                .unwrap_or(false)
+                .unwrap_or(false);
+            plugin_ok && hooks_ok
         }
         Some("claude") => is_json_hook_installed(
             &home.join(".claude").join("settings.json"),
@@ -555,6 +648,9 @@ pub fn print_hooks_status_in(home: &Path) -> Result<()> {
         (CodexHookState::Installed, true) => "INSTALLED (notify hook + /pokecompanion)",
         (CodexHookState::Installed, false) => {
             "partial (notify hook only — run `poke integrations install codex` to add /pokecompanion)"
+        }
+        (CodexHookState::LegacyInstalled, _) => {
+            "OUTDATED (legacy notify hook — run `poke integrations install codex` to upgrade)"
         }
         (CodexHookState::Misplaced, _) => {
             "MISPLACED in subtable (run `poke integrations install codex` to repair)"
@@ -839,7 +935,7 @@ fn install_agy_plugin_in(home: &Path) -> Result<(PathBuf, bool)> {
 
 fn uninstall_agy_plugin_in(home: &Path) -> Result<()> {
     let plugin_dir = agy_plugin_dir_in(home);
-    if !plugin_dir.exists() {
+    if !plugin_dir.exists() && plugin_dir.symlink_metadata().is_err() {
         return Ok(());
     }
     let managed_files = [
@@ -854,7 +950,7 @@ fn uninstall_agy_plugin_in(home: &Path) -> Result<()> {
     ];
     let mut removed_any = false;
     for file in &managed_files {
-        if file.exists() {
+        if file.symlink_metadata().is_ok() {
             fs::remove_file(file)
                 .with_context(|| format!("Failed to remove {}", file.display()))?;
             removed_any = true;
@@ -884,7 +980,7 @@ fn uninstall_skill_file_in(home: &Path, provider: &str) -> Result<()> {
     let Some(path) = skill_path_in(home, provider) else {
         return Ok(());
     };
-    if path.exists() {
+    if path.symlink_metadata().is_ok() {
         fs::remove_file(&path)
             .with_context(|| format!("Failed to remove {}", path.display()))?;
         if let Some(parent) = path.parent() {
@@ -903,7 +999,7 @@ fn install_gemini_command_in(home: &Path) -> Result<(PathBuf, bool)> {
 
 fn uninstall_gemini_command_in(home: &Path) -> Result<()> {
     let path = gemini_command_path_in(home);
-    if path.exists() {
+    if path.symlink_metadata().is_ok() {
         fs::remove_file(&path)
             .with_context(|| format!("Failed to remove {}", path.display()))?;
         if let Some(parent) = path.parent() {
@@ -1007,6 +1103,110 @@ fn write_config_atomically(
     write_config_atomically_with_hook(path, existing, new_bytes, backup_ext, || Ok(()))
 }
 
+fn resolve_write_target(path: &Path) -> Result<PathBuf> {
+    let Ok(sym_meta) = fs::symlink_metadata(path) else {
+        return Ok(path.to_path_buf());
+    };
+    if !sym_meta.file_type().is_symlink() {
+        return Ok(path.to_path_buf());
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    // Dangling symlink (target doesn't exist yet): resolve relative to symlink parent so
+    // dotfile managers (Stow/Chezmoi/Nix) keep their symlink intact.
+    let mut cur = path.to_path_buf();
+    for _ in 0..16 {
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                let link_target = fs::read_link(&cur).with_context(|| {
+                    format!("Failed to read symlink target for {}", cur.display())
+                })?;
+                cur = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    cur.parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link_target)
+                };
+            }
+            _ => break,
+        }
+    }
+    if fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("Symlink loop detected at {}", path.display());
+    }
+    Ok(cur)
+}
+
+fn remove_temp_file_force(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                perms.set_mode(perms.mode() | 0o200);
+            }
+            #[cfg(not(unix))]
+            #[allow(clippy::permissions_set_readonly_false)]
+            {
+                perms.set_readonly(false);
+            }
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
+fn is_non_empty_error_value(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        Value::Number(n) => n.as_i64() != Some(0),
+    }
+}
+
+fn object_indicates_hook_error(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.get("is_error").and_then(Value::as_bool) == Some(true)
+        || obj.get("isError").and_then(Value::as_bool) == Some(true)
+        || obj
+            .get("exit_code")
+            .and_then(Value::as_i64)
+            .is_some_and(|c| c != 0)
+        || obj
+            .get("exitCode")
+            .and_then(Value::as_i64)
+            .is_some_and(|c| c != 0)
+        || obj
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+        || obj.get("error").is_some_and(is_non_empty_error_value)
+}
+
+fn extract_hook_error_text(obj: &serde_json::Map<String, Value>) -> Option<&str> {
+    for key in ["stderr", "error", "content", "output", "message"] {
+        if let Some(val) = obj.get(key) {
+            if let Some(s) = val.as_str().filter(|s| !s.trim().is_empty()) {
+                return Some(s);
+            }
+            if let Some(msg) = val
+                .as_object()
+                .and_then(|o| o.get("message").or_else(|| o.get("text")))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(msg);
+            }
+        }
+    }
+    None
+}
+
 /// Internal write helper with a seam before final replacement so tests can exercise
 /// concurrent-modification detection deterministically.
 pub(crate) fn write_config_atomically_with_hook<F>(
@@ -1025,13 +1225,15 @@ where
         return Ok(false);
     }
 
-    if let Some(parent) = path.parent() {
+    let target = resolve_write_target(path)?;
+
+    if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create directory {}", parent.display()))?;
     }
 
     if let (Some(orig), Some(ext)) = (existing, backup_ext) {
-        let backup = path.with_extension(ext);
+        let backup = target.with_extension(ext);
         if !backup.exists() {
             let (tmp_bak, mut bak_file) = create_unique_temp_file(&backup)?;
             let bak_res = (|| -> Result<()> {
@@ -1043,14 +1245,14 @@ where
                 Ok(())
             })();
             if let Err(e) = bak_res {
-                let _ = fs::remove_file(&tmp_bak);
+                remove_temp_file_force(&tmp_bak);
                 return Err(e)
                     .with_context(|| format!("Failed to write backup {}", backup.display()));
             }
         }
     }
 
-    let (tmp_path, mut tmp_file) = create_unique_temp_file(path)?;
+    let (tmp_path, mut tmp_file) = create_unique_temp_file(&target)?;
     let write_res = (|| -> Result<()> {
         tmp_file.write_all(new_bytes)?;
         tmp_file.sync_all()?;
@@ -1059,14 +1261,14 @@ where
             fs::set_permissions(&tmp_path, orig.perms.clone())?;
         }
         before_replace()?;
-        ensure_no_concurrent_edit(path, existing)?;
-        fs::rename(&tmp_path, path)
-            .with_context(|| format!("Failed to replace {}", path.display()))?;
+        ensure_no_concurrent_edit(&target, existing)?;
+        fs::rename(&tmp_path, &target)
+            .with_context(|| format!("Failed to replace {}", target.display()))?;
         Ok(())
     })();
 
     if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+        remove_temp_file_force(&tmp_path);
         return Err(e);
     }
     Ok(true)
@@ -1077,6 +1279,44 @@ fn is_exact_command_obj(item: &Value, cmd: &str) -> bool {
         .and_then(|obj| obj.get("command"))
         .and_then(|v| v.as_str())
         == Some(cmd)
+}
+
+fn item_command_matches(item: &Value, predicate: &impl Fn(&str) -> bool) -> bool {
+    item.as_object()
+        .and_then(|obj| obj.get("command"))
+        .and_then(|v| v.as_str())
+        .is_some_and(predicate)
+}
+
+fn remove_matching_commands(arr: &mut Vec<Value>, predicate: impl Fn(&str) -> bool) -> bool {
+    let mut changed = false;
+    let mut next_arr = Vec::with_capacity(arr.len());
+    for mut entry in arr.drain(..) {
+        if item_command_matches(&entry, &predicate) {
+            changed = true;
+            continue;
+        }
+        let mut drop_entry = false;
+        if let Some(inner) = entry
+            .as_object_mut()
+            .and_then(|obj| obj.get_mut("hooks"))
+            .and_then(|v| v.as_array_mut())
+        {
+            let before = inner.len();
+            inner.retain(|h| !item_command_matches(h, &predicate));
+            if inner.len() != before {
+                changed = true;
+                if inner.is_empty() {
+                    drop_entry = true;
+                }
+            }
+        }
+        if !drop_entry {
+            next_arr.push(entry);
+        }
+    }
+    *arr = next_arr;
+    changed
 }
 
 fn event_array_has_command(arr: &[Value], cmd: &str) -> bool {
@@ -1092,7 +1332,7 @@ fn event_array_has_command(arr: &[Value], cmd: &str) -> bool {
     })
 }
 
-fn is_json_hook_installed(path: &Path, events: &[(&str, &str)]) -> bool {
+fn is_json_hook_installed(path: &Path, events: &[JsonHookSpec]) -> bool {
     let Ok(raw) = fs::read_to_string(path) else {
         return false;
     };
@@ -1103,11 +1343,11 @@ fn is_json_hook_installed(path: &Path, events: &[(&str, &str)]) -> bool {
     else {
         return false;
     };
-    events.iter().any(|&(event_name, cmd)| {
+    events.iter().all(|spec| {
         hooks
-            .get(event_name)
+            .get(spec.event)
             .and_then(|v| v.as_array())
-            .is_some_and(|arr| event_array_has_command(arr, cmd))
+            .is_some_and(|arr| event_array_has_command(arr, spec.cmd))
     })
 }
 
@@ -1132,7 +1372,7 @@ fn parse_json_root(path: &Path, existing: Option<&ExistingFile>) -> Result<Value
     }
 }
 
-fn install_json_hooks(path: &Path, events: &[(&str, &str)]) -> Result<(PathBuf, bool)> {
+fn install_json_hooks(path: &Path, events: &[JsonHookSpec]) -> Result<(PathBuf, bool)> {
     let existing = read_existing_file(path)?;
     let mut root = parse_json_root(path, existing.as_ref())?;
 
@@ -1149,20 +1389,26 @@ fn install_json_hooks(path: &Path, events: &[(&str, &str)]) -> Result<(PathBuf, 
     })?;
 
     let mut changed = false;
-    for &(event_name, cmd) in events {
-        let ev_val = hooks_obj.entry(event_name).or_insert_with(|| json!([]));
+    for spec in events {
+        let ev_val = hooks_obj.entry(spec.event).or_insert_with(|| json!([]));
         let arr = ev_val.as_array_mut().ok_or_else(|| {
             anyhow!(
-                "Unexpected JSON shape in {}: \"hooks.{event_name}\" must be an array",
-                path.display()
+                "Unexpected JSON shape in {}: \"hooks.{}\" must be an array",
+                path.display(),
+                spec.event
             )
         })?;
-        if !event_array_has_command(arr, cmd) {
+        // Remove legacy poke commands before inserting the current command so upgrades
+        // never produce duplicate hooks firing twice per event while keeping sibling hooks.
+        if remove_matching_commands(arr, |c| spec.legacy_cmds.contains(&c)) {
+            changed = true;
+        }
+        if !event_array_has_command(arr, spec.cmd) {
             arr.push(json!({
                 "hooks": [
                     {
                         "type": "command",
-                        "command": cmd
+                        "command": spec.cmd
                     }
                 ]
             }));
@@ -1189,7 +1435,7 @@ fn install_json_hooks(path: &Path, events: &[(&str, &str)]) -> Result<(PathBuf, 
     Ok((path.to_path_buf(), wrote))
 }
 
-fn uninstall_json_hooks(path: &Path, events: &[(&str, &str)]) -> Result<()> {
+fn uninstall_json_hooks(path: &Path, events: &[JsonHookSpec]) -> Result<()> {
     let Some(existing) = read_existing_file(path)? else {
         return Ok(());
     };
@@ -1206,43 +1452,21 @@ fn uninstall_json_hooks(path: &Path, events: &[(&str, &str)]) -> Result<()> {
     })?;
 
     let mut changed = false;
-    for &(event_name, cmd) in events {
-        let Some(ev_val) = hooks_obj.get_mut(event_name) else {
+    for spec in events {
+        let Some(ev_val) = hooks_obj.get_mut(spec.event) else {
             continue;
         };
         let arr = ev_val.as_array_mut().ok_or_else(|| {
             anyhow!(
-                "Unexpected JSON shape in {}: \"hooks.{event_name}\" must be an array",
-                path.display()
+                "Unexpected JSON shape in {}: \"hooks.{}\" must be an array",
+                path.display(),
+                spec.event
             )
         })?;
 
-        let mut next_arr = Vec::with_capacity(arr.len());
-        for mut entry in arr.drain(..) {
-            if is_exact_command_obj(&entry, cmd) {
-                changed = true;
-                continue;
-            }
-            let mut drop_entry = false;
-            if let Some(inner) = entry
-                .as_object_mut()
-                .and_then(|obj| obj.get_mut("hooks"))
-                .and_then(|v| v.as_array_mut())
-            {
-                let before = inner.len();
-                inner.retain(|h| !is_exact_command_obj(h, cmd));
-                if inner.len() != before {
-                    changed = true;
-                    if inner.is_empty() {
-                        drop_entry = true;
-                    }
-                }
-            }
-            if !drop_entry {
-                next_arr.push(entry);
-            }
+        if remove_matching_commands(arr, |c| c == spec.cmd || spec.legacy_cmds.contains(&c)) {
+            changed = true;
         }
-        *arr = next_arr;
     }
 
     if !changed {
@@ -1277,8 +1501,9 @@ fn is_owned_codex_notify(item: &Item) -> bool {
     item.as_value()
         .and_then(|v| v.as_array())
         .is_some_and(|arr| {
-            array_matches_cmd(arr, CODEX_NOTIFY_CMD)
-                || array_matches_cmd(arr, CODEX_NOTIFY_CMD_LEGACY)
+            array_matches_cmd(arr, CODEX_NOTIFY_CMD_UNIX)
+                || array_matches_cmd(arr, CODEX_NOTIFY_CMD_WINDOWS)
+                || array_matches_cmd(arr, CODEX_NOTIFY_CMD_LEGACY_6)
         })
 }
 
@@ -1491,4 +1716,368 @@ fn normalize_trailing_newline(mut s: String) -> String {
         s.push('\n');
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signals::task_context::TaskPhase;
+    use tempfile::TempDir;
+
+    #[test]
+    fn h20_symlink_and_dangling_symlink_preserved_readonly_tmp_cleaned_and_dangling_uninstall() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+
+        // Read-only temp file error cleanup: ensure no `.poke.tmp.*` leaks even when orig is readonly
+        let ro_dir = home.join("ro_case");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let ro_file = ro_dir.join("settings.json");
+        fs::write(&ro_file, b"{\"v\":1}").unwrap();
+        let mut ro_perms = fs::metadata(&ro_file).unwrap().permissions();
+        ro_perms.set_readonly(true);
+        let existing = ExistingFile {
+            bytes: b"{\"v\":1}".to_vec(),
+            perms: ro_perms,
+        };
+        let err = write_config_atomically_with_hook(
+            &ro_file,
+            Some(&existing),
+            b"{\"v\":2}",
+            None,
+            || bail!("injected failure after readonly perms applied"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected failure"));
+        let leftovers: Vec<_> = fs::read_dir(&ro_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".poke.tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "read-only temp file must be cleaned up on error"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // 1. Existing symlink preserved (dotfile manager Stow/Chezmoi/Nix)
+            let dotfiles = home.join("dotfiles");
+            fs::create_dir_all(&dotfiles).unwrap();
+            let real_claude = dotfiles.join("claude_settings.json");
+            fs::write(&real_claude, r#"{"theme":"dark"}"#).unwrap();
+
+            let claude_dir = home.join(".claude");
+            fs::create_dir_all(&claude_dir).unwrap();
+            let claude_link = claude_dir.join("settings.json");
+            symlink(&real_claude, &claude_link).unwrap();
+
+            install_hooks_in(home, Some("claude")).unwrap();
+            assert!(
+                fs::symlink_metadata(&claude_link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "symlink must stay intact after hook install"
+            );
+            assert!(
+                fs::read_to_string(&real_claude)
+                    .unwrap()
+                    .contains("poke hook-emit --provider claude --event stop")
+            );
+
+            // 2. Dangling relative symlink preserved and target created cleanly
+            let gemini_dir = home.join(".gemini");
+            fs::create_dir_all(&gemini_dir).unwrap();
+            let gemini_link = gemini_dir.join("settings.json");
+            symlink(Path::new("../dotfiles/new_gemini.json"), &gemini_link).unwrap();
+            assert!(!gemini_link.exists());
+
+            install_hooks_in(home, Some("gemini")).unwrap();
+            assert!(
+                fs::symlink_metadata(&gemini_link)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "dangling symlink must stay a symlink after hook install"
+            );
+            assert!(dotfiles.join("new_gemini.json").is_file());
+            assert!(is_hook_installed_in(home, "gemini"));
+
+            // 3. Uninstall removes dangling symlinks in agy plugin, skill files, and gemini command
+            let agy_dir = agy_plugin_dir_in(home);
+            fs::create_dir_all(agy_dir.join("skills").join("pokecompanion")).unwrap();
+            symlink(Path::new("/nonexistent/missing_plugin"), agy_dir.join("plugin.json")).unwrap();
+            symlink(Path::new("/nonexistent/missing_hooks"), agy_dir.join("hooks.json")).unwrap();
+            symlink(
+                Path::new("/nonexistent/missing_skill"),
+                agy_dir.join("skills").join("pokecompanion").join("SKILL.md"),
+            )
+            .unwrap();
+            let claude_skill = skill_path_in(home, "claude").unwrap();
+            fs::create_dir_all(claude_skill.parent().unwrap()).unwrap();
+            let _ = fs::remove_file(&claude_skill);
+            symlink(Path::new("/nonexistent/missing_skill"), &claude_skill).unwrap();
+
+            let gem_cmd = gemini_command_path_in(home);
+            fs::create_dir_all(gem_cmd.parent().unwrap()).unwrap();
+            let _ = fs::remove_file(&gem_cmd);
+            symlink(Path::new("/nonexistent/missing_cmd"), &gem_cmd).unwrap();
+
+            uninstall_hooks_in(home, Some("agy")).unwrap();
+            uninstall_hooks_in(home, Some("claude")).unwrap();
+            uninstall_hooks_in(home, Some("gemini")).unwrap();
+
+            assert!(agy_dir.join("plugin.json").symlink_metadata().is_err());
+            assert!(agy_dir.join("hooks.json").symlink_metadata().is_err());
+            assert!(claude_skill.symlink_metadata().is_err());
+            assert!(gem_cmd.symlink_metadata().is_err());
+        }
+    }
+
+    #[test]
+    fn h21_json_hooks_require_all_events_and_codex_reports_legacy_installed() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+
+        // Partial Claude settings.json with only Stop (missing SessionStart & PostToolUse)
+        let claude_path = home.join(".claude").join("settings.json");
+        fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+        let partial = json!({
+            "hooks": {
+                "Stop": [{
+                    "hooks": [{
+                        "type": "command",
+                        "command": CLAUDE_HOOK_EVENTS[1].cmd
+                    }]
+                }]
+            }
+        });
+        fs::write(&claude_path, serde_json::to_string_pretty(&partial).unwrap()).unwrap();
+        assert!(
+            !is_hook_installed_in(home, "claude"),
+            "is_json_hook_installed must require ALL hook events, not just .any()"
+        );
+
+        install_hooks_in(home, Some("claude")).unwrap();
+        assert!(is_hook_installed_in(home, "claude"));
+
+        // Legacy 6-arg Codex notify -> LegacyInstalled (not Installed!)
+        let codex_path = home.join(".codex").join("config.toml");
+        fs::create_dir_all(codex_path.parent().unwrap()).unwrap();
+        fs::write(
+            &codex_path,
+            "notify = [\"poke\", \"hook-emit\", \"--provider\", \"codex\", \"--event\", \"turn\"] # poke-cli-wrapper hook\n",
+        )
+        .unwrap();
+        assert_eq!(codex_hook_state_in(home), CodexHookState::LegacyInstalled);
+        assert!(!is_hook_installed_in(home, "codex"));
+
+        // On Unix, legacy 7-arg bare Codex notify is also LegacyInstalled
+        #[cfg(unix)]
+        {
+            fs::write(
+                &codex_path,
+                "notify = [\"poke\", \"hook-emit\", \"--provider\", \"codex\", \"--event\", \"turn\", \"--auto-launch\"]\n",
+            )
+            .unwrap();
+            assert_eq!(codex_hook_state_in(home), CodexHookState::LegacyInstalled);
+            assert!(!is_hook_installed_in(home, "codex"));
+        }
+
+        // Installing upgrades cleanly to expected_codex_notify_cmd()
+        install_hooks_in(home, Some("codex")).unwrap();
+        assert_eq!(codex_hook_state_in(home), CodexHookState::Installed);
+        assert!(is_hook_installed_in(home, "codex"));
+        let parsed: toml::Value =
+            toml::from_str(&fs::read_to_string(&codex_path).unwrap()).unwrap();
+        let actual: Vec<&str> = parsed["notify"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(actual, expected_codex_notify_cmd());
+    }
+
+    #[test]
+    fn h22_resolve_hook_emit_detects_snag_for_claude_snake_case_and_gemini_camel_case() {
+        let cases = [
+            (
+                "claude",
+                r#"{"tool_name":"Bash","tool_response":{"is_error":true,"stderr":"test result: FAILED"}}"#,
+                Some("tests failed"),
+            ),
+            (
+                "claude",
+                r#"{"tool_name":"Bash","tool_response":{"exit_code":1,"content":"clippy warning treated as error"}}"#,
+                Some("lint error"),
+            ),
+            ("claude", r#"{"is_error":true}"#, Some("command failed")),
+            (
+                "gemini",
+                r#"{"toolName":"run_shell","toolResponse":{"isError":true,"error":"error[E0308]: mismatched types"}}"#,
+                Some("build error"),
+            ),
+            (
+                "gemini",
+                r#"{"toolName":"run_shell","toolResponse":{"exitCode":2,"stderr":"test result: FAILED"}}"#,
+                Some("tests failed"),
+            ),
+            (
+                "gemini",
+                r#"{"toolName":"git","status":"error","error":{"message":"fatal: merge conflict in main.rs"}}"#,
+                Some("git error"),
+            ),
+            (
+                "gemini",
+                r#"{"toolName":"edit","error":"syntaxerror near line 4"}"#,
+                Some("build error"),
+            ),
+        ];
+
+        for (provider, stdin_json, expected_snag) in cases {
+            let ev = resolve_hook_emit_with_context(
+                provider,
+                "tool",
+                None,
+                None,
+                Some(stdin_json),
+                None,
+                None,
+            )
+            .expect("hook event");
+            let upd = ev.task_update.expect("task update");
+            assert_eq!(
+                upd.phase,
+                TaskPhase::HitSnag,
+                "expected HitSnag for {provider}: {stdin_json}"
+            );
+            assert!(upd.snag.is_some());
+            if let Some(exp) = expected_snag {
+                assert_eq!(upd.snag.as_deref(), Some(exp));
+            }
+        }
+
+        // Healthy responses must remain TaskPhase::Doing (no false HitSnag on null/empty error or exitCode 0)
+        let ok_ev = resolve_hook_emit_with_context(
+            "gemini",
+            "tool",
+            None,
+            None,
+            Some(r#"{"toolName":"read_file","toolResponse":{"exitCode":0,"isError":false},"status":"ok","error":null}"#),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok_ev.task_update.unwrap().phase, TaskPhase::Doing);
+    }
+
+    #[test]
+    fn h26_hooks_include_macos_app_path_windows_fallback_and_upgrade_without_duplicates() {
+        assert!(
+            AGY_HOOKS_JSON_UNIX.contains(
+                "/Applications/PokeCompanion.app/Contents/MacOS:$HOME/Applications/PokeCompanion.app/Contents/MacOS"
+            )
+        );
+        assert!(AGY_HOOKS_JSON_WINDOWS.contains("2>nul || echo {}"));
+
+        #[cfg(unix)]
+        {
+            // Verify Unix Codex notify command shape and clean exit 0 when `poke` is absent
+            let cmd = expected_codex_notify_cmd();
+            assert_eq!(cmd[0], "/bin/sh");
+            assert_eq!(cmd[1], "-c");
+            assert!(cmd[2].contains("/Applications/PokeCompanion.app/Contents/MacOS"));
+            assert!(cmd[2].contains("command -v poke"));
+            assert!(cmd[2].contains("\"$@\""));
+            let missing_bin_script = cmd[2].replace("poke", "poke_definitely_missing_binary_xyz");
+            let out = std::process::Command::new(cmd[0])
+                .args(["-c", &missing_bin_script, cmd[3]])
+                .arg(r#"{"type":"agent-turn-complete"}"#)
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", "/nonexistent-home-for-test")
+                .output()
+                .expect("run /bin/sh codex notify wrapper");
+            assert!(
+                out.status.success(),
+                "Unix Codex notify wrapper must exit 0 when poke is missing"
+            );
+
+            // Upgrading legacy bare Claude hooks replaces them without duplicates & keeps siblings
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path();
+            let claude_path = home.join(".claude").join("settings.json");
+            fs::create_dir_all(claude_path.parent().unwrap()).unwrap();
+            let legacy = json!({
+                "hooks": {
+                    "SessionStart": [{
+                        "hooks": [{ "type": "command", "command": CLAUDE_SESSION_START_BARE }]
+                    }],
+                    "Stop": [{
+                        "hooks": [{ "type": "command", "command": CLAUDE_STOP_BARE }]
+                    }],
+                    "PostToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [
+                            { "type": "command", "command": "third-party-auditor" },
+                            { "type": "command", "command": CLAUDE_TOOL_BARE }
+                        ]
+                    }]
+                }
+            });
+            fs::write(&claude_path, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+            assert!(!is_hook_installed_in(home, "claude"));
+
+            install_hooks_in(home, Some("claude")).unwrap();
+            assert!(is_hook_installed_in(home, "claude"));
+
+            let upgraded = fs::read_to_string(&claude_path).unwrap();
+            assert_eq!(upgraded.matches(CLAUDE_SESSION_START_BARE).count(), 1);
+            assert_eq!(upgraded.matches(CLAUDE_STOP_BARE).count(), 1);
+            assert_eq!(upgraded.matches(CLAUDE_TOOL_BARE).count(), 1);
+            assert!(upgraded.contains("third-party-auditor"));
+            assert!(upgraded.contains("/Applications/PokeCompanion.app/Contents/MacOS"));
+        }
+    }
+
+    #[test]
+    fn m24_hook_detail_is_redacted_before_building_summary() {
+        let ev = resolve_hook_emit_with_context(
+            "claude",
+            "stop",
+            Some("curl -H 'Authorization: Bearer tok_secret_999' https://bob:hunter2@api.example.com?api_key=abc123"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!ev.summary.contains("tok_secret_999"));
+        assert!(!ev.summary.contains("hunter2"));
+        assert!(!ev.summary.contains("abc123"));
+        assert!(ev.summary.contains("[redacted]"));
+    }
+
+    #[test]
+    fn m31_agy_hook_installed_requires_both_plugin_json_and_hooks_json() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path();
+        let plugin_dir = agy_plugin_dir_in(home);
+        fs::create_dir_all(&plugin_dir).unwrap();
+
+        // Only hooks.json -> false
+        fs::write(plugin_dir.join("hooks.json"), AGY_HOOKS_JSON_UNIX).unwrap();
+        assert!(!is_hook_installed_in(home, "agy"));
+
+        // Both plugin.json and hooks.json -> true
+        fs::write(plugin_dir.join("plugin.json"), AGY_PLUGIN_JSON).unwrap();
+        assert!(is_hook_installed_in(home, "agy"));
+
+        // Remove hooks.json (only plugin.json) -> false
+        fs::remove_file(plugin_dir.join("hooks.json")).unwrap();
+        assert!(!is_hook_installed_in(home, "agy"));
+    }
 }

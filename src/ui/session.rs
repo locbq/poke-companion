@@ -26,14 +26,17 @@ use crate::ui::box_view::{BoxAction, BoxViewState};
 use crate::ui::dex_view::DexViewState;
 use crate::ui::hud::{HudRenderState, render_bar, render_sidebar};
 use crate::ui::mart_view::MartViewState;
-use crate::ui::{GB_GOLD, MUTED, SOFT_WHITE, TerminalGuard, centered_rect};
+use crate::ui::{
+    GB_GOLD, MUTED, SOFT_WHITE, TerminalGuard, centered_rect, install_terminal_panic_hook_once,
+    set_raw_mode_active,
+};
 use anyhow::{Result, anyhow};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 #[cfg(unix)]
@@ -56,14 +59,45 @@ struct RawModeGuard;
 
 impl RawModeGuard {
     fn enter() -> Result<Self> {
+        install_terminal_panic_hook_once();
         enable_raw_mode()?;
+        set_raw_mode_active(true);
         Ok(Self)
     }
 }
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
+        set_raw_mode_active(false);
         let _ = disable_raw_mode();
+    }
+}
+
+/// RAII guard that guarantees background watcher threads (`git_watcher`, `log_watcher`,
+/// `poke-signal-bridge`) receive their stop signal even on early `?` returns or panics.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// RAII guard ensuring `PassthroughControlQueue::close()` always runs (including on unwind)
+/// so `poke-stdin-reader` exits promptly instead of leaking.
+struct CloseControlOnDrop(PassthroughControlQueue);
+
+impl Drop for CloseControlOnDrop {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+fn notify_detector_user_bytes(detector: &mut PtyTurnDetector, bytes: &[u8], is_enter: bool) {
+    if bytes.contains(&0x03) {
+        detector.on_user_cancel();
+    } else {
+        detector.on_user_key(is_enter);
     }
 }
 
@@ -617,7 +651,7 @@ where
                         .push(enqueued_at.elapsed().as_micros() as u64);
                     let is_enter = bytes.contains(&b'\r') || bytes.contains(&b'\n');
                     let _ = pty_ref.write_bytes(&bytes);
-                    det.on_user_key(is_enter);
+                    notify_detector_user_bytes(det, &bytes, is_enter);
                 }
                 PassthroughControl::Resize { rows, cols } => {
                     st.input_latencies_us
@@ -882,6 +916,7 @@ pub fn run_floating_pet_session(
 
     let notifier = PassthroughNotifier::new();
     let control = PassthroughControlQueue::new(notifier.clone());
+    let _close_control_guard = CloseControlOnDrop(control.clone());
 
     // Stdin reader pushes directly onto the priority control queue (never blocked behind PTY output).
     // On Unix, poll(2) with a 100 ms timeout lets the thread exit promptly when the session ends
@@ -917,6 +952,7 @@ pub fn run_floating_pet_session(
     let (sig_tx, sig_rx) = mpsc::channel::<SignalEvent>();
     let (task_tx, task_rx) = mpsc::channel::<TaskUpdate>();
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let _stop_guard = StopOnDrop(stop_flag.clone());
     spawn_git_watcher(
         cwd,
         provider.to_string(),
@@ -1110,6 +1146,28 @@ fn sync_modal_with_snapshot(
     }
 }
 
+fn handle_modal_paste(modal: &mut SessionModal, text: &str) -> bool {
+    match modal {
+        SessionModal::Box(st) => {
+            if st.renaming {
+                st.handle_paste(text);
+                true
+            } else {
+                false
+            }
+        }
+        SessionModal::Dex(st) => {
+            if st.searching {
+                st.handle_paste(text);
+                true
+            } else {
+                false
+            }
+        }
+        SessionModal::Mart(_) | SessionModal::BallPicker | SessionModal::None => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn advance_evolution_commit(
     evolution_anim: &mut Option<EvolutionAnimation>,
@@ -1209,6 +1267,7 @@ pub fn run_wrapped_session(
     let (sig_tx, sig_rx) = mpsc::channel::<SignalEvent>();
     let (task_tx, task_rx) = mpsc::channel::<TaskUpdate>();
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let _stop_guard = StopOnDrop(stop_flag.clone());
     spawn_git_watcher(
         cwd.clone(),
         provider.to_string(),
@@ -1463,6 +1522,7 @@ pub fn run_wrapped_session(
                             )),
                         ])
                         .alignment(Alignment::Center)
+                        .wrap(Wrap { trim: true })
                         .block(
                             Block::default()
                                 .borders(Borders::ALL)
@@ -1503,7 +1563,11 @@ pub fn run_wrapped_session(
                     dirty = true;
                 }
                 Event::Paste(text) => {
-                    if !hud_focused {
+                    if !matches!(modal, SessionModal::None) {
+                        if handle_modal_paste(&mut modal, &text) {
+                            dirty = true;
+                        }
+                    } else if !hud_focused {
                         let encoded = encode_paste(&text, emu.screen().bracketed_paste());
                         let _ = pty.write_bytes(&encoded);
                         detector.on_user_key(false);
@@ -1511,7 +1575,7 @@ pub fn run_wrapped_session(
                     }
                 }
                 Event::Key(key) => {
-                    if key.kind != KeyEventKind::Press {
+                    if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
                         continue;
                     }
 
@@ -1725,7 +1789,9 @@ pub fn run_wrapped_session(
                                             evo, from_name, to_name,
                                         ));
                                     } else if ready.len() > 1 {
-                                        modal = SessionModal::Box(BoxViewState::default());
+                                        modal = SessionModal::Box(
+                                            BoxViewState::for_active_partner(&snapshot),
+                                        );
                                     } else {
                                         set_toast(
                                             &mut toast,
@@ -1737,7 +1803,8 @@ pub fn run_wrapped_session(
                                 }
                             }
                             KeyCode::Char('b') => {
-                                modal = SessionModal::Box(BoxViewState::default());
+                                modal =
+                                    SessionModal::Box(BoxViewState::for_active_partner(&snapshot));
                             }
                             KeyCode::Char('d') => {
                                 modal = SessionModal::Dex(DexViewState::default());
@@ -1801,7 +1868,7 @@ pub fn run_wrapped_session(
                     let bytes = encode_key_event(key, emu.screen().application_cursor());
                     if !bytes.is_empty() {
                         let _ = pty.write_bytes(&bytes);
-                        detector.on_user_key(is_enter);
+                        notify_detector_user_bytes(&mut detector, &bytes, is_enter);
                     }
                 }
                 _ => {}
@@ -2453,5 +2520,66 @@ mod tests {
         let mut box_modal = SessionModal::Box(BoxViewState::default());
         assert!(!sync_modal_with_snapshot(&mut box_modal, &stale_snap));
         assert!(matches!(box_modal, SessionModal::Box(_)));
+    }
+
+    #[test]
+    fn c10_stop_on_drop_sets_watcher_flag_on_early_exit_and_unwind() {
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = StopOnDrop(stop.clone());
+            assert!(!stop.load(Ordering::Acquire));
+        }
+        assert!(stop.load(Ordering::Acquire));
+
+        // Also verify StopOnDrop triggers during stack unwind.
+        let stop_panic = Arc::new(AtomicBool::new(false));
+        let stop_clone = stop_panic.clone();
+        let res = std::panic::catch_unwind(move || {
+            let _guard = StopOnDrop(stop_clone);
+            panic!("simulated early failure");
+        });
+        assert!(res.is_err());
+        assert!(stop_panic.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn m6_handle_modal_paste_routes_to_box_rename_and_dex_search() {
+        let mut box_modal = SessionModal::Box(BoxViewState {
+            renaming: true,
+            ..Default::default()
+        });
+        assert!(handle_modal_paste(&mut box_modal, "Sparky\r\n"));
+        if let SessionModal::Box(st) = box_modal {
+            assert_eq!(st.rename_buf, "Sparky");
+        } else {
+            panic!("expected Box modal");
+        }
+
+        let mut dex_modal = SessionModal::Dex(DexViewState {
+            searching: true,
+            ..Default::default()
+        });
+        assert!(handle_modal_paste(&mut dex_modal, "pika\tchu"));
+        if let SessionModal::Dex(st) = dex_modal {
+            assert_eq!(st.query, "pikachu");
+        } else {
+            panic!("expected Dex modal");
+        }
+
+        let mut idle_dex = SessionModal::Dex(DexViewState::default());
+        assert!(!handle_modal_paste(&mut idle_dex, "ignored"));
+    }
+
+    #[test]
+    fn m28_ctrl_c_user_bytes_cancel_pty_detector_turn() {
+        let mut det = PtyTurnDetector::new("claude", 15);
+        notify_detector_user_bytes(&mut det, b"\r", true);
+        let output = vec![b'a'; 300];
+        let _ = det.on_pty_output(&output);
+        assert_eq!(det.mood(), CompanionMood::Thinking);
+
+        // Ctrl+C (0x03) cancels the pending response and returns mood to Idle.
+        notify_detector_user_bytes(&mut det, &[0x03], false);
+        assert_eq!(det.mood(), CompanionMood::Idle);
     }
 }

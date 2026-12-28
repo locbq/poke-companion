@@ -5,16 +5,14 @@ use crate::data::species::pretty_item_key;
 use crate::db::Store;
 use crate::db::models::TrainerSnapshot;
 use crate::game::GameEngine;
-use crate::game::evolution::{
-    PendingEvolution, available_item_evolutions, check_level_evolution,
-};
+use crate::game::evolution::{PendingEvolution, all_ready_evolutions};
 use crate::game::exp_progress_in_level;
 use crate::ui::{
     EXP_CYAN, GB_GOLD, HP_GREEN, MUTED, POKE_RED, SHINY_GOLD, SOFT_WHITE, TerminalGuard,
     exp_bar_line, hearts_span, type_spans,
 };
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -38,12 +36,50 @@ pub struct BoxViewState {
     pub selected: usize,
     pub renaming: bool,
     pub rename_buf: String,
-    pub evo_picker: Option<Vec<(u16, String, String)>>,
+    pub evo_picker: Option<Vec<PendingEvolution>>,
     pub evo_selected: usize,
     pub message: Option<String>,
 }
 
+fn format_evolution_option(evo: &PendingEvolution, pokedex: &Pokedex) -> String {
+    let target = pokedex
+        .get(evo.to_species_id)
+        .map(|s| s.name.as_str())
+        .unwrap_or("?");
+    match evo.consumed_item.as_deref() {
+        Some(item_key) => format!("{} -> {target}", pretty_item_key(item_key)),
+        None => format!("Level Up -> {target}"),
+    }
+}
+
+fn is_ctrl_c(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('c' | 'C'))
+}
+
 impl BoxViewState {
+    /// Creates a `BoxViewState` with the active partner pre-selected in `snap.box_pokemon`.
+    pub fn for_active_partner(snap: &TrainerSnapshot) -> Self {
+        let selected = snap
+            .active_partner
+            .as_ref()
+            .and_then(|active| snap.box_pokemon.iter().position(|m| m.id == active.id))
+            .unwrap_or(0);
+        Self {
+            selected,
+            ..Default::default()
+        }
+    }
+
+    /// Handles bracketed paste text into the nickname buffer when renaming.
+    pub fn handle_paste(&mut self, text: &str) {
+        if !self.renaming {
+            return;
+        }
+        let remaining = MAX_NICKNAME_CHARS.saturating_sub(self.rename_buf.chars().count());
+        self.rename_buf
+            .extend(text.chars().filter(|c| !c.is_control()).take(remaining));
+    }
     pub fn render(
         &mut self,
         frame: &mut Frame,
@@ -150,8 +186,7 @@ impl BoxViewState {
             let sp = pokedex.get(mon.species_id);
             let sp_name = sp.map(|s| s.name.as_str()).unwrap_or("Pokemon");
             let (into, span) = exp_progress_in_level(mon);
-            let level_evo = check_level_evolution(mon, pokedex);
-            let item_evos = available_item_evolutions(mon, pokedex, &snap.inventory);
+            let ready_evos = all_ready_evolutions(mon, pokedex, &snap.inventory);
 
             let mut detail_lines = vec![
                 Line::raw(""),
@@ -187,26 +222,19 @@ impl BoxViewState {
                 Line::raw(""),
             ];
 
-            if let Some(ref levo) = level_evo {
-                let target = pokedex
-                    .get(levo.to_species_id)
-                    .map(|s| s.name.as_str())
-                    .unwrap_or("?");
-                detail_lines.push(Line::from(Span::styled(
-                    format!("↑ Level Evo Ready [e]: -> {target}"),
-                    Style::default().fg(HP_GREEN).add_modifier(Modifier::BOLD),
-                )));
-            } else if !item_evos.is_empty() {
-                let choices: Vec<String> = item_evos
+            if !ready_evos.is_empty() {
+                let choices: Vec<String> = ready_evos
                     .iter()
-                    .map(|(r, key)| {
-                        let t = pokedex.get(r.to).map(|s| s.name.as_str()).unwrap_or("?");
-                        format!("{} -> {}", pretty_item_key(key), t)
-                    })
+                    .map(|evo| format_evolution_option(evo, pokedex))
                     .collect();
                 detail_lines.push(Line::from(Span::styled(
-                    format!("↑ Item Evo Ready [e]: {}", choices.join(" | ")),
+                    format!("↑ Evolution Ready [e]: {}", choices.join(" | ")),
                     Style::default().fg(HP_GREEN).add_modifier(Modifier::BOLD),
+                )));
+            } else if mon.everstone {
+                detail_lines.push(Line::from(Span::styled(
+                    "Evolution paused by Everstone ([v] to remove)",
+                    Style::default().fg(MUTED),
                 )));
             } else if let Some(sp) = sp {
                 if let Some(rule) = sp.evolutions.first() {
@@ -233,15 +261,18 @@ impl BoxViewState {
                     ),
                 ]));
             } else if let Some(ref picker) = self.evo_picker {
+                if !picker.is_empty() && self.evo_selected >= picker.len() {
+                    self.evo_selected = picker.len() - 1;
+                }
                 detail_lines.push(Line::raw(""));
                 detail_lines.push(Line::from(Span::styled(
                     "Choose Evolution (↑/↓ + Enter, Esc cancel):",
                     Style::default().fg(GB_GOLD),
                 )));
-                for (i, (_, target, item_key)) in picker.iter().enumerate() {
+                for (i, evo) in picker.iter().enumerate() {
                     let prefix = if i == self.evo_selected { "▶ " } else { "  " };
                     detail_lines.push(Line::from(Span::styled(
-                        format!("{prefix}{} -> {target}", pretty_item_key(item_key)),
+                        format!("{prefix}{}", format_evolution_option(evo, pokedex)),
                         Style::default().fg(if i == self.evo_selected { GB_GOLD } else { SOFT_WHITE }),
                     )));
                 }
@@ -277,6 +308,10 @@ impl BoxViewState {
         pokedex: &Pokedex,
         config: &AppConfig,
     ) -> Result<BoxAction> {
+        if is_ctrl_c(key) {
+            return Ok(BoxAction::Close);
+        }
+
         if self.renaming {
             match key.code {
                 KeyCode::Esc => {
@@ -294,7 +329,13 @@ impl BoxViewState {
                 KeyCode::Backspace => {
                     self.rename_buf.pop();
                 }
-                KeyCode::Char(c) if self.rename_buf.chars().count() < MAX_NICKNAME_CHARS => {
+                KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.rename_buf.clear();
+                }
+                KeyCode::Char(c)
+                    if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && self.rename_buf.chars().count() < MAX_NICKNAME_CHARS =>
+                {
                     self.rename_buf.push(c);
                 }
                 _ => {}
@@ -307,25 +348,16 @@ impl BoxViewState {
                 KeyCode::Esc => {
                     self.evo_picker = None;
                 }
-                KeyCode::Up => {
+                KeyCode::Up | KeyCode::Char('k') => {
                     self.evo_selected = self.evo_selected.saturating_sub(1);
                 }
-                KeyCode::Down => {
+                KeyCode::Down | KeyCode::Char('j') => {
                     if self.evo_selected + 1 < picker.len() {
                         self.evo_selected += 1;
                     }
                 }
                 KeyCode::Enter => {
-                    if let (Some(mon), Some((to_id, _, item_key))) = (
-                        snap.box_pokemon.get(self.selected),
-                        picker.get(self.evo_selected),
-                    ) {
-                        let pending = PendingEvolution {
-                            pokemon_id: mon.id,
-                            from_species_id: mon.species_id,
-                            to_species_id: *to_id,
-                            consumed_item: Some(item_key.clone()),
-                        };
+                    if let Some(pending) = picker.get(self.evo_selected).cloned() {
                         self.evo_picker = None;
                         return Ok(BoxAction::TriggerEvolution(pending));
                     }
@@ -386,34 +418,26 @@ impl BoxViewState {
             }
             KeyCode::Char('e') => {
                 if let Some(mon) = snap.box_pokemon.get(self.selected) {
-                    if let Some(level_evo) = check_level_evolution(mon, pokedex) {
-                        return Ok(BoxAction::TriggerEvolution(level_evo));
+                    if mon.everstone {
+                        self.message = Some(
+                            "Holding an Everstone — press [v] to remove it before evolving."
+                                .to_string(),
+                        );
+                        return Ok(BoxAction::None);
                     }
-                    let evos = available_item_evolutions(mon, pokedex, &snap.inventory);
+                    let evos = all_ready_evolutions(mon, pokedex, &snap.inventory);
                     if evos.is_empty() {
-                        self.message = Some("Not ready to evolve yet (needs level or Stone/Link Cable).".to_string());
+                        self.message = Some(
+                            "Not ready to evolve yet (needs level or Stone/Link Cable)."
+                                .to_string(),
+                        );
                     } else if evos.len() == 1 {
-                        let (rule, item_key) = &evos[0];
-                        let pending = PendingEvolution {
-                            pokemon_id: mon.id,
-                            from_species_id: mon.species_id,
-                            to_species_id: rule.to,
-                            consumed_item: Some(item_key.clone()),
-                        };
-                        return Ok(BoxAction::TriggerEvolution(pending));
+                        return Ok(BoxAction::TriggerEvolution(
+                            evos.into_iter().next().unwrap(),
+                        ));
                     } else {
-                        let options: Vec<(u16, String, String)> = evos
-                            .iter()
-                            .map(|(r, key)| {
-                                let t = pokedex
-                                    .get(r.to)
-                                    .map(|s| s.name.clone())
-                                    .unwrap_or_else(|| format!("#{}", r.to));
-                                (r.to, t, key.clone())
-                            })
-                            .collect();
                         self.evo_selected = 0;
-                        self.evo_picker = Some(options);
+                        self.evo_picker = Some(evos);
                     }
                 }
             }
@@ -450,8 +474,8 @@ pub fn run_standalone_box(
     config: &AppConfig,
 ) -> Result<()> {
     let mut guard = TerminalGuard::enter()?;
-    let mut state = BoxViewState::default();
     let mut snap = store.load_snapshot()?;
+    let mut state = BoxViewState::for_active_partner(&snap);
     let mut known_revision = snap.profile.revision;
     let mut last_rev_poll = Instant::now();
     let mut dirty = true;
@@ -472,7 +496,13 @@ pub fn run_standalone_box(
                 Event::Resize(_, _) => {
                     dirty = true;
                 }
-                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                Event::Paste(text) => {
+                    if state.renaming {
+                        state.handle_paste(&text);
+                        dirty = true;
+                    }
+                }
+                Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                     dirty = true;
                     match state.handle_key(key, store, &snap, pokedex, config)? {
                         BoxAction::Close => return Ok(()),
@@ -519,7 +549,10 @@ pub fn run_standalone_box(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::{KeyEventState, KeyModifiers};
+    use crate::game::exp_for_level;
+    use crossterm::event::KeyEventState;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
     use tempfile::TempDir;
 
     fn press(code: KeyCode) -> KeyEvent {
@@ -529,6 +562,296 @@ mod tests {
             kind: KeyEventKind::Press,
             state: KeyEventState::NONE,
         }
+    }
+
+    fn key_with(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        }
+    }
+
+    fn insert_mon(store: &mut Store, species_id: u16, level: u8, everstone: bool) -> i64 {
+        store
+            .transact(|tx| {
+                tx.execute(
+                    "INSERT INTO pokemon (species_id, nickname, level, exp, is_shiny, friendship, everstone, caught_at, caught_via)
+                     VALUES (?1, NULL, ?2, ?3, 0, 50, ?4, '2026-01-01T00:00:00Z', 'test')",
+                    rusqlite::params![
+                        species_id as i64,
+                        level as i64,
+                        exp_for_level(level) as i64,
+                        if everstone { 1 } else { 0 }
+                    ],
+                )?;
+                Ok(tx.last_insert_rowid())
+            })
+            .unwrap()
+    }
+
+    fn render_box_text(
+        state: &mut BoxViewState,
+        snap: &TrainerSnapshot,
+        dex: &Pokedex,
+    ) -> String {
+        let mut term = Terminal::new(TestBackend::new(110, 32)).unwrap();
+        term.draw(|f| state.render(f, f.area(), snap, dex, false))
+            .unwrap();
+        let buf = term.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn box_for_active_partner_selects_active_pokemon_index() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("save.db");
+        let mut store = Store::open(&db_path, "Red").unwrap();
+        let dex = Pokedex::load(&[1]).unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 1, None, 256).unwrap();
+        let second_id = insert_mon(&mut store, 4, 10, false);
+        let third_id = insert_mon(&mut store, 7, 10, false);
+        GameEngine::switch_partner(&mut store, third_id).unwrap();
+
+        let snap = store.load_snapshot().unwrap();
+        assert_eq!(BoxViewState::for_active_partner(&snap).selected, 2);
+
+        GameEngine::switch_partner(&mut store, second_id).unwrap();
+        let snap2 = store.load_snapshot().unwrap();
+        assert_eq!(BoxViewState::for_active_partner(&snap2).selected, 1);
+
+        // Falls back to 0 when no active partner exists
+        let mut empty_snap = snap2;
+        empty_snap.active_partner = None;
+        assert_eq!(BoxViewState::for_active_partner(&empty_snap).selected, 0);
+    }
+
+    #[test]
+    fn box_everstone_hides_level_and_item_evolutions_in_render_and_key() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("save.db");
+        let mut store = Store::open(&db_path, "Red").unwrap();
+        let dex = Pokedex::load(&[1, 2]).unwrap();
+        let cfg = AppConfig::default();
+        // Slowpoke at Lv 37 with Link Cable in bag, holding Everstone
+        insert_mon(&mut store, 79, 37, true);
+        store
+            .transact(|tx| crate::db::add_inventory(tx, "link_cable", 1))
+            .unwrap();
+
+        let snap = store.load_snapshot().unwrap();
+        let mut state = BoxViewState::default();
+
+        let rendered = render_box_text(&mut state, &snap, &dex);
+        assert!(
+            !rendered.contains("Evolution Ready"),
+            "Everstone must hide ready evolution indicator, got:\n{rendered}"
+        );
+        assert!(rendered.contains("Everstone"));
+
+        let action = state
+            .handle_key(press(KeyCode::Char('e')), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        assert!(matches!(action, BoxAction::None));
+        assert!(state.evo_picker.is_none());
+        assert!(
+            state
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("Everstone"))
+        );
+    }
+
+    #[test]
+    fn box_tyrogue_branched_level_evolutions_open_picker_and_trigger_selected() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("save.db");
+        let mut store = Store::open(&db_path, "Red").unwrap();
+        let dex = Pokedex::load(&[1, 2]).unwrap();
+        let cfg = AppConfig::default();
+        // Tyrogue (#236) at Lv 20 -> Hitmonlee (106), Hitmonchan (107), Hitmontop (237)
+        let tyrogue_id = insert_mon(&mut store, 236, 20, false);
+
+        let snap = store.load_snapshot().unwrap();
+        let mut state = BoxViewState::default();
+
+        let act = state
+            .handle_key(press(KeyCode::Char('e')), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        assert!(matches!(act, BoxAction::None));
+        let picker = state.evo_picker.as_ref().expect("picker should open for Tyrogue");
+        assert_eq!(picker.len(), 3);
+        let targets: Vec<u16> = picker.iter().map(|e| e.to_species_id).collect();
+        assert_eq!(targets, vec![106, 107, 237]);
+        assert!(picker.iter().all(|e| e.consumed_item.is_none()));
+
+        let rendered = render_box_text(&mut state, &snap, &dex);
+        assert!(rendered.contains("Hitmonlee"));
+        assert!(rendered.contains("Hitmonchan"));
+        assert!(rendered.contains("Hitmontop"));
+
+        // Move down twice to Hitmontop (#237) and confirm
+        state
+            .handle_key(press(KeyCode::Down), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        state
+            .handle_key(press(KeyCode::Down), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        let chosen = state
+            .handle_key(press(KeyCode::Enter), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        match chosen {
+            BoxAction::TriggerEvolution(p) => {
+                assert_eq!(p.pokemon_id, tyrogue_id);
+                assert_eq!(p.from_species_id, 236);
+                assert_eq!(p.to_species_id, 237);
+                assert_eq!(p.consumed_item, None);
+            }
+            other => panic!("expected TriggerEvolution for Hitmontop, got {other:?}"),
+        }
+        assert!(state.evo_picker.is_none());
+    }
+
+    #[test]
+    fn box_slowpoke_mixed_level_and_item_evolutions_open_picker() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("save.db");
+        let mut store = Store::open(&db_path, "Red").unwrap();
+        let dex = Pokedex::load(&[1, 2]).unwrap();
+        let cfg = AppConfig::default();
+        // Slowpoke (#79) at Lv 37 + Link Cable -> Slowbro (80, Level) AND Slowking (199, Link Cable)
+        insert_mon(&mut store, 79, 37, false);
+        store
+            .transact(|tx| crate::db::add_inventory(tx, "link_cable", 1))
+            .unwrap();
+
+        let snap = store.load_snapshot().unwrap();
+        let mut state = BoxViewState::default();
+
+        let act = state
+            .handle_key(press(KeyCode::Char('e')), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        assert!(matches!(act, BoxAction::None));
+        let picker = state
+            .evo_picker
+            .as_ref()
+            .expect("picker should show both Slowbro and Slowking");
+        assert_eq!(picker.len(), 2);
+        assert_eq!(picker[0].to_species_id, 80);
+        assert_eq!(picker[0].consumed_item, None);
+        assert_eq!(picker[1].to_species_id, 199);
+        assert_eq!(picker[1].consumed_item.as_deref(), Some("link_cable"));
+
+        // Choose Slowking (second option)
+        state
+            .handle_key(press(KeyCode::Down), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        let chosen = state
+            .handle_key(press(KeyCode::Enter), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        match chosen {
+            BoxAction::TriggerEvolution(p) => {
+                assert_eq!(p.from_species_id, 79);
+                assert_eq!(p.to_species_id, 199);
+                assert_eq!(p.consumed_item.as_deref(), Some("link_cable"));
+            }
+            other => panic!("expected Slowking TriggerEvolution, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn box_handle_paste_sanitizes_control_chars_and_caps_16_chars() {
+        let mut state = BoxViewState::default();
+        // Ignored when not renaming
+        state.handle_paste("Sparky");
+        assert!(state.rename_buf.is_empty());
+
+        state.renaming = true;
+        state.handle_paste("ピ\nカ\r\tチュウ★é漢字あいうえおệňEXTRA");
+        assert_eq!(state.rename_buf, "ピカチュウ★é漢字あいうえおệň");
+        assert_eq!(state.rename_buf.chars().count(), 16);
+    }
+
+    #[test]
+    fn box_ctrl_c_closes_and_ctrl_keys_do_not_insert_literals() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("save.db");
+        let mut store = Store::open(&db_path, "Red").unwrap();
+        let dex = Pokedex::load(&[1]).unwrap();
+        let cfg = AppConfig::default();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 256).unwrap();
+        let snap = store.load_snapshot().unwrap();
+        let mut state = BoxViewState::default();
+
+        // Ctrl+C outside rename mode closes Box
+        let act = state
+            .handle_key(
+                key_with(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut store,
+                &snap,
+                &dex,
+                &cfg,
+            )
+            .unwrap();
+        assert!(matches!(act, BoxAction::Close));
+
+        // Inside rename mode: Ctrl+W / Alt+x do not insert literals, Ctrl+U clears, Ctrl+C closes
+        state
+            .handle_key(press(KeyCode::Char('n')), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        state
+            .handle_key(press(KeyCode::Char('A')), &mut store, &snap, &dex, &cfg)
+            .unwrap();
+        state
+            .handle_key(
+                key_with(KeyCode::Char('w'), KeyModifiers::CONTROL),
+                &mut store,
+                &snap,
+                &dex,
+                &cfg,
+            )
+            .unwrap();
+        state
+            .handle_key(
+                key_with(KeyCode::Char('x'), KeyModifiers::ALT),
+                &mut store,
+                &snap,
+                &dex,
+                &cfg,
+            )
+            .unwrap();
+        assert_eq!(state.rename_buf, "A");
+
+        state
+            .handle_key(
+                key_with(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                &mut store,
+                &snap,
+                &dex,
+                &cfg,
+            )
+            .unwrap();
+        assert!(state.rename_buf.is_empty());
+
+        let act = state
+            .handle_key(
+                key_with(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut store,
+                &snap,
+                &dex,
+                &cfg,
+            )
+            .unwrap();
+        assert!(matches!(act, BoxAction::Close));
+        assert!(state.rename_buf.is_empty());
     }
 
     #[test]

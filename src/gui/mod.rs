@@ -42,7 +42,7 @@ use crate::signals::task_context::{
 };
 use crate::sprites::SpriteBank;
 use anyhow::Result;
-use eframe::egui::{self, Pos2, Rect};
+use eframe::egui::{self, Pos2, Rect, Vec2};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, RwLock};
@@ -141,6 +141,119 @@ pub const DB_POLL_VISIBLE_INTERVAL: Duration = Duration::from_millis(250);
 pub const DB_POLL_HIDDEN_INTERVAL: Duration = Duration::from_millis(500);
 pub const NAPPING_IDLE_SECS: u64 = 300;
 const CATCH_ANIM_SETTLE_DURATION: Duration = Duration::from_millis(1200);
+const HUB_FOCUS_MAX_ATTEMPTS: u8 = 15;
+const HUB_FOCUS_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Clamps the floating pet window top-left position so the full window remains visible inside
+/// `screen` (with a small margin, supporting negative-coordinate secondary monitors and compact
+/// 720p displays).
+pub fn clamp_pet_pos_to_screen(pos: Pos2, size: Vec2, screen: Rect) -> Pos2 {
+    let margin = 10.0;
+    let min_x = screen.left() + margin;
+    let max_x = (screen.right() - size.x - margin).max(min_x);
+    let min_y = screen.top() + margin;
+    let max_y = (screen.bottom() - size.y - margin).max(min_y);
+    let x = if pos.x.is_finite() {
+        pos.x.clamp(min_x, max_x)
+    } else {
+        max_x
+    };
+    let y = if pos.y.is_finite() {
+        pos.y.clamp(min_y, max_y)
+    } else {
+        max_y
+    };
+    Pos2::new(x, y)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PetMoveKind {
+    Unchanged,
+    ProgrammaticRoam,
+    UserDrag,
+}
+
+fn classify_pet_position_change(
+    cur_pos: Pos2,
+    last_observed_pos: Option<Pos2>,
+    expected_roam_pos: Option<Pos2>,
+) -> PetMoveKind {
+    if let Some(exp) = expected_roam_pos
+        && (cur_pos.x - exp.x).abs() <= 2.5
+        && (cur_pos.y - exp.y).abs() <= 2.5
+    {
+        return PetMoveKind::ProgrammaticRoam;
+    }
+    if last_observed_pos
+        .is_none_or(|p| (p.x - cur_pos.x).abs() > 1.5 || (p.y - cur_pos.y).abs() > 1.5)
+    {
+        PetMoveKind::UserDrag
+    } else {
+        PetMoveKind::Unchanged
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct HubFocusState {
+    pending: bool,
+    deadline: Option<Instant>,
+    attempts: u8,
+}
+
+impl HubFocusState {
+    fn request(&mut self, now: Instant) {
+        self.pending = true;
+        self.deadline = Some(now + HUB_FOCUS_TIMEOUT);
+        self.attempts = 0;
+    }
+
+    fn clear(&mut self) {
+        self.pending = false;
+        self.deadline = None;
+        self.attempts = 0;
+    }
+
+    fn sync_with_open(&mut self, hub_open: bool, now: Instant) {
+        if !hub_open {
+            self.clear();
+            return;
+        }
+        if self.pending
+            && (self.attempts >= HUB_FOCUS_MAX_ATTEMPTS
+                || self.deadline.is_some_and(|d| now >= d))
+        {
+            self.clear();
+        }
+    }
+
+    /// Completes one frame of bounded Hub focus delivery, returning `true` only if another
+    /// immediate frame should be scheduled to finish focusing the newly created Hub window.
+    fn complete_frame(
+        &mut self,
+        hub_open: bool,
+        hub_rendered_this_frame: bool,
+        overlay_focused: bool,
+        now: Instant,
+    ) -> bool {
+        if !hub_open {
+            self.clear();
+            return false;
+        }
+        if !self.pending {
+            return false;
+        }
+        if hub_rendered_this_frame && overlay_focused {
+            self.clear();
+            return false;
+        }
+        self.attempts = self.attempts.saturating_add(1);
+        if self.attempts >= HUB_FOCUS_MAX_ATTEMPTS || self.deadline.is_some_and(|d| now >= d) {
+            self.clear();
+            return false;
+        }
+        true
+    }
+}
 
 fn clear_expired_deadlines(
     now: Instant,
@@ -310,13 +423,18 @@ struct PokeGuiApp {
     // Floating Pet, Hover Card, Ceremony, and Hub state
     pet_visible: bool,
     pet_outer_rect: Rect,
+    initial_pos_clamped: bool,
     last_observed_pos: Option<Pos2>,
+    expected_roam_pos: Option<Pos2>,
+    pos_dirty_from_drag: bool,
     last_pos_changed_at: Instant,
     last_saved_pos: Option<Pos2>,
     roam_dir: f32,
     roam_last_tick: Instant,
 
     hover_active_until: Option<Instant>,
+    hover_last_rect: Option<(Pos2, Vec2)>,
+    speech_last_rect: Option<(Pos2, Vec2)>,
     context_menu: ContextMenuState,
     toast: Option<(String, Instant, SpeechTone)>,
     hearts: Vec<HeartParticle>,
@@ -324,7 +442,7 @@ struct PokeGuiApp {
     ceremony: Option<EvolutionCeremony>,
 
     hub_open: bool,
-    hub_just_opened: bool,
+    hub_focus: HubFocusState,
     hub: HubState,
     startup_enabled: bool,
     overlay_sync: OverlaySync,
@@ -342,6 +460,7 @@ impl PokeGuiApp {
         sprites: SpriteBank,
         store: Store,
         snapshot: TrainerSnapshot,
+        init_pos: Pos2,
         instance_guard: GuiInstanceGuard,
         wakeup: WakeupCallback,
     ) -> Self {
@@ -361,9 +480,6 @@ impl PokeGuiApp {
         );
         let tray = AppTray::init(Some(wakeup.clone()));
         let init_sz = pet_window_size(&config.hud.pet_size);
-        let init_pos = pet::load_pet_pos(&paths)
-            .map(|p| Pos2::new(p.x, p.y))
-            .unwrap_or(Pos2::new(1080.0, 620.0));
         let last_cli_toast_id = pet::read_cli_mood(&paths)
             .map(|m| m.toast_id)
             .unwrap_or(0);
@@ -379,10 +495,16 @@ impl PokeGuiApp {
         );
 
         let mut overlay_sync = OverlaySync::new();
-        overlay_sync.sync(false);
+        let _ = overlay_sync.sync(false);
 
         let mut textures = TextureBank::with_wakeup(wakeup);
         textures.set_species_slugs(pokedex.slug_map());
+
+        let now = Instant::now();
+        let mut hub_focus = HubFocusState::default();
+        if needs_starter {
+            hub_focus.request(now);
+        }
 
         let mut app = Self {
             paths,
@@ -404,30 +526,35 @@ impl PokeGuiApp {
             task_tracker,
             last_pinned_sync_ms,
             cli_active_task: None,
-            booted_at: Instant::now(),
-            last_db_poll: Instant::now(),
+            booted_at: now,
+            last_db_poll: now,
             last_cli_toast_id,
             celebrating_until: None,
-            last_activity_at: Instant::now(),
+            last_activity_at: now,
             cli_thinking_until: None,
             prev_mood: CompanionMood::Idle,
             last_working_speech_at: None,
             catch_anim_settled_at: None,
             pet_visible: true,
             pet_outer_rect: Rect::from_min_size(init_pos, init_sz),
+            initial_pos_clamped: false,
             last_observed_pos: Some(init_pos),
-            last_pos_changed_at: Instant::now(),
+            expected_roam_pos: None,
+            pos_dirty_from_drag: false,
+            last_pos_changed_at: now,
             last_saved_pos: Some(init_pos),
             roam_dir: 1.0,
-            roam_last_tick: Instant::now(),
+            roam_last_tick: now,
             hover_active_until: None,
+            hover_last_rect: None,
+            speech_last_rect: None,
             context_menu: ContextMenuState::default(),
             toast: None,
             hearts: Vec::new(),
             catch_anim: None,
             ceremony: None,
             hub_open: needs_starter,
-            hub_just_opened: needs_starter,
+            hub_focus,
             hub,
             startup_enabled: startup::is_startup_enabled(),
             overlay_sync,
@@ -616,10 +743,42 @@ impl PokeGuiApp {
         }
     }
 
+    fn set_pet_visibility(&mut self, ctx: &egui::Context, visible: bool) {
+        self.pet_visible = visible;
+        if !visible {
+            self.hover_active_until = None;
+            self.hover_last_rect = None;
+            self.speech_last_rect = None;
+            self.context_menu.open = false;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            // Keep the root window WS_VISIBLE so Windows continues delivering WM_PAINT
+            // (driving tray actions, single-instance shutdown, and background connector polling).
+            // While hidden, render_floating_pet draws an empty transparent frame and click-through
+            // prevents intercepting desktop clicks.
+            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(!visible));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
+        }
+    }
+
+    fn request_open_hub(&mut self, tab: Option<HubTab>) {
+        if let Some(t) = tab {
+            self.hub.active_tab = t;
+        }
+        self.hub_open = true;
+        self.hub_focus.request(Instant::now());
+    }
+
     fn reload_snapshot(&mut self) {
         if let Ok(fresh) = self.store.load_snapshot() {
             self.known_revision = fresh.profile.revision;
             self.snapshot = fresh;
+            let ids = self.snapshot_species_ids();
+            self.sprites.ensure_species_loaded(ids);
         }
     }
 
@@ -629,16 +788,12 @@ impl PokeGuiApp {
             match cmd {
                 GuiControlCommand::ShowPet => {
                     self.last_activity_at = Instant::now();
-                    self.pet_visible = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    self.set_pet_visibility(ctx, true);
                 }
                 GuiControlCommand::Focus => {
                     self.last_activity_at = Instant::now();
-                    self.pet_visible = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    self.hub_open = true;
-                    self.hub_just_opened = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.set_pet_visibility(ctx, true);
+                    self.request_open_hub(None);
                 }
                 GuiControlCommand::Shutdown => {
                     self.apply_action(ctx, GuiAction::Quit);
@@ -651,16 +806,10 @@ impl PokeGuiApp {
         for action in self.tray.poll_actions() {
             match action {
                 TrayAction::OpenHub => {
-                    self.hub_open = true;
-                    self.hub_just_opened = true;
+                    self.request_open_hub(None);
                 }
                 TrayAction::TogglePet => {
-                    self.pet_visible = !self.pet_visible;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.pet_visible));
-                    if !self.pet_visible {
-                        self.hover_active_until = None;
-                        self.context_menu.open = false;
-                    }
+                    self.set_pet_visibility(ctx, !self.pet_visible);
                 }
                 TrayAction::PetPartner => {
                     self.apply_action(ctx, GuiAction::PetPartner);
@@ -785,8 +934,7 @@ impl PokeGuiApp {
                 self.reload_snapshot();
                 self.last_activity_at = Instant::now();
                 if self.snapshot.active_partner.is_none() {
-                    self.hub_open = true;
-                    self.hub.active_tab = HubTab::Starter;
+                    self.request_open_hub(Some(HubTab::Starter));
                 }
             }
             self.sync_pinned_task_from_disk();
@@ -826,16 +974,12 @@ impl PokeGuiApp {
         self.last_activity_at = Instant::now();
         match action {
             GuiAction::OpenHub(tab) => {
-                self.hub.active_tab = tab;
-                self.hub_open = true;
-                self.hub_just_opened = true;
+                self.request_open_hub(Some(tab));
             }
             GuiAction::OpenResetModal => {
-                self.hub.active_tab = HubTab::Settings;
                 self.hub.reset_full_factory = false;
                 self.hub.reset_modal_open = true;
-                self.hub_open = true;
-                self.hub_just_opened = true;
+                self.request_open_hub(Some(HubTab::Settings));
             }
             GuiAction::ToggleContextMenu => {
                 let now = Instant::now();
@@ -849,10 +993,7 @@ impl PokeGuiApp {
                 }
             }
             GuiAction::HidePet => {
-                self.pet_visible = false;
-                self.hover_active_until = None;
-                self.context_menu.open = false;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                self.set_pet_visibility(ctx, false);
             }
             GuiAction::Quit => {
                 self.conn_stop.store(true, Ordering::Relaxed);
@@ -900,24 +1041,12 @@ impl PokeGuiApp {
                             .get(outcome.species_id)
                             .map(|s| s.name.clone())
                             .unwrap_or_else(|| "Pokemon".to_string());
-                        if outcome.caught {
-                            play_sfx(&self.config.audio, SfxKind::Catch);
-                            self.celebrating_until = Some(Instant::now() + Duration::from_secs(5));
-                            self.set_toast(random_speech(
-                                SpeechEvent::WildCaught { name: &name },
-                                self.partner_primary_type(),
-                            ));
-                        } else {
-                            self.set_toast(random_speech(
-                                SpeechEvent::BrokeFree { name: &name },
-                                self.partner_primary_type(),
-                            ));
-                        }
                         self.catch_anim_settled_at = None;
                         self.catch_anim = Some(GuiCatchAnim {
                             outcome,
                             species_name: name,
                             started_at: Instant::now(),
+                            revealed: false,
                         });
                         self.reload_snapshot();
                     }
@@ -929,30 +1058,65 @@ impl PokeGuiApp {
             }
             GuiAction::DismissWild => {
                 let expected_id = self.snapshot.wild_encounter.as_ref().map(|w| w.encounter_id);
-                let _ = GameEngine::dismiss_wild_encounter_for(&mut self.store, expected_id);
-                self.reload_snapshot();
-                self.set_toast("Got away safely!");
+                match GameEngine::dismiss_wild_encounter_for(&mut self.store, expected_id) {
+                    Ok(dismissed) => {
+                        self.reload_snapshot();
+                        if dismissed {
+                            self.set_toast("Got away safely!");
+                        } else {
+                            self.set_toast("Wild Pokemon is no longer nearby.");
+                        }
+                    }
+                    Err(e) => {
+                        self.reload_snapshot();
+                        let msg = e.to_string();
+                        self.hub.status_banner = Some(msg.clone());
+                        self.set_toast(msg);
+                    }
+                }
             }
-            GuiAction::SwitchPartner(id) => {
-                if GameEngine::switch_partner(&mut self.store, id).is_ok() {
+            GuiAction::SwitchPartner(id) => match GameEngine::switch_partner(&mut self.store, id) {
+                Ok(()) => {
                     self.reload_snapshot();
                     self.set_toast("Switched active partner!");
                 }
-            }
-            GuiAction::SetNickname(id, nick) => {
-                if GameEngine::set_nickname(&mut self.store, id, nick.as_deref()).is_ok() {
+                Err(e) => {
                     self.reload_snapshot();
-                    self.hub.status_banner = Some("Saved nickname!".to_string());
+                    let msg = e.to_string();
+                    self.hub.status_banner = Some(msg.clone());
+                    self.set_toast(msg);
+                }
+            },
+            GuiAction::SetNickname(id, nick) => {
+                match GameEngine::set_nickname(&mut self.store, id, nick.as_deref()) {
+                    Ok(()) => {
+                        self.reload_snapshot();
+                        self.hub.status_banner = Some("Saved nickname!".to_string());
+                    }
+                    Err(e) => {
+                        self.reload_snapshot();
+                        let msg = e.to_string();
+                        self.hub.status_banner = Some(msg.clone());
+                        self.set_toast(msg);
+                    }
                 }
             }
             GuiAction::ToggleEverstone(id) => {
-                if let Ok(held) = GameEngine::toggle_everstone(&mut self.store, id) {
-                    self.reload_snapshot();
-                    self.hub.status_banner = Some(if held {
-                        "Everstone equipped (hides Evolve indicator).".to_string()
-                    } else {
-                        "Everstone removed.".to_string()
-                    });
+                match GameEngine::toggle_everstone(&mut self.store, id) {
+                    Ok(held) => {
+                        self.reload_snapshot();
+                        self.hub.status_banner = Some(if held {
+                            "Everstone equipped (hides Evolve indicator).".to_string()
+                        } else {
+                            "Everstone removed.".to_string()
+                        });
+                    }
+                    Err(e) => {
+                        self.reload_snapshot();
+                        let msg = e.to_string();
+                        self.hub.status_banner = Some(msg.clone());
+                        self.set_toast(msg);
+                    }
                 }
             }
             GuiAction::ChooseStarter {
@@ -995,8 +1159,7 @@ impl PokeGuiApp {
                             ));
                         }
                         if !self.pet_visible {
-                            self.pet_visible = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                            self.set_pet_visibility(ctx, true);
                         }
                     }
                     Err(err) => {
@@ -1279,36 +1442,59 @@ impl PokeGuiApp {
                     Some("Enabled all 9 generations (#0001–#1025) offline!".to_string());
             }
             GuiAction::ResetSave { full_factory } => {
-                if let Ok(()) = GameEngine::reset_save(
+                match GameEngine::reset_save(
                     &mut self.store,
                     &self.paths,
                     &mut self.config,
                     full_factory,
                 ) {
-                    if let Ok(mut g) = self.conn_cfg.write() {
-                        *g = self.config.connections.clone();
+                    Ok(()) => {
+                        if let Ok(mut g) = self.conn_cfg.write() {
+                            *g = self.config.connections.clone();
+                        }
+                        self.conn_refresh.store(true, Ordering::Release);
+                        if full_factory {
+                            self.textures.on_pack_reset();
+                            self.pokedex
+                                .set_enabled_generations(&self.config.gameplay.enabled_generations);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                                pet_window_size(&self.config.hud.pet_size),
+                            ));
+                            self.hub.custom_ticket_buf.clear();
+                            self.hub.pinned_task_buf.clear();
+                            self.last_pinned_sync_ms = None;
+                            self.cli_active_task = None;
+                            self.task_tracker.set_pinned_task(None);
+                            self.task_tracker.set_custom_ticket_pattern(
+                                self.config.hud.custom_ticket_pattern.clone(),
+                            );
+                            if let Ok(mut g) = self.ticket_pattern_shared.write() {
+                                *g = self.config.hud.custom_ticket_pattern.clone();
+                            }
+                        }
+                        self.reload_snapshot();
+                        self.sync_sprite_generations();
+                        self.ceremony = None;
+                        self.catch_anim = None;
+                        self.hover_active_until = None;
+                        self.hover_last_rect = None;
+                        self.speech_last_rect = None;
+                        self.context_menu.open = false;
+                        self.hub.trainer_name_buf = self.config.trainer_name.clone();
+                        self.hub.box_selected_id = None;
+                        self.hub.box_nickname_loaded_for = None;
+                        self.request_open_hub(Some(HubTab::Starter));
+                        self.hub.status_banner = Some(
+                            "Save reset complete! Choose your brand new first-stage starter below."
+                                .to_string(),
+                        );
                     }
-                    self.conn_refresh.store(true, Ordering::Release);
-                    if full_factory {
-                        self.textures.on_pack_reset();
-                        self.pokedex
-                            .set_enabled_generations(&self.config.gameplay.enabled_generations);
+                    Err(e) => {
+                        self.reload_snapshot();
+                        let msg = e.to_string();
+                        self.hub.status_banner = Some(msg.clone());
+                        self.set_toast(msg);
                     }
-                    self.reload_snapshot();
-                    self.sync_sprite_generations();
-                    self.ceremony = None;
-                    self.catch_anim = None;
-                    self.hover_active_until = None;
-                    self.context_menu.open = false;
-                    self.hub.trainer_name_buf = self.config.trainer_name.clone();
-                    self.hub.box_selected_id = None;
-                    self.hub.box_nickname_loaded_for = None;
-                    self.hub.active_tab = HubTab::Starter;
-                    self.hub_open = true;
-                    self.hub.status_banner = Some(
-                        "Save reset complete! Choose your brand new first-stage starter below."
-                            .to_string(),
-                    );
                 }
             }
         }
@@ -1318,6 +1504,7 @@ impl PokeGuiApp {
 impl Drop for PokeGuiApp {
     fn drop(&mut self) {
         self.conn_stop.store(true, Ordering::Relaxed);
+        self.textures.shutdown_fast();
     }
 }
 
@@ -1342,42 +1529,77 @@ impl eframe::App for PokeGuiApp {
         }
         self.textures.begin_frame(ctx, &pinned);
 
-        // Track floating pet outer rect, detect active dragging, & persist position after settling
+        // Track floating pet outer rect, clamp on first live frame, distinguish Gentle Roam from
+        // user dragging, & persist user-dragged position after settling.
         let mut is_dragging_pet = false;
         let mut pos_save_at = None;
         if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
             self.pet_outer_rect = outer;
-            let cur_pos = outer.min;
-            if self
-                .last_observed_pos
-                .is_none_or(|p| (p.x - cur_pos.x).abs() > 1.5 || (p.y - cur_pos.y).abs() > 1.5)
-            {
-                self.last_observed_pos = Some(cur_pos);
-                self.last_pos_changed_at = Instant::now();
-                is_dragging_pet = true;
-            } else if self.last_pos_changed_at.elapsed() < Duration::from_millis(220) {
-                is_dragging_pet = true;
-            } else if self.last_pos_changed_at.elapsed() >= Duration::from_millis(450)
-                && self
-                    .last_saved_pos
-                    .is_none_or(|p| (p.x - cur_pos.x).abs() > 2.0 || (p.y - cur_pos.y).abs() > 2.0)
-            {
-                self.last_saved_pos = Some(cur_pos);
-                let _ = pet::save_pet_pos(
-                    &self.paths,
-                    PetPos {
-                        x: cur_pos.x,
-                        y: cur_pos.y,
-                    },
+            if !self.initial_pos_clamped {
+                self.initial_pos_clamped = true;
+                let fallback_mon = ctx
+                    .input(|i| i.viewport().monitor_size)
+                    .unwrap_or(Vec2::new(1440.0, 900.0));
+                let screen = screen_bounds_for_point(
+                    outer.center(),
+                    ctx.pixels_per_point(),
+                    fallback_mon,
                 );
-            } else if self
-                .last_saved_pos
-                .is_none_or(|p| (p.x - cur_pos.x).abs() > 2.0 || (p.y - cur_pos.y).abs() > 2.0)
-            {
-                pos_save_at = Some(self.last_pos_changed_at + Duration::from_millis(450));
+                let clamped = clamp_pet_pos_to_screen(outer.min, outer.size(), screen);
+                if (clamped - outer.min).length_sq() > 2.0 {
+                    self.expected_roam_pos = Some(clamped);
+                    self.last_observed_pos = Some(clamped);
+                    self.pet_outer_rect = Rect::from_min_size(clamped, outer.size());
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(clamped));
+                }
+            }
+            let cur_pos = self.pet_outer_rect.min;
+            match classify_pet_position_change(
+                cur_pos,
+                self.last_observed_pos,
+                self.expected_roam_pos,
+            ) {
+                PetMoveKind::ProgrammaticRoam => {
+                    self.last_observed_pos = Some(cur_pos);
+                    if !self.config.hud.gentle_roam {
+                        self.expected_roam_pos = None;
+                    }
+                }
+                PetMoveKind::UserDrag => {
+                    self.expected_roam_pos = None;
+                    self.last_observed_pos = Some(cur_pos);
+                    self.last_pos_changed_at = Instant::now();
+                    self.pos_dirty_from_drag = true;
+                    is_dragging_pet = true;
+                }
+                PetMoveKind::Unchanged => {
+                    if self.pos_dirty_from_drag {
+                        if self.last_pos_changed_at.elapsed() < Duration::from_millis(220) {
+                            is_dragging_pet = true;
+                        } else if self.last_pos_changed_at.elapsed() >= Duration::from_millis(450) {
+                            self.pos_dirty_from_drag = false;
+                            if self.last_saved_pos.is_none_or(|p| {
+                                (p.x - cur_pos.x).abs() > 2.0 || (p.y - cur_pos.y).abs() > 2.0
+                            }) {
+                                self.last_saved_pos = Some(cur_pos);
+                                let _ = pet::save_pet_pos(
+                                    &self.paths,
+                                    PetPos {
+                                        x: cur_pos.x,
+                                        y: cur_pos.y,
+                                    },
+                                );
+                            }
+                        } else if self.last_saved_pos.is_none_or(|p| {
+                            (p.x - cur_pos.x).abs() > 2.0 || (p.y - cur_pos.y).abs() > 2.0
+                        }) {
+                            pos_save_at = Some(self.last_pos_changed_at + Duration::from_millis(450));
+                        }
+                    }
+                }
             }
         }
-        if is_dragging_pet && !self.config.hud.gentle_roam {
+        if is_dragging_pet {
             self.hover_active_until = None;
             self.context_menu.open = false;
         }
@@ -1386,6 +1608,7 @@ impl eframe::App for PokeGuiApp {
         let hover_shown = self.hover_active_until.is_some_and(|u| Instant::now() < u);
         let gentle_roam_active = self.config.hud.gentle_roam
             && self.pet_visible
+            && !is_dragging_pet
             && !hover_shown
             && !self.context_menu.open
             && self.ceremony.is_none()
@@ -1394,8 +1617,12 @@ impl eframe::App for PokeGuiApp {
             self.roam_last_tick = Instant::now();
             let fallback_mon = ctx
                 .input(|i| i.viewport().monitor_size)
-                .unwrap_or(egui::Vec2::new(1440.0, 900.0));
-            let screen = screen_bounds_for_point(self.pet_outer_rect.center(), fallback_mon);
+                .unwrap_or(Vec2::new(1440.0, 900.0));
+            let screen = screen_bounds_for_point(
+                self.pet_outer_rect.center(),
+                ctx.pixels_per_point(),
+                fallback_mon,
+            );
             let min_x = screen.left() + 40.0;
             let max_x = (screen.right() - 40.0 - self.pet_outer_rect.width()).max(min_x);
             let mut nx = self.pet_outer_rect.min.x + self.roam_dir * 0.65;
@@ -1406,13 +1633,12 @@ impl eframe::App for PokeGuiApp {
                 nx = max_x;
                 self.roam_dir = -1.0;
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(Pos2::new(
-                nx,
-                self.pet_outer_rect.min.y,
-            )));
+            let next_pos = Pos2::new(nx, self.pet_outer_rect.min.y);
+            self.expected_roam_pos = Some(next_pos);
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(next_pos));
         }
 
-        // Prune expired speech bubble, hearts, catch anim
+        // Prune expired speech bubble, hearts, reveal & prune catch anim
         let bubble_lifetime =
             Duration::from_millis((SPEECH_BUBBLE_LIFETIME_SECS * 1000.0) as u64);
         if self
@@ -1423,6 +1649,29 @@ impl eframe::App for PokeGuiApp {
             self.toast = None;
         }
         self.hearts.retain(|h| h.born.elapsed().as_secs_f32() < 1.4);
+        let reveal_info = self.catch_anim.as_mut().and_then(|anim| {
+            if anim.should_reveal() {
+                anim.revealed = true;
+                Some((
+                    anim.outcome.caught,
+                    anim.outcome.fled,
+                    anim.species_name.clone(),
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some((caught, fled, name)) = reveal_info {
+            if caught {
+                play_sfx(&self.config.audio, SfxKind::Catch);
+                self.celebrating_until = Some(Instant::now() + Duration::from_secs(5));
+                self.emit_speech(SpeechEvent::WildCaught { name: &name });
+            } else if fled {
+                self.emit_speech(SpeechEvent::WildFled { name: &name });
+            } else {
+                self.emit_speech(SpeechEvent::BrokeFree { name: &name });
+            }
+        }
         if self.catch_anim.as_ref().is_some_and(|c| c.is_finished()) {
             let broke_free = self
                 .catch_anim
@@ -1541,12 +1790,19 @@ impl eframe::App for PokeGuiApp {
             && self.snapshot.active_partner.is_some()
             && self.hover_active_until.is_some_and(|u| Instant::now() < u);
         if show_hover {
-            let (card_hovered, card_actions) =
-                render_hover_card(ctx, &rctx, &mut self.textures, popup_anchor_rect);
+            let (card_hovered, card_actions) = render_hover_card(
+                ctx,
+                &rctx,
+                &mut self.textures,
+                popup_anchor_rect,
+                &mut self.hover_last_rect,
+            );
             if card_hovered {
                 self.hover_active_until = Some(Instant::now() + Duration::from_millis(340));
             }
             pending_actions.extend(card_actions);
+        } else {
+            self.hover_last_rect = None;
         }
 
         // 2a. Render Floating Comic Speech Bubble Viewport (hidden while Hover Card, Context Menu, Ceremony, or Dragging)
@@ -1558,7 +1814,9 @@ impl eframe::App for PokeGuiApp {
             && self.snapshot.active_partner.is_some()
             && rctx.toast.is_some();
         if show_speech {
-            render_speech_bubble(ctx, &rctx, popup_anchor_rect);
+            render_speech_bubble(ctx, &rctx, popup_anchor_rect, &mut self.speech_last_rect);
+        } else {
+            self.speech_last_rect = None;
         }
 
         // 2b. Render Dedicated Unclipped Right-Click Context Menu Viewport
@@ -1592,16 +1850,13 @@ impl eframe::App for PokeGuiApp {
                     );
                     match apply_ceremony_commit_result(&mut self.ceremony, result) {
                         Ok(new_name) => {
+                            self.reload_snapshot();
                             play_sfx(&self.config.audio, SfxKind::Evolution);
                             self.celebrating_until =
                                 Some(Instant::now() + Duration::from_secs(6));
-                            self.set_toast(random_speech(
-                                SpeechEvent::Evolved {
-                                    new_name: &new_name,
-                                },
-                                self.partner_primary_type(),
-                            ));
-                            self.reload_snapshot();
+                            self.emit_speech(SpeechEvent::Evolved {
+                                new_name: &new_name,
+                            });
                         }
                         Err(msg) => {
                             self.reload_snapshot();
@@ -1622,6 +1877,9 @@ impl eframe::App for PokeGuiApp {
         }
 
         // 4. Render 6-Tab Trainer Hub Secondary Viewport (when open)
+        let hub_rendered_this_frame = self.hub_open;
+        self.hub_focus.sync_with_open(self.hub_open, now_frame);
+        let focus_hub_now = self.hub_focus.pending;
         if self.hub_open {
             let hub_actions = render_trainer_hub_viewport(
                 ctx,
@@ -1638,6 +1896,7 @@ impl eframe::App for PokeGuiApp {
                 self.task_tracker.pinned_task(),
                 &self.connector_statuses,
                 self.startup_enabled,
+                focus_hub_now,
                 elapsed_ms,
             );
             pending_actions.extend(hub_actions);
@@ -1649,13 +1908,20 @@ impl eframe::App for PokeGuiApp {
         }
 
         // Enforce macOS Full-Screen Space overlay flags (Accessory policy + FullScreenAuxiliary
-        // + CanJoinAllSpaces + Status/PopUp levels) across root & newly spawned secondary windows
-        let bring_hub = std::mem::take(&mut self.hub_just_opened);
-        self.overlay_sync.sync(bring_hub);
+        // + CanJoinAllSpaces + Status/PopUp levels) across root & newly spawned secondary windows,
+        // and complete bounded Hub focus handoff once the Hub window is actually rendered & visible.
+        let now = Instant::now();
+        let overlay_bring_hub = hub_rendered_this_frame && self.hub_open && self.hub_focus.pending;
+        let overlay_focused = self.overlay_sync.sync(overlay_bring_hub);
+        let needs_hub_focus_retry = self.hub_focus.complete_frame(
+            self.hub_open,
+            hub_rendered_this_frame,
+            overlay_focused,
+            now,
+        );
 
         // Event-driven repaint scheduling based on next actual GIF frame, motion, hover, toast,
         // countdown, mood transition, and cross-process DB sync deadlines.
-        let now = Instant::now();
         self.clear_expired_deadlines(now);
         let schedule_mood = self.current_mood(now);
         let db_poll_interval = if self.pet_visible || self.hub_open {
@@ -1714,7 +1980,11 @@ impl eframe::App for PokeGuiApp {
             next_db_poll_at: self.last_db_poll + db_poll_interval,
             elapsed_ms,
         };
-        ctx.request_repaint_after(compute_next_repaint_delay(&schedule));
+        let mut repaint_delay = compute_next_repaint_delay(&schedule);
+        if needs_hub_focus_retry {
+            repaint_delay = repaint_delay.min(Duration::from_millis(16));
+        }
+        ctx.request_repaint_after(repaint_delay);
     }
 }
 
@@ -1737,9 +2007,15 @@ pub fn run_native_gui() -> Result<()> {
     let snapshot = store.load_snapshot()?;
 
     let init_sz = pet_window_size(&config.hud.pet_size);
-    let init_pos = pet::load_pet_pos(&paths)
+    let raw_init_pos = pet::load_pet_pos(&paths)
         .map(|p| Pos2::new(p.x, p.y))
         .unwrap_or(Pos2::new(1080.0, 620.0));
+    let init_screen = screen_bounds_for_point(
+        raw_init_pos + init_sz * 0.5,
+        1.0,
+        Vec2::new(1440.0, 900.0),
+    );
+    let init_pos = clamp_pet_pos_to_screen(raw_init_pos, init_sz, init_screen);
 
     let icon_rgba = build_pokeball_rgba(64);
     let app_icon = egui::IconData {
@@ -1757,6 +2033,7 @@ pub fn run_native_gui() -> Result<()> {
         .with_always_on_top()
         .with_resizable(false)
         .with_taskbar(false)
+        .with_active(false)
         .with_icon(Arc::new(app_icon));
 
     #[allow(unused_mut)]
@@ -1793,6 +2070,7 @@ pub fn run_native_gui() -> Result<()> {
                 sprites,
                 store,
                 snapshot,
+                init_pos,
                 instance_guard,
                 wakeup,
             );
@@ -2053,5 +2331,100 @@ mod tests {
             ceremony_ok.as_ref().is_some_and(|c| c.committed),
             "successful evolution must mark ceremony committed for reveal"
         );
+    }
+
+    #[test]
+    fn gentle_roam_moves_are_not_classified_as_user_drags() {
+        let start = Pos2::new(500.0, 400.0);
+        let expected_roam = Pos2::new(500.65, 400.0);
+
+        // Exact or integer-rounded OS window coordinates within 2.5px of expected_roam_pos
+        assert_eq!(
+            classify_pet_position_change(Pos2::new(501.0, 400.0), Some(start), Some(expected_roam)),
+            PetMoveKind::ProgrammaticRoam
+        );
+        assert_eq!(
+            classify_pet_position_change(Pos2::new(502.5, 400.0), Some(start), Some(expected_roam)),
+            PetMoveKind::ProgrammaticRoam
+        );
+
+        // Real user drag jumps >2.5px away from expected_roam_pos
+        assert_eq!(
+            classify_pet_position_change(Pos2::new(520.0, 400.0), Some(start), Some(expected_roam)),
+            PetMoveKind::UserDrag
+        );
+
+        // Without active roam expectation, <=1.5px jitter is Unchanged and >1.5px is UserDrag
+        assert_eq!(
+            classify_pet_position_change(Pos2::new(501.0, 400.5), Some(start), None),
+            PetMoveKind::Unchanged
+        );
+        assert_eq!(
+            classify_pet_position_change(Pos2::new(503.0, 400.0), Some(start), None),
+            PetMoveKind::UserDrag
+        );
+    }
+
+    #[test]
+    fn hub_focus_state_retries_across_deferred_open_clears_when_closed_and_caps_retries() {
+        let t0 = Instant::now();
+        let mut focus = HubFocusState::default();
+        focus.request(t0);
+
+        // Frame 1: Hub opened during apply_action (not yet rendered this frame) -> must NOT drop focus!
+        assert!(focus.complete_frame(true, false, true, t0 + Duration::from_millis(16)));
+        assert!(focus.pending);
+
+        // Frame 2: Hub rendered and OverlaySync brought it front -> clears immediately!
+        assert!(!focus.complete_frame(true, true, true, t0 + Duration::from_millis(32)));
+        assert!(!focus.pending);
+        assert!(focus.deadline.is_none());
+
+        // Closing the Hub immediately clears pending focus state (prevents C2 spin-lock)
+        focus.request(t0);
+        focus.sync_with_open(false, t0 + Duration::from_millis(10));
+        assert!(!focus.pending);
+        assert!(focus.deadline.is_none());
+
+        // Bounded retry cap by frame count (<= HUB_FOCUS_MAX_ATTEMPTS)
+        focus.request(t0);
+        let mut retried = 0u8;
+        while focus.complete_frame(true, true, false, t0 + Duration::from_millis(5)) {
+            retried += 1;
+            assert!(retried <= HUB_FOCUS_MAX_ATTEMPTS);
+        }
+        assert!(!focus.pending);
+        assert_eq!(retried, HUB_FOCUS_MAX_ATTEMPTS - 1);
+
+        // Bounded retry cap by 500ms wall-clock deadline
+        focus.request(t0);
+        assert!(!focus.complete_frame(true, true, false, t0 + HUB_FOCUS_TIMEOUT));
+        assert!(!focus.pending);
+    }
+
+    #[test]
+    fn clamp_pet_pos_to_screen_keeps_pet_inside_work_area() {
+        let sz = Vec2::new(158.0, 174.0);
+
+        // Unplugged external monitor saved position (2400, 900) clamped onto 1280x720 primary screen
+        let screen_720p = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let clamped_offscreen = clamp_pet_pos_to_screen(Pos2::new(2400.0, 900.0), sz, screen_720p);
+        assert_eq!(clamped_offscreen, Pos2::new(1280.0 - 158.0 - 10.0, 720.0 - 174.0 - 10.0));
+
+        // Default (1080, 620) on 720p display stays fully on-screen (was clipped at bottom!)
+        let clamped_default = clamp_pet_pos_to_screen(Pos2::new(1080.0, 620.0), sz, screen_720p);
+        assert!(clamped_default.y + sz.y <= screen_720p.bottom() - 10.0 + 1e-4);
+
+        // Negative-coordinate secondary monitor to the left preserves valid on-monitor coords
+        let left_screen = Rect::from_min_max(Pos2::new(-1920.0, 0.0), Pos2::new(0.0, 1080.0));
+        let valid_left = clamp_pet_pos_to_screen(Pos2::new(-400.0, 300.0), sz, left_screen);
+        assert_eq!(valid_left, Pos2::new(-400.0, 300.0));
+        let too_left = clamp_pet_pos_to_screen(Pos2::new(-2500.0, -50.0), sz, left_screen);
+        assert_eq!(too_left, Pos2::new(-1910.0, 10.0));
+
+        // Corrupted NaN/Inf position safely clamps inside screen
+        let bad_pos = clamp_pet_pos_to_screen(Pos2::new(f32::NAN, f32::INFINITY), sz, screen_720p);
+        assert!(bad_pos.x.is_finite() && bad_pos.y.is_finite());
+        assert!(screen_720p.contains(bad_pos));
     }
 }
