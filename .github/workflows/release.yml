@@ -1,12 +1,10 @@
 name: Release
 
 on:
-  push:
-    branches: [master]
   workflow_dispatch:
     inputs:
       bump_override:
-        description: "Manual SemVer bump override (default: auto from commits)"
+        description: "SemVer bump (auto: publishes Cargo.toml version on first release, then infers from commits)"
         required: false
         default: "auto"
         type: choice
@@ -27,11 +25,7 @@ concurrency:
 jobs:
   prepare:
     name: Compute Release Version & Prepare Immutable Manifest
-    if: >-
-      github.ref == 'refs/heads/master' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (!contains(github.event.head_commit.message, '[skip ci]') &&
-        github.actor != 'github-actions[bot]'))
+    if: github.ref == 'refs/heads/master' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       source_sha: ${{ steps.source.outputs.sha }}

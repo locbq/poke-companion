@@ -35,15 +35,15 @@ cargo run --bin poke -- --cli
 open dist/PokeCompanion.app
 ```
 
-## Commit Conventions & Automatic Releases
+## Commit Conventions & Releases
 
-Every push/merge to `master` automatically runs the Release CI, which **bumps the semantic version** based on commit messages since the previous tag and generates human-readable release notes:
+Releases are published manually via the **Release** GitHub Actions workflow (`workflow_dispatch` on `master`), which **bumps the semantic version** based on commit messages since the previous tag (or publishes the `Cargo.toml` version on the initial release) and generates human-readable release notes:
 
 | Commit Prefix | SemVer Bump | Example |
 | --- | --- | --- |
-| `feat!:` or `BREAKING CHANGE` | **Major** (`0.2.0` → `1.0.0`) | `feat!: redesign save database schema` |
-| `feat:` or `feat(scope):` | **Minor** (`0.2.0` → `0.3.0`) | `feat(gui): add dark/light theme selector` |
-| `fix:`, `perf:`, `docs:`, `refactor:`, `chore:`, etc. | **Patch** (`0.2.0` → `0.2.1`) | `fix(macos): keep hover card inside portrait monitor` |
+| `feat!:` or `BREAKING CHANGE` | **Major** (`1.0.0` → `2.0.0`) | `feat!: redesign save database schema` |
+| `feat:` or `feat(scope):` | **Minor** (`1.0.0` → `1.1.0`) | `feat(gui): add dark/light theme selector` |
+| `fix:`, `perf:`, `docs:`, `refactor:`, `chore:`, etc. | **Patch** (`1.0.0` → `1.0.1`) | `fix(macos): keep hover card inside portrait monitor` |
 
 Writing clear, descriptive commit subjects (and optional bodies describing the *user-visible* change) helps the automated release notes generator produce great summaries for end users.
 
