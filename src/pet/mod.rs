@@ -1245,7 +1245,7 @@ pub fn read_cli_mood(paths: &AppPaths) -> Option<CliMoodSignal> {
 pub fn speech_from_award(
     res: &AwardResult,
     kind: Option<TaskSignalKind>,
-    partner_type: Option<PokemonType>,
+    partner_types: &[PokemonType],
     pokedex: &Pokedex,
     config: &AppConfig,
 ) -> (Option<String>, CompanionMood) {
@@ -1259,7 +1259,7 @@ pub fn speech_from_award(
             SpeechEvent::EvolveReady {
                 level: res.new_level,
             },
-            partner_type,
+            partner_types,
         ));
     } else if res.leveled_up {
         play_sfx(&config.audio, SfxKind::LevelUp);
@@ -1268,7 +1268,7 @@ pub fn speech_from_award(
             SpeechEvent::LevelUp {
                 level: res.new_level,
             },
-            partner_type,
+            partner_types,
         ));
     } else if let Some(ref wild) = res.spawned_encounter {
         play_sfx(&config.audio, SfxKind::Encounter);
@@ -1281,7 +1281,7 @@ pub fn speech_from_award(
                 name: wname,
                 is_shiny: wild.is_shiny,
             },
-            partner_type,
+            partner_types,
         ));
     } else if !res.dropped_items.is_empty() {
         let drops: Vec<String> = res
@@ -1290,7 +1290,7 @@ pub fn speech_from_award(
             .map(|(k, q)| format!("{q}x {}", pretty_item_key(k)))
             .collect();
         let label = drops.join(", ");
-        toast = Some(random_speech(SpeechEvent::ItemDrop { label: &label }, partner_type));
+        toast = Some(random_speech(SpeechEvent::ItemDrop { label: &label }, partner_types));
         mood = CompanionMood::Celebrating;
     } else if matches!(kind, Some(TaskSignalKind::GitCommit)) {
         mood = CompanionMood::Celebrating;
@@ -1299,11 +1299,11 @@ pub fn speech_from_award(
                 exp: res.exp_gained,
                 coins: res.coins_gained,
             },
-            partner_type,
+            partner_types,
         ));
     } else if matches!(kind, Some(TaskSignalKind::ToolBurst)) {
         mood = CompanionMood::Thinking;
-        toast = Some(random_speech(SpeechEvent::Working, partner_type));
+        toast = Some(random_speech(SpeechEvent::Working, partner_types));
     } else if res.exp_gained >= 15 {
         mood = CompanionMood::Celebrating;
         toast = Some(random_speech(
@@ -1311,12 +1311,12 @@ pub fn speech_from_award(
                 exp: res.exp_gained,
                 coins: res.coins_gained,
             },
-            partner_type,
+            partner_types,
         ));
     } else if let Some(ref fled_name) = res.fled_encounter_name {
         toast = Some(random_speech(
             SpeechEvent::WildFled { name: fled_name },
-            partner_type,
+            partner_types,
         ));
     }
 
@@ -1330,7 +1330,7 @@ pub fn speech_from_award_with_task(
     res: &AwardResult,
     kind: Option<TaskSignalKind>,
     task_ctx: Option<&TaskContext>,
-    partner_type: Option<PokemonType>,
+    partner_types: &[PokemonType],
     pokedex: &Pokedex,
     config: &AppConfig,
 ) -> (Option<String>, CompanionMood, SpeechTone) {
@@ -1342,7 +1342,7 @@ pub fn speech_from_award_with_task(
                 SpeechEvent::EvolveReady {
                     level: res.new_level,
                 },
-                partner_type,
+                partner_types,
             )),
             CompanionMood::Celebrating,
             SpeechTone::Milestone,
@@ -1355,7 +1355,7 @@ pub fn speech_from_award_with_task(
                 SpeechEvent::LevelUp {
                     level: res.new_level,
                 },
-                partner_type,
+                partner_types,
             )),
             CompanionMood::Celebrating,
             SpeechTone::Milestone,
@@ -1373,7 +1373,7 @@ pub fn speech_from_award_with_task(
                     name: wname,
                     is_shiny: wild.is_shiny,
                 },
-                partner_type,
+                partner_types,
             )),
             CompanionMood::Idle,
             SpeechTone::Milestone,
@@ -1387,7 +1387,7 @@ pub fn speech_from_award_with_task(
             .collect();
         let label = drops.join(", ");
         return (
-            Some(random_speech(SpeechEvent::ItemDrop { label: &label }, partner_type)),
+            Some(random_speech(SpeechEvent::ItemDrop { label: &label }, partner_types)),
             CompanionMood::Celebrating,
             SpeechTone::Milestone,
         );
@@ -1403,13 +1403,13 @@ pub fn speech_from_award_with_task(
                     exp: res.exp_gained,
                     coins: res.coins_gained,
                 },
-                partner_type,
+                partner_types,
             );
             return (Some(line), CompanionMood::Celebrating, tone);
         }
         if matches!(kind, Some(TaskSignalKind::ToolBurst)) {
             let (line, tone) =
-                random_task_speech(TaskSpeechEvent::Doing { ctx }, partner_type);
+                random_task_speech(TaskSpeechEvent::Doing { ctx }, partner_types);
             return (Some(line), CompanionMood::Thinking, tone);
         }
         if res.exp_gained >= 15 {
@@ -1419,13 +1419,13 @@ pub fn speech_from_award_with_task(
                     exp: res.exp_gained,
                     coins: res.coins_gained,
                 },
-                partner_type,
+                partner_types,
             );
             return (Some(line), CompanionMood::Celebrating, tone);
         }
     }
 
-    let (toast, mood) = speech_from_award(res, kind, partner_type, pokedex, config);
+    let (toast, mood) = speech_from_award(res, kind, partner_types, pokedex, config);
     let tone = if matches!(mood, CompanionMood::Celebrating) {
         SpeechTone::Done
     } else {
@@ -1440,7 +1440,7 @@ pub fn toast_from_award(
     pokedex: &Pokedex,
     config: &AppConfig,
 ) -> (Option<String>, CompanionMood) {
-    speech_from_award(res, None, None, pokedex, config)
+    speech_from_award(res, None, &[], pokedex, config)
 }
 
 /// Registers an active wrapped CLI session using an exclusive OS lock file so status commands

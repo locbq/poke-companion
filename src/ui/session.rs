@@ -408,12 +408,13 @@ impl RewardWorker {
                                 && config.hud.task_aware_speech
                                 && should_speak
                             {
-                                let ptype = worker_store
+                                let ptypes = worker_store
                                     .active_partner_species_id()
                                     .ok()
                                     .flatten()
                                     .and_then(|id| pokedex.get(id))
-                                    .map(|sp| sp.primary_type());
+                                    .map(|sp| sp.types.as_slice())
+                                    .unwrap_or(&[]);
                                 let ev = match upd.phase {
                                     TaskPhase::Starting => {
                                         Some(TaskSpeechEvent::Starting { ctx: &ctx })
@@ -425,7 +426,7 @@ impl RewardWorker {
                                     _ => None,
                                 };
                                 if let Some(speech_ev) = ev {
-                                    let (line, tone) = random_task_speech(speech_ev, ptype);
+                                    let (line, tone) = random_task_speech(speech_ev, ptypes);
                                     let display = tracker.active_display(now);
                                     let display_pair = display
                                         .as_ref()
@@ -478,15 +479,16 @@ impl RewardWorker {
                                 &sig,
                             ) {
                                 Ok(res) if res.exp_gained > 0 => {
-                                    let ptype = res
+                                    let ptypes = res
                                         .partner_species_id
                                         .and_then(|id| pokedex.get(id))
-                                        .map(|s| s.primary_type());
+                                        .map(|s| s.types.as_slice())
+                                        .unwrap_or(&[]);
                                     let (mut toast, mood, tone) = pet::speech_from_award_with_task(
                                         &res,
                                         Some(sig.kind),
                                         task_ctx.as_ref(),
-                                        ptype,
+                                        ptypes,
                                         &pokedex,
                                         &speech_config,
                                     );
@@ -1440,14 +1442,15 @@ pub fn run_wrapped_session(
                 && let Ok(Some((_, fled_name, _))) =
                     GameEngine::expire_wild_encounter_if_needed(store, pokedex)
             {
-                let ptype = snapshot
+                let ptypes = snapshot
                     .active_partner
                     .as_ref()
                     .and_then(|p| pokedex.get(p.species_id))
-                    .map(|s| s.primary_type());
+                    .map(|s| s.types.as_slice())
+                    .unwrap_or(&[]);
                 set_toast(
                     &mut toast,
-                    random_speech(SpeechEvent::WildFled { name: &fled_name }, ptype),
+                    random_speech(SpeechEvent::WildFled { name: &fled_name }, ptypes),
                     5,
                 );
                 dirty = true;

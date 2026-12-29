@@ -35,9 +35,9 @@ impl Pokedex {
         })
     }
 
-    /// Lightweight lookup of a single species's primary type without deserializing all 9
-    /// bundled generations (1,025 full `Species` entries).
-    pub fn primary_type_for_species(species_id: u16) -> Option<PokemonType> {
+    /// Lightweight lookup of a single species's full type list (1 or 2 types) without
+    /// deserializing all 9 bundled generations (1,025 full `Species` entries).
+    pub fn types_for_species(species_id: u16) -> Option<Vec<PokemonType>> {
         #[derive(serde::Deserialize)]
         struct SpeciesTypeEntry {
             id: u16,
@@ -47,10 +47,20 @@ impl Pokedex {
         let gen_num = packs::generation_for_species(species_id)?;
         let raw = packs::bundled_pokedex_json(gen_num)?;
         let entries: Vec<SpeciesTypeEntry> = serde_json::from_str(raw).ok()?;
-        entries
-            .into_iter()
-            .find(|e| e.id == species_id)
-            .map(|e| e.types.first().copied().unwrap_or(PokemonType::Normal))
+        entries.into_iter().find(|e| e.id == species_id).map(|e| {
+            if e.types.is_empty() {
+                vec![PokemonType::Normal]
+            } else {
+                e.types
+            }
+        })
+    }
+
+    /// Lightweight lookup of a single species's primary type without deserializing all 9
+    /// bundled generations (1,025 full `Species` entries).
+    pub fn primary_type_for_species(species_id: u16) -> Option<PokemonType> {
+        Self::types_for_species(species_id)
+            .map(|types| types.first().copied().unwrap_or(PokemonType::Normal))
     }
 
     pub fn enabled_generations(&self) -> Vec<u8> {
@@ -181,20 +191,28 @@ mod tests {
     #[test]
     fn p6_primary_type_for_species_matches_full_pokedex_across_generations() {
         let dex = Pokedex::load(&packs::ALL_GENERATIONS).unwrap();
-        // Check boundary species from all 9 generations plus iconic starters.
+        // Check boundary species from all 9 generations plus iconic mono- and dual-type Pokémon.
         let sample_ids = [
-            1, 4, 7, 25, 151, 152, 251, 252, 386, 387, 493, 494, 649, 650, 721, 722, 809, 810,
-            905, 906, 1025,
+            1, 4, 6, 7, 18, 25, 94, 151, 152, 251, 252, 386, 387, 445, 493, 494, 649, 650, 721,
+            722, 809, 810, 905, 906, 1025,
         ];
         for id in sample_ids {
             assert_eq!(
                 Pokedex::primary_type_for_species(id),
                 dex.get(id).map(|s| s.primary_type()),
-                "mismatch for species #{id}"
+                "primary type mismatch for species #{id}"
+            );
+            assert_eq!(
+                Pokedex::types_for_species(id),
+                dex.get(id).map(|s| s.types.clone()),
+                "types list mismatch for species #{id}"
             );
         }
         assert_eq!(Pokedex::primary_type_for_species(0), None);
         assert_eq!(Pokedex::primary_type_for_species(1026), None);
         assert_eq!(Pokedex::primary_type_for_species(9999), None);
+        assert_eq!(Pokedex::types_for_species(0), None);
+        assert_eq!(Pokedex::types_for_species(1026), None);
+        assert_eq!(Pokedex::types_for_species(9999), None);
     }
 }

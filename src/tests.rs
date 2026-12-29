@@ -1475,48 +1475,95 @@ fn wild_encounter_rarity_tiers_timeout_flee_and_no_flee_on_miss() {
 #[test]
 fn pet_speech_hybrid_dialog_and_type_flair() {
     use crate::data::species::PokemonType;
-    use crate::pet::speech::{SpeechEvent, pick_speech};
+    use crate::pet::speech::{SpeechEvent, moves_for_type, pick_move, pick_speech};
+    use std::collections::HashSet;
 
-    // Hybrid Working speech: type-flavored seed (0 % 20 < 7) vs generic dev-buddy seed (10 % 20 >= 7)
-    let fire_line = pick_speech(SpeechEvent::Working, Some(PokemonType::Fire), 0);
-    assert!(fire_line.contains("Fired up"));
-    let generic_line = pick_speech(SpeechEvent::Working, Some(PokemonType::Fire), 10);
-    assert!(!generic_line.contains("Fired up"));
+    // Every type has 10-12 unique, strictly ASCII ALL CAPS iconic attack moves
+    for ty in PokemonType::ALL {
+        let pool = moves_for_type(ty);
+        assert!(
+            (10..=12).contains(&pool.len()),
+            "expected 10..=12 moves for {ty:?}, got {}",
+            pool.len()
+        );
+        let mut uniq = HashSet::new();
+        for &mv in pool {
+            assert!(!mv.is_empty(), "empty move name in {ty:?}");
+            assert!(
+                mv.chars()
+                    .all(|c| c.is_ascii_uppercase() || c == ' ' || c == '-'),
+                "move '{mv}' in {ty:?} must be classic Game Boy ASCII ALL CAPS"
+            );
+            assert!(uniq.insert(mv), "duplicate move '{mv}' in {ty:?}");
+        }
+    }
 
-    // TaskDone & GitCommit include formatted XP + comma-formatted coins
-    let done = pick_speech(SpeechEvent::TaskDone { exp: 28, coins: 40 }, Some(PokemonType::Electric), 0);
+    // 100% move-based classic Working / TaskDone / GitCommit bubbles
+    let fire_pool = moves_for_type(PokemonType::Fire);
+    for seed in 0..32 {
+        let line = pick_speech(SpeechEvent::Working, &[PokemonType::Fire], seed);
+        assert!(
+            fire_pool.iter().any(|mv| line.contains(mv)),
+            "expected Fire move in Working line for seed {seed}: {line}"
+        );
+    }
+
+    // TaskDone & GitCommit include a type move + formatted XP + comma-formatted coins
+    let elec_pool = moves_for_type(PokemonType::Electric);
+    let done = pick_speech(
+        SpeechEvent::TaskDone { exp: 28, coins: 40 },
+        &[PokemonType::Electric],
+        0,
+    );
+    assert!(elec_pool.iter().any(|mv| done.contains(mv)), "missing Electric move: {done}");
     assert!(done.contains("+28 XP") && done.contains("+40P"));
-    let commit = pick_speech(SpeechEvent::GitCommit { exp: 90, coins: 1200 }, None, 1);
+
+    // Empty partner types fall back cleanly to Normal-type moves
+    let normal_pool = moves_for_type(PokemonType::Normal);
+    let commit = pick_speech(SpeechEvent::GitCommit { exp: 90, coins: 1200 }, &[], 1);
+    assert!(
+        normal_pool.iter().any(|mv| commit.contains(mv)),
+        "expected Normal fallback move in GitCommit: {commit}"
+    );
     assert!(commit.contains("+90 XP") && commit.contains("+1,200P"));
 
-    // Wild flee & EvolveReady formatting
-    assert!(pick_speech(SpeechEvent::WildFled { name: "Eevee" }, None, 0).contains("Eevee"));
-    assert!(pick_speech(SpeechEvent::EvolveReady { level: 16 }, None, 0).contains("Ready to Evolve"));
+    // Dual-type partners randomize 50/50 across both type pools (e.g. Garchomp: Dragon + Ground)
+    let dragon_pool = moves_for_type(PokemonType::Dragon);
+    let ground_pool = moves_for_type(PokemonType::Ground);
+    let mut dragon_hits = 0usize;
+    let mut ground_hits = 0usize;
+    for seed in 0..200 {
+        let mv = pick_move(&[PokemonType::Dragon, PokemonType::Ground], seed);
+        if dragon_pool.contains(&mv) {
+            dragon_hits += 1;
+        } else if ground_pool.contains(&mv) {
+            ground_hits += 1;
+        } else {
+            panic!("unexpected move {mv} for Dragon/Ground");
+        }
+    }
+    assert!(
+        dragon_hits > 60 && ground_hits > 60,
+        "expected balanced 50/50 dual-type split, got dragon={dragon_hits}, ground={ground_hits}"
+    );
 
-    // All 18 PokemonType variants produce non-empty Working & TaskDone lines
-    let all_types = [
-        PokemonType::Normal,
-        PokemonType::Fire,
-        PokemonType::Water,
-        PokemonType::Electric,
-        PokemonType::Grass,
-        PokemonType::Ice,
-        PokemonType::Fighting,
-        PokemonType::Poison,
-        PokemonType::Ground,
-        PokemonType::Flying,
-        PokemonType::Psychic,
-        PokemonType::Bug,
-        PokemonType::Rock,
-        PokemonType::Ghost,
-        PokemonType::Dragon,
-        PokemonType::Dark,
-        PokemonType::Steel,
-        PokemonType::Fairy,
-    ];
-    for ty in all_types {
-        assert!(!pick_speech(SpeechEvent::Working, Some(ty), 0).is_empty());
-        assert!(!pick_speech(SpeechEvent::TaskDone { exp: 20, coins: 40 }, Some(ty), 0).is_empty());
+    // Non-task game & pet events remain unchanged
+    assert!(pick_speech(SpeechEvent::WildFled { name: "Eevee" }, &[], 0).contains("Eevee"));
+    assert!(
+        pick_speech(SpeechEvent::EvolveReady { level: 16 }, &[], 0).contains("Ready to Evolve")
+    );
+    assert!(pick_speech(SpeechEvent::Petted { friendship: 42 }, &[], 0).contains("42/255"));
+    assert!(pick_speech(SpeechEvent::Napping, &[], 0).contains("Zzz"));
+
+    // All 18 PokemonType variants produce valid Working, TaskDone, and GitCommit lines
+    for ty in PokemonType::ALL {
+        let pool = moves_for_type(ty);
+        let w = pick_speech(SpeechEvent::Working, &[ty], 0);
+        let d = pick_speech(SpeechEvent::TaskDone { exp: 20, coins: 40 }, &[ty], 0);
+        let c = pick_speech(SpeechEvent::GitCommit { exp: 50, coins: 100 }, &[ty], 0);
+        assert!(pool.iter().any(|mv| w.contains(mv)), "Working missing {ty:?} move: {w}");
+        assert!(pool.iter().any(|mv| d.contains(mv)), "TaskDone missing {ty:?} move: {d}");
+        assert!(pool.iter().any(|mv| c.contains(mv)), "GitCommit missing {ty:?} move: {c}");
     }
 }
 
@@ -3297,7 +3344,7 @@ fn speech_bubble_allows_up_to_4_lines_with_ellipsis_and_relaxed_task_truncation(
         app_name: "Codex".to_string(),
         multi_session: false,
     };
-    let (start_line, _) = pick_task_speech(TaskSpeechEvent::Starting { ctx: &ctx }, None, 0);
+    let (start_line, _) = pick_task_speech(TaskSpeechEvent::Starting { ctx: &ctx }, &[], 0);
     assert!(
         start_line.len() > 60 && start_line.contains("integration tests"),
         "expected relaxed topic budget for 4-line speech bubble, got: {start_line}"
@@ -4263,7 +4310,7 @@ fn session_task_tracker_precedence_doing_cooldown_git_branch_and_multi_session()
     assert!(speak_snag);
     let (snag_line, snag_tone) = pick_task_speech(
         TaskSpeechEvent::HitSnag { ctx: &snag_ctx },
-        Some(crate::data::species::PokemonType::Fire),
+        &[crate::data::species::PokemonType::Fire],
         0,
     );
     assert_eq!(snag_tone, SpeechTone::Snag);
@@ -4301,7 +4348,7 @@ fn session_task_tracker_precedence_doing_cooldown_git_branch_and_multi_session()
     assert_eq!(ctx_b.ticket.as_deref(), Some("PROJ-456"));
     let (line_b, _) = pick_task_speech(
         TaskSpeechEvent::Starting { ctx: &ctx_b },
-        Some(crate::data::species::PokemonType::Electric),
+        &[crate::data::species::PokemonType::Electric],
         0,
     );
     assert!(line_b.starts_with("[Agy] ") && line_b.contains("PROJ-456"));
@@ -4321,7 +4368,7 @@ fn session_task_tracker_precedence_doing_cooldown_git_branch_and_multi_session()
             exp: 28,
             coins: 40,
         },
-        Some(crate::data::species::PokemonType::Fire),
+        &[crate::data::species::PokemonType::Fire],
         0,
     );
     assert!(line_a.starts_with("[Claude] ") && line_a.contains("PROJ-123"));
@@ -4484,30 +4531,9 @@ fn task_aware_speech_five_states_all_18_types_honest_app_fallback_and_milestone_
     use crate::config::HudConfig;
     use crate::data::species::PokemonType;
     use crate::game::AwardResult;
-    use crate::pet::speech::{SpeechTone, TaskSpeechEvent, pick_task_speech};
+    use crate::pet::speech::{SpeechTone, TaskSpeechEvent, moves_for_type, pick_task_speech};
     use crate::pet::speech_from_award_with_task;
     use crate::signals::task_context::{TaskContext, TaskPhase, ToolAction, ToolCategory};
-
-    let all_types = [
-        PokemonType::Normal,
-        PokemonType::Fire,
-        PokemonType::Water,
-        PokemonType::Electric,
-        PokemonType::Grass,
-        PokemonType::Ice,
-        PokemonType::Fighting,
-        PokemonType::Poison,
-        PokemonType::Ground,
-        PokemonType::Flying,
-        PokemonType::Psychic,
-        PokemonType::Bug,
-        PokemonType::Rock,
-        PokemonType::Ghost,
-        PokemonType::Dragon,
-        PokemonType::Dark,
-        PokemonType::Steel,
-        PokemonType::Fairy,
-    ];
 
     let ctx = TaskContext {
         provider: "claude_code".to_string(),
@@ -4526,17 +4552,18 @@ fn task_aware_speech_five_states_all_18_types_honest_app_fallback_and_milestone_
         multi_session: false,
     };
 
-    for ty in all_types {
-        let (s_start, _) = pick_task_speech(TaskSpeechEvent::Starting { ctx: &ctx }, Some(ty), 0);
-        let (s_doing, _) = pick_task_speech(TaskSpeechEvent::Doing { ctx: &ctx }, Some(ty), 0);
-        let (s_snag, t_snag) = pick_task_speech(TaskSpeechEvent::HitSnag { ctx: &ctx }, Some(ty), 0);
+    for ty in PokemonType::ALL {
+        let pool = moves_for_type(ty);
+        let (s_start, _) = pick_task_speech(TaskSpeechEvent::Starting { ctx: &ctx }, &[ty], 0);
+        let (s_doing, _) = pick_task_speech(TaskSpeechEvent::Doing { ctx: &ctx }, &[ty], 0);
+        let (s_snag, t_snag) = pick_task_speech(TaskSpeechEvent::HitSnag { ctx: &ctx }, &[ty], 0);
         let (s_done, t_done) = pick_task_speech(
             TaskSpeechEvent::Finished {
                 ctx: &ctx,
                 exp: 28,
                 coins: 40,
             },
-            Some(ty),
+            &[ty],
             0,
         );
         let (s_commit, _) = pick_task_speech(
@@ -4545,30 +4572,61 @@ fn task_aware_speech_five_states_all_18_types_honest_app_fallback_and_milestone_
                 exp: 90,
                 coins: 150,
             },
-            Some(ty),
+            &[ty],
             0,
         );
 
-        assert!(s_start.contains("PROJ-123"), "Starting missing ticket for {ty:?}: {s_start}");
         assert!(
-            s_doing.contains("PROJ-123") && s_doing.contains("auth.rs"),
-            "Doing missing ticket/file for {ty:?}: {s_doing}"
+            s_start.contains("PROJ-123") && pool.iter().any(|mv| s_start.contains(mv)),
+            "Starting missing ticket or {ty:?} move: {s_start}"
         );
         assert!(
-            s_snag.contains("PROJ-123") && s_snag.contains("tests failed"),
-            "HitSnag missing ticket/snag for {ty:?}: {s_snag}"
+            s_doing.contains("PROJ-123")
+                && s_doing.contains("auth.rs")
+                && pool.iter().any(|mv| s_doing.contains(mv)),
+            "Doing missing ticket/file or {ty:?} move: {s_doing}"
+        );
+        assert!(
+            s_snag.contains("PROJ-123")
+                && s_snag.contains("tests failed")
+                && pool.iter().any(|mv| s_snag.contains(mv)),
+            "HitSnag missing ticket/snag or {ty:?} move: {s_snag}"
         );
         assert_eq!(t_snag, SpeechTone::Snag);
         assert!(
-            s_done.contains("PROJ-123") && s_done.contains("+28 XP"),
-            "Finished missing ticket/XP for {ty:?}: {s_done}"
+            s_done.contains("PROJ-123")
+                && s_done.contains("+28 XP")
+                && pool.iter().any(|mv| s_done.contains(mv)),
+            "Finished missing ticket/XP or {ty:?} move: {s_done}"
         );
         assert_eq!(t_done, SpeechTone::Done);
         assert!(
-            s_commit.contains("PROJ-123") && s_commit.contains("fix OAuth refresh"),
-            "Committed missing ticket/subject for {ty:?}: {s_commit}"
+            s_commit.contains("PROJ-123")
+                && s_commit.contains("fix OAuth refresh")
+                && pool.iter().any(|mv| s_commit.contains(mv)),
+            "Committed missing ticket/subject or {ty:?} move: {s_commit}"
         );
     }
+
+    // Dual-type task speech (e.g. Charizard: Fire + Flying) draws moves from both types
+    let fire_pool = moves_for_type(PokemonType::Fire);
+    let flying_pool = moves_for_type(PokemonType::Flying);
+    let mut saw_fire = false;
+    let mut saw_flying = false;
+    for seed in 0..40 {
+        let (line, _) = pick_task_speech(
+            TaskSpeechEvent::Starting { ctx: &ctx },
+            &[PokemonType::Fire, PokemonType::Flying],
+            seed,
+        );
+        if fire_pool.iter().any(|mv| line.contains(mv)) {
+            saw_fire = true;
+        }
+        if flying_pool.iter().any(|mv| line.contains(mv)) {
+            saw_flying = true;
+        }
+    }
+    assert!(saw_fire && saw_flying, "expected both Fire and Flying moves for dual-type partner");
 
     // Honest active-app fallback when zero task/ticket/file context exists (e.g. Claude Desktop)
     let desk_ctx = TaskContext {
@@ -4584,19 +4642,34 @@ fn task_aware_speech_five_states_all_18_types_honest_app_fallback_and_milestone_
         app_name: "Claude Desktop".to_string(),
         multi_session: false,
     };
-    let (desk_doing, _) =
-        pick_task_speech(TaskSpeechEvent::Doing { ctx: &desk_ctx }, Some(PokemonType::Fire), 0);
-    let (desk_done, _) = pick_task_speech(
-        TaskSpeechEvent::Finished {
-            ctx: &desk_ctx,
-            exp: 28,
-            coins: 40,
-        },
-        Some(PokemonType::Fire),
-        0,
-    );
-    assert!(desk_doing.contains("Claude Desktop") && !desk_doing.contains("bug"));
-    assert!(desk_done.contains("Claude Desktop") && !desk_done.contains("bug"));
+    for seed in 0..9 {
+        let (desk_start, _) = pick_task_speech(
+            TaskSpeechEvent::Starting { ctx: &desk_ctx },
+            &[PokemonType::Fire],
+            seed,
+        );
+        let (desk_doing, _) = pick_task_speech(
+            TaskSpeechEvent::Doing { ctx: &desk_ctx },
+            &[PokemonType::Fire],
+            seed,
+        );
+        let (desk_done, _) = pick_task_speech(
+            TaskSpeechEvent::Finished {
+                ctx: &desk_ctx,
+                exp: 28,
+                coins: 40,
+            },
+            &[PokemonType::Fire],
+            seed,
+        );
+        assert!(desk_start.contains("in Claude Desktop") && !desk_start.contains("bug"));
+        assert!(desk_doing.contains("in Claude Desktop") && !desk_doing.contains("bug"));
+        assert!(
+            desk_done.contains("in Claude Desktop")
+                && !desk_done.contains("bug")
+                && !desk_done.contains("KO'd Claude Desktop")
+        );
+    }
 
     // Rare game milestone (LevelUp) retains priority over routine task completion on the same tick
     let dex = Pokedex::load(&[1]).unwrap();
@@ -4614,7 +4687,7 @@ fn task_aware_speech_five_states_all_18_types_honest_app_fallback_and_milestone_
         &lvl_res,
         Some(TaskSignalKind::AiTurn),
         Some(&ctx),
-        Some(PokemonType::Fire),
+        &[PokemonType::Fire],
         &dex,
         &cfg,
     );

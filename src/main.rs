@@ -367,17 +367,20 @@ fn run() -> Result<i32> {
     Ok(0)
 }
 
-fn active_partner_primary_type(
+fn active_partner_types(
     paths: &AppPaths,
     config: &AppConfig,
-) -> Option<poke_core::data::species::PokemonType> {
+) -> Vec<poke_core::data::species::PokemonType> {
     if !paths.db_file.exists() {
-        return None;
+        return Vec::new();
     }
-    let species_id = Store::open(&paths.db_file, &config.trainer_name)
+    let Some(species_id) = Store::open(&paths.db_file, &config.trainer_name)
         .ok()
-        .and_then(|s| s.active_partner_species_id().ok().flatten())?;
-    Pokedex::primary_type_for_species(species_id)
+        .and_then(|s| s.active_partner_species_id().ok().flatten())
+    else {
+        return Vec::new();
+    };
+    Pokedex::types_for_species(species_id).unwrap_or_default()
 }
 
 fn handle_hook_emit(
@@ -472,13 +475,13 @@ fn handle_hook_emit_with_paths(
         {
             let (task_ctx, should_speak) = tracker.observe(upd, now);
             if should_speak {
-                let ptype = active_partner_primary_type(paths, config);
+                let ptypes = active_partner_types(paths, config);
                 let speech_ev = if upd.phase == TaskPhase::HitSnag {
                     TaskSpeechEvent::HitSnag { ctx: &task_ctx }
                 } else {
                     TaskSpeechEvent::Starting { ctx: &task_ctx }
                 };
-                let (line, tone) = random_task_speech(speech_ev, ptype);
+                let (line, tone) = random_task_speech(speech_ev, &ptypes);
                 let display = tracker.active_display(now);
                 let _ = pet::write_cli_mood_with_task(
                     paths,
@@ -498,16 +501,17 @@ fn handle_hook_emit_with_paths(
     let pokedex = Pokedex::load(&config.gameplay.enabled_generations)?;
     let res = GameEngine::award_signal_event(&mut store, &pokedex, config, &sig)?;
     if res.exp_gained > 0 {
-        let ptype = res
+        let ptypes = res
             .partner_species_id
             .and_then(|id| pokedex.get(id))
-            .map(|s| s.primary_type());
+            .map(|s| s.types.as_slice())
+            .unwrap_or(&[]);
         let task_ctx = sig.task_update.as_ref().map(|upd| tracker.observe(upd, now).0);
         let (toast, mood, tone) = pet::speech_from_award_with_task(
             &res,
             Some(sig.kind),
             task_ctx.as_ref(),
-            ptype,
+            ptypes,
             &pokedex,
             config,
         );
@@ -710,7 +714,7 @@ fn handle_task_command(
 
     // Notify running floating pet immediately if available
     if config.hud.pet_speech && config.hud.task_aware_speech {
-        let ptype = active_partner_primary_type(paths, config);
+        let ptypes = active_partner_types(paths, config);
         let now = Instant::now();
         let mut tracker = SessionTaskTracker::new(config.hud.custom_ticket_pattern.clone());
         tracker.set_pinned_task(Some(pin.clone()));
@@ -726,7 +730,7 @@ fn handle_task_command(
             cwd_hint: None,
         };
         let (ctx, _) = tracker.observe(&upd, now);
-        let (line, tone) = random_task_speech(TaskSpeechEvent::Starting { ctx: &ctx }, ptype);
+        let (line, tone) = random_task_speech(TaskSpeechEvent::Starting { ctx: &ctx }, &ptypes);
         let _ = pet::write_cli_mood_with_task(
             paths,
             "pinned",
@@ -941,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn p6_active_partner_primary_type_skips_missing_db_and_reads_existing_partner() {
+    fn p6_active_partner_types_skips_missing_db_and_reads_mono_and_dual_type_partners() {
         use poke_core::data::species::PokemonType;
 
         let tmp = tempfile::TempDir::new().unwrap();
@@ -956,11 +960,11 @@ mod tests {
         };
         let cfg = AppConfig::default();
 
-        // Missing DB file -> returns None without creating save.db
-        assert_eq!(active_partner_primary_type(&paths, &cfg), None);
+        // Missing DB file -> returns empty without creating save.db
+        assert!(active_partner_types(&paths, &cfg).is_empty());
         assert!(!paths.db_file.exists());
 
-        // Populated DB with Charmander (#4) -> returns Some(Fire) via active_partner_species_id
+        // Mono-type Charmander (#4) -> returns [Fire]
         paths.ensure_dirs().unwrap();
         let dex = Pokedex::load(&[1]).unwrap();
         let mut store = Store::open(&paths.db_file, &cfg.trainer_name).unwrap();
@@ -968,8 +972,29 @@ mod tests {
         drop(store);
 
         assert_eq!(
-            active_partner_primary_type(&paths, &cfg),
-            Some(PokemonType::Fire)
+            active_partner_types(&paths, &cfg),
+            vec![PokemonType::Fire]
+        );
+
+        // Dual-type Bulbasaur (#1) in a fresh DB -> returns [Grass, Poison]
+        let tmp2 = tempfile::TempDir::new().unwrap();
+        let root2 = tmp2.path().to_path_buf();
+        let paths2 = AppPaths {
+            config_dir: root2.join("cfg"),
+            config_file: root2.join("cfg").join("config.toml"),
+            data_dir: root2.join("data"),
+            db_file: root2.join("data").join("save.db"),
+            packs_dir: root2.join("data").join("packs"),
+            runtime_dir: root2.join("data").join("runtime"),
+        };
+        paths2.ensure_dirs().unwrap();
+        let mut store2 = Store::open(&paths2.db_file, &cfg.trainer_name).unwrap();
+        GameEngine::choose_starter(&mut store2, &dex, 1, None, 99999).unwrap();
+        drop(store2);
+
+        assert_eq!(
+            active_partner_types(&paths2, &cfg),
+            vec![PokemonType::Grass, PokemonType::Poison]
         );
     }
 }

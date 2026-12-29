@@ -672,12 +672,13 @@ impl PokeGuiApp {
         )
     }
 
-    fn partner_primary_type(&self) -> Option<PokemonType> {
+    fn partner_types(&self) -> &[PokemonType] {
         self.snapshot
             .active_partner
             .as_ref()
             .and_then(|p| self.pokedex.get(p.species_id))
-            .map(|s| s.primary_type())
+            .map(|s| s.types.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Shows direct user-action feedback (e.g. purchases, errors, evolutions) regardless of speech toggle.
@@ -694,7 +695,7 @@ impl PokeGuiApp {
         if !self.config.hud.pet_speech {
             return;
         }
-        let line = random_speech(event, self.partner_primary_type());
+        let line = random_speech(event, self.partner_types());
         let tone = if matches!(
             event,
             SpeechEvent::LevelUp { .. }
@@ -716,7 +717,7 @@ impl PokeGuiApp {
         if !self.config.hud.pet_speech || !self.config.hud.task_aware_speech {
             return;
         }
-        let (line, tone) = random_task_speech(event, self.partner_primary_type());
+        let (line, tone) = random_task_speech(event, self.partner_types());
         self.set_toast_with_tone(line, tone);
     }
 
@@ -942,16 +943,16 @@ impl PokeGuiApp {
                     ) {
                         Ok(res) if res.exp_gained > 0 => {
                             self.reload_snapshot();
-                            let ptype = res
+                            let ptypes = res
                                 .partner_species_id
                                 .and_then(|id| self.pokedex.get(id))
-                                .map(|s| s.primary_type())
-                                .or_else(|| self.partner_primary_type());
+                                .map(|s| s.types.as_slice())
+                                .unwrap_or_else(|| self.partner_types());
                             let (toast, mood, tone) = pet::speech_from_award_with_task(
                                 &res,
                                 Some(sig.kind),
                                 task_ctx.as_ref(),
-                                ptype,
+                                ptypes,
                                 &self.pokedex,
                                 &self.config,
                             );

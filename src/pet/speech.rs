@@ -61,31 +61,6 @@ pub enum TaskSpeechEvent<'a> {
     Committed { ctx: &'a TaskContext, exp: u64, coins: i64 },
 }
 
-const WORKING_GENERIC: &[&str] = &[
-    "On it! Crunching code...",
-    "Digging into this task...",
-    "Let's squash this bug!",
-    "Cooking up a clean fix...",
-    "Scanning the codebase...",
-    "Locked in—let's build!",
-];
-
-const TASK_DONE_GENERIC: &[&str] = &[
-    "Task done! Nice work!",
-    "Shipped it!",
-    "Clean turn, Trainer!",
-    "All wrapped up!",
-    "That was super effective!",
-    "Nailed it!",
-];
-
-const COMMIT_GENERIC: &[&str] = &[
-    "Committed! History saved!",
-    "Clean commit, Trainer!",
-    "Milestone locked in!",
-    "Another commit in the bag!",
-];
-
 const PETTED_LINES: &[&str] = &[
     "Hehe, that tickles!",
     "Best Trainer ever!",
@@ -99,83 +74,362 @@ const NAPPING_LINES: &[&str] = &[
     "Zzz... resting my eyes...",
 ];
 
-fn working_type_line(ty: PokemonType) -> &'static str {
+// ============================================================================
+// Iconic Pokémon Move Pools (All 18 Types, Gen 1-9 + Signature Fan-Favorites)
+// Formatted in classic Game Boy ALL CAPS (strictly ASCII).
+// ============================================================================
+
+const NORMAL_MOVES: &[&str] = &[
+    "HYPER BEAM",
+    "GIGA IMPACT",
+    "EXTREME SPEED",
+    "QUICK ATTACK",
+    "BODY SLAM",
+    "DOUBLE-EDGE",
+    "TRI ATTACK",
+    "SWIFT",
+    "SLASH",
+    "BOOMBURST",
+    "JUDGMENT",
+    "TACKLE",
+];
+
+const FIRE_MOVES: &[&str] = &[
+    "FLAMETHROWER",
+    "FIRE BLAST",
+    "FLARE BLITZ",
+    "BLAST BURN",
+    "SACRED FIRE",
+    "OVERHEAT",
+    "HEAT WAVE",
+    "EMBER",
+    "LAVA PLUME",
+    "BLUE FLARE",
+    "PYRO BALL",
+    "TORCH SONG",
+];
+
+const WATER_MOVES: &[&str] = &[
+    "HYDRO PUMP",
+    "SURF",
+    "HYDRO CANNON",
+    "WATER PULSE",
+    "SCALD",
+    "AQUA JET",
+    "WATERFALL",
+    "ORIGIN PULSE",
+    "WATER SHURIKEN",
+    "LIQUIDATION",
+    "MUDDY WATER",
+    "BUBBLE BEAM",
+];
+
+const ELECTRIC_MOVES: &[&str] = &[
+    "THUNDERBOLT",
+    "THUNDER",
+    "VOLT TACKLE",
+    "VOLT SWITCH",
+    "WILD CHARGE",
+    "DISCHARGE",
+    "THUNDER PUNCH",
+    "ZAP CANNON",
+    "ELECTRO BALL",
+    "BOLT STRIKE",
+    "PLASMA FISTS",
+    "SPARK",
+];
+
+const GRASS_MOVES: &[&str] = &[
+    "SOLAR BEAM",
+    "RAZOR LEAF",
+    "FRENZY PLANT",
+    "LEAF BLADE",
+    "ENERGY BALL",
+    "GIGA DRAIN",
+    "LEAF STORM",
+    "WOOD HAMMER",
+    "PETAL BLIZZARD",
+    "VINE WHIP",
+    "FLOWER TRICK",
+    "SEED FLARE",
+];
+
+const ICE_MOVES: &[&str] = &[
+    "ICE BEAM",
+    "BLIZZARD",
+    "ICE PUNCH",
+    "ICE SHARD",
+    "ICICLE CRASH",
+    "FREEZE-DRY",
+    "SHEER COLD",
+    "FROST BREATH",
+    "GLACIATE",
+    "GLACIAL LANCE",
+    "AURORA BEAM",
+    "AVALANCHE",
+];
+
+const FIGHTING_MOVES: &[&str] = &[
+    "CLOSE COMBAT",
+    "AURA SPHERE",
+    "DYNAMIC PUNCH",
+    "FOCUS BLAST",
+    "HIGH JUMP KICK",
+    "MACH PUNCH",
+    "CROSS CHOP",
+    "DRAIN PUNCH",
+    "SACRED SWORD",
+    "COLLISION COURSE",
+    "BRICK BREAK",
+    "SEISMIC TOSS",
+];
+
+const POISON_MOVES: &[&str] = &[
+    "SLUDGE BOMB",
+    "SLUDGE WAVE",
+    "GUNK SHOT",
+    "POISON JAB",
+    "VENOSHOCK",
+    "CROSS POISON",
+    "ACID SPRAY",
+    "BELCH",
+    "POISON FANG",
+    "MALIGNANT CHAIN",
+    "DIRE CLAW",
+];
+
+const GROUND_MOVES: &[&str] = &[
+    "EARTHQUAKE",
+    "EARTH POWER",
+    "DIG",
+    "BULLDOZE",
+    "HIGH HORSEPOWER",
+    "DRILL RUN",
+    "FISSURE",
+    "PRECIPICE BLADES",
+    "THOUSAND ARROWS",
+    "HEADLONG RUSH",
+    "SCORCHING SANDS",
+    "MUD SHOT",
+];
+
+const FLYING_MOVES: &[&str] = &[
+    "BRAVE BIRD",
+    "AIR SLASH",
+    "HURRICANE",
+    "AERIAL ACE",
+    "FLY",
+    "SKY ATTACK",
+    "ACROBATICS",
+    "AEROBLAST",
+    "DRAGON ASCENT",
+    "OBLIVION WING",
+    "DRILL PECK",
+    "WING ATTACK",
+];
+
+const PSYCHIC_MOVES: &[&str] = &[
+    "PSYCHIC",
+    "PSYSHOCK",
+    "PSYSTRIKE",
+    "PSYBEAM",
+    "FUTURE SIGHT",
+    "ZEN HEADBUTT",
+    "EXTRASENSORY",
+    "PSYCHO CUT",
+    "PSYCHO BOOST",
+    "LUSTER PURGE",
+    "PHOTON GEYSER",
+    "EXPANDING FORCE",
+];
+
+const BUG_MOVES: &[&str] = &[
+    "BUG BUZZ",
+    "X-SCISSOR",
+    "MEGAHORN",
+    "U-TURN",
+    "FIRST IMPRESSION",
+    "SIGNAL BEAM",
+    "LEECH LIFE",
+    "PIN MISSILE",
+    "SILVER WIND",
+    "ATTACK ORDER",
+    "POLLEN PUFF",
+];
+
+const ROCK_MOVES: &[&str] = &[
+    "STONE EDGE",
+    "ROCK SLIDE",
+    "POWER GEM",
+    "HEAD SMASH",
+    "ROCK WRECKER",
+    "ANCIENT POWER",
+    "ROCK BLAST",
+    "METEOR BEAM",
+    "DIAMOND STORM",
+    "ACCELEROCK",
+    "ROCK TOMB",
+];
+
+const GHOST_MOVES: &[&str] = &[
+    "SHADOW BALL",
+    "SHADOW CLAW",
+    "SHADOW SNEAK",
+    "PHANTOM FORCE",
+    "HEX",
+    "NIGHT SHADE",
+    "POLTERGEIST",
+    "SHADOW FORCE",
+    "MOONGEIST BEAM",
+    "ASTRAL BARRAGE",
+    "BITTER BLADE",
+    "SPECTRAL THIEF",
+];
+
+const DRAGON_MOVES: &[&str] = &[
+    "DRAGON PULSE",
+    "DRACO METEOR",
+    "DRAGON CLAW",
+    "OUTRAGE",
+    "DRAGON BREATH",
+    "DRAGON RUSH",
+    "ROAR OF TIME",
+    "SPACIAL REND",
+    "DRAGON DARTS",
+    "DRAGON TAIL",
+    "SCALE SHOT",
+    "CORE ENFORCER",
+];
+
+const DARK_MOVES: &[&str] = &[
+    "DARK PULSE",
+    "CRUNCH",
+    "NIGHT SLASH",
+    "SUCKER PUNCH",
+    "FOUL PLAY",
+    "KNOCK OFF",
+    "PURSUIT",
+    "THROAT CHOP",
+    "DARKEST LARIAT",
+    "WICKED BLOW",
+    "KOWTOW CLEAVE",
+    "BITE",
+];
+
+const STEEL_MOVES: &[&str] = &[
+    "FLASH CANNON",
+    "IRON TAIL",
+    "METEOR MASH",
+    "IRON HEAD",
+    "BULLET PUNCH",
+    "STEEL WING",
+    "HEAVY SLAM",
+    "GYRO BALL",
+    "SUNSTEEL STRIKE",
+    "BEHEMOTH BLADE",
+    "MAKE IT RAIN",
+    "DOOM DESIRE",
+];
+
+const FAIRY_MOVES: &[&str] = &[
+    "MOONBLAST",
+    "DAZZLING GLEAM",
+    "PLAY ROUGH",
+    "DRAINING KISS",
+    "DISARMING VOICE",
+    "FAIRY WIND",
+    "SPIRIT BREAK",
+    "LIGHT OF RUIN",
+    "FLEUR CANNON",
+    "STRANGE STEAM",
+    "MISTY EXPLOSION",
+];
+
+/// Returns the curated iconic move pool (classic Game Boy ALL CAPS) for `ty`.
+pub fn moves_for_type(ty: PokemonType) -> &'static [&'static str] {
     match ty {
-        PokemonType::Fire => "Fired up! Working on it!",
-        PokemonType::Water => "Going with the flow...",
-        PokemonType::Electric => "Zapping through this task!",
-        PokemonType::Grass => "Growing a fresh solution...",
-        PokemonType::Ice => "Staying cool—analyzing now...",
-        PokemonType::Fighting => "Sparring with this bug!",
-        PokemonType::Poison => "Neutralizing nasty bugs...",
-        PokemonType::Ground => "Building solid foundations...",
-        PokemonType::Flying => "Soaring through the files...",
-        PokemonType::Psychic => "Reading the stack trace...",
-        PokemonType::Bug => "Debugging at full speed!",
-        PokemonType::Rock => "Rock-solid focus mode!",
-        PokemonType::Ghost => "Hunting phantom bugs...",
-        PokemonType::Dragon => "Unleashing full focus!",
-        PokemonType::Dark => "Sneaking past edge cases...",
-        PokemonType::Steel => "Forging ironclad code...",
-        PokemonType::Fairy => "Adding a little magic...",
-        PokemonType::Normal => "Steady pace—working on it!",
+        PokemonType::Normal => NORMAL_MOVES,
+        PokemonType::Fire => FIRE_MOVES,
+        PokemonType::Water => WATER_MOVES,
+        PokemonType::Electric => ELECTRIC_MOVES,
+        PokemonType::Grass => GRASS_MOVES,
+        PokemonType::Ice => ICE_MOVES,
+        PokemonType::Fighting => FIGHTING_MOVES,
+        PokemonType::Poison => POISON_MOVES,
+        PokemonType::Ground => GROUND_MOVES,
+        PokemonType::Flying => FLYING_MOVES,
+        PokemonType::Psychic => PSYCHIC_MOVES,
+        PokemonType::Bug => BUG_MOVES,
+        PokemonType::Rock => ROCK_MOVES,
+        PokemonType::Ghost => GHOST_MOVES,
+        PokemonType::Dragon => DRAGON_MOVES,
+        PokemonType::Dark => DARK_MOVES,
+        PokemonType::Steel => STEEL_MOVES,
+        PokemonType::Fairy => FAIRY_MOVES,
     }
 }
 
-fn task_done_type_line(ty: PokemonType) -> &'static str {
-    match ty {
-        PokemonType::Fire => "Blazed right through it!",
-        PokemonType::Water => "Smooth sailing, Trainer!",
-        PokemonType::Electric => "Spark-fast finish!",
-        PokemonType::Grass => "Everything's blooming!",
-        PokemonType::Ice => "Cool and clean finish!",
-        PokemonType::Fighting => "Knockout turn!",
-        PokemonType::Poison => "Bug neutralized!",
-        PokemonType::Ground => "Solid landing!",
-        PokemonType::Flying => "Breezed right past it!",
-        PokemonType::Psychic => "Predicted that fix!",
-        PokemonType::Bug => "Zero bugs left standing!",
-        PokemonType::Rock => "Rock-solid result!",
-        PokemonType::Ghost => "Mystery solved!",
-        PokemonType::Dragon => "Legendary progress!",
-        PokemonType::Dark => "Slick move, Trainer!",
-        PokemonType::Steel => "Polished to a shine!",
-        PokemonType::Fairy => "Worked like a charm!",
-        PokemonType::Normal => "Clean execution!",
-    }
+/// SplitMix64 finalizer so type, move, and template choices derived from one `seed` are independent.
+fn mix_u64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
 }
 
-/// Deterministically selects a speech line for `event` given an optional primary `PokemonType`
-/// and `seed` (making dialog selection reproducible in unit tests).
+/// Deterministically selects one of the partner's types (equal 50/50 split for dual-types,
+/// falling back to `PokemonType::Normal` when no partner type is provided) and picks a move
+/// from that type's pool.
+pub fn pick_move(partner_types: &[PokemonType], seed: u64) -> &'static str {
+    let ty = if partner_types.is_empty() {
+        PokemonType::Normal
+    } else {
+        partner_types[(mix_u64(seed) as usize) % partner_types.len()]
+    };
+    let pool = moves_for_type(ty);
+    pool[(mix_u64(seed ^ 0xA5A5_5A5A_1234_5678) as usize) % pool.len()]
+}
+
+fn pick_template(seed: u64, count: usize) -> usize {
+    (mix_u64(seed ^ 0x5A5A_A5A5_8765_4321) as usize) % count
+}
+
+/// Deterministically selects a speech line for `event` given the partner's `PokemonType` slice
+/// (empty falls back to `Normal`) and `seed` (making dialog selection reproducible in unit tests).
 /// Uses only ASCII + egui-supported symbols (`★`, `♥`, `•`, `—`).
-pub fn pick_speech(event: SpeechEvent<'_>, primary_type: Option<PokemonType>, seed: u64) -> String {
+pub fn pick_speech(
+    event: SpeechEvent<'_>,
+    partner_types: &[PokemonType],
+    seed: u64,
+) -> String {
     let idx = seed as usize;
-    // Mix type-specific flair ~35% of the time when a type is available
-    let use_type_flair = primary_type.is_some() && (seed % 20) < 7;
 
     match event {
         SpeechEvent::Working => {
-            if use_type_flair
-                && let Some(ty) = primary_type
-            {
-                working_type_line(ty).to_string()
-            } else {
-                WORKING_GENERIC[idx % WORKING_GENERIC.len()].to_string()
+            let mv = pick_move(partner_types, seed);
+            match pick_template(seed, 3) {
+                0 => format!("Used {mv}!"),
+                1 => format!("Unleashed {mv}!"),
+                _ => format!("Charged up {mv}!"),
             }
         }
         SpeechEvent::TaskDone { exp, coins } => {
-            let lead = if use_type_flair
-                && let Some(ty) = primary_type
-            {
-                task_done_type_line(ty)
-            } else {
-                TASK_DONE_GENERIC[idx % TASK_DONE_GENERIC.len()]
-            };
-            format!("{lead}  +{exp} XP (+{})", format_price(coins))
+            let mv = pick_move(partner_types, seed);
+            let reward = format!("+{exp} XP (+{})", format_price(coins));
+            match pick_template(seed, 3) {
+                0 => format!("{mv} was super effective!  {reward}"),
+                1 => format!("A critical hit with {mv}!  {reward}"),
+                _ => format!("{mv} landed cleanly!  {reward}"),
+            }
         }
         SpeechEvent::GitCommit { exp, coins } => {
-            let lead = COMMIT_GENERIC[idx % COMMIT_GENERIC.len()];
-            format!("{lead}  +{exp} XP (+{})", format_price(coins))
+            let mv = pick_move(partner_types, seed);
+            let reward = format!("+{exp} XP (+{})", format_price(coins));
+            match pick_template(seed, 3) {
+                0 => format!("A critical hit! {mv} locked in the commit!  {reward}"),
+                1 => format!("Used {mv} — commit saved!  {reward}"),
+                _ => format!("{mv} was super effective — committed!  {reward}"),
+            }
         }
         SpeechEvent::WildSpawn { name, is_shiny } => {
             if is_shiny {
@@ -222,183 +476,56 @@ pub fn pick_speech(event: SpeechEvent<'_>, primary_type: Option<PokemonType>, se
 }
 
 /// Picks a randomized speech line for `event` using thread-local RNG.
-pub fn random_speech(event: SpeechEvent<'_>, primary_type: Option<PokemonType>) -> String {
+pub fn random_speech(event: SpeechEvent<'_>, partner_types: &[PokemonType]) -> String {
     let seed: u64 = rand::thread_rng().r#gen();
-    pick_speech(event, primary_type, seed)
+    pick_speech(event, partner_types, seed)
 }
 
 // ============================================================================
-// 5-State Task-Aware Speech Engine (Pokémon Type Flair + Concrete Context)
+// 5-State Task-Aware Speech Engine (Classic Battle Narrator + Real Moves)
 // Uses strictly ASCII + egui-supported symbols (`★`, `♥`, `•`, `—`).
 // ============================================================================
 
-fn starting_lead(ty: PokemonType, alt: bool) -> &'static str {
-    match (ty, alt) {
-        (PokemonType::Fire, false) => "Fired up on",
-        (PokemonType::Fire, true) => "Sparking up",
-        (PokemonType::Water, false) => "Diving into",
-        (PokemonType::Water, true) => "Flowing into",
-        (PokemonType::Electric, false) => "Zapping into",
-        (PokemonType::Electric, true) => "Supercharged for",
-        (PokemonType::Grass, false) => "Rooting into",
-        (PokemonType::Grass, true) => "Sprouting work on",
-        (PokemonType::Ice, false) => "Cool focus on",
-        (PokemonType::Ice, true) => "Crisp start on",
-        (PokemonType::Fighting, false) => "Stepping up for",
-        (PokemonType::Fighting, true) => "Ready to tackle",
-        (PokemonType::Poison, false) => "Dialing into",
-        (PokemonType::Poison, true) => "Brewing a fix for",
-        (PokemonType::Ground, false) => "Digging into",
-        (PokemonType::Ground, true) => "Laying groundwork for",
-        (PokemonType::Flying, false) => "Taking off on",
-        (PokemonType::Flying, true) => "Gliding into",
-        (PokemonType::Psychic, false) => "Locking onto",
-        (PokemonType::Psychic, true) => "Reading into",
-        (PokemonType::Bug, false) => "Zeroing in on",
-        (PokemonType::Bug, true) => "Buzzing into",
-        (PokemonType::Rock, false) => "Solid focus on",
-        (PokemonType::Rock, true) => "Locked in on",
-        (PokemonType::Ghost, false) => "Phasing into",
-        (PokemonType::Ghost, true) => "Tracking down",
-        (PokemonType::Dragon, false) => "Charging into",
-        (PokemonType::Dragon, true) => "Unleashing focus on",
-        (PokemonType::Dark, false) => "Slipping into",
-        (PokemonType::Dark, true) => "Sharpening focus on",
-        (PokemonType::Steel, false) => "Forging ahead on",
-        (PokemonType::Steel, true) => "Locking gears on",
-        (PokemonType::Fairy, false) => "Brewing up",
-        (PokemonType::Fairy, true) => "Weaving work on",
-        (PokemonType::Normal, false) => "Starting",
-        (PokemonType::Normal, true) => "Jumping onto",
-    }
-}
-
-fn doing_prefix(ty: PokemonType, alt: bool) -> &'static str {
-    match (ty, alt) {
-        (PokemonType::Fire, false) => "Fired up",
-        (PokemonType::Fire, true) => "Blazing along",
-        (PokemonType::Water, false) => "Smooth flow",
-        (PokemonType::Water, true) => "Riding the wave",
-        (PokemonType::Electric, false) => "High voltage",
-        (PokemonType::Electric, true) => "Spark mode",
-        (PokemonType::Grass, false) => "Growing steady",
-        (PokemonType::Grass, true) => "In full bloom",
-        (PokemonType::Ice, false) => "Staying cool",
-        (PokemonType::Ice, true) => "Frost-sharp",
-        (PokemonType::Fighting, false) => "Powering through",
-        (PokemonType::Fighting, true) => "All in",
-        (PokemonType::Poison, false) => "Distilling it",
-        (PokemonType::Poison, true) => "Brewing",
-        (PokemonType::Ground, false) => "Digging deep",
-        (PokemonType::Ground, true) => "Solid footing",
-        (PokemonType::Flying, false) => "Soaring along",
-        (PokemonType::Flying, true) => "Cruising",
-        (PokemonType::Psychic, false) => "Mind locked",
-        (PokemonType::Psychic, true) => "Scanning deep",
-        (PokemonType::Bug, false) => "Buzzing along",
-        (PokemonType::Bug, true) => "Full swarm",
-        (PokemonType::Rock, false) => "Rock-solid",
-        (PokemonType::Rock, true) => "Steady pace",
-        (PokemonType::Ghost, false) => "Phasing through",
-        (PokemonType::Ghost, true) => "In the shadows",
-        (PokemonType::Dragon, false) => "Full focus",
-        (PokemonType::Dragon, true) => "Dragon drive",
-        (PokemonType::Dark, false) => "Slick moves",
-        (PokemonType::Dark, true) => "Quiet focus",
-        (PokemonType::Steel, false) => "Forging ahead",
-        (PokemonType::Steel, true) => "Ironclad focus",
-        (PokemonType::Fairy, false) => "Working magic",
-        (PokemonType::Fairy, true) => "Sparkling along",
-        (PokemonType::Normal, false) => "On it",
-        (PokemonType::Normal, true) => "Steady pace",
-    }
-}
-
-fn snag_prefix(ty: PokemonType) -> &'static str {
-    match ty {
-        PokemonType::Fire => "Sparks flew",
-        PokemonType::Water => "Choppy waters",
-        PokemonType::Electric => "Short circuit",
-        PokemonType::Grass => "Tangled vines",
-        PokemonType::Ice => "Staying cool",
-        PokemonType::Fighting => "Took a hit",
-        PokemonType::Poison => "Bitter snag",
-        PokemonType::Ground => "Hit bedrock",
-        PokemonType::Flying => "Turbulence",
-        PokemonType::Psychic => "Static interference",
-        PokemonType::Bug => "Hit a knot",
-        PokemonType::Rock => "Rough patch",
-        PokemonType::Ghost => "Spooky snag",
-        PokemonType::Dragon => "Tough clash",
-        PokemonType::Dark => "Tricky trap",
-        PokemonType::Steel => "Clang",
-        PokemonType::Fairy => "Spell fizzled",
-        PokemonType::Normal => "Hit a snag",
-    }
-}
-
-fn finished_lead(ty: PokemonType, alt: bool) -> &'static str {
-    match (ty, alt) {
-        (PokemonType::Fire, false) => "Blazed through",
-        (PokemonType::Fire, true) => "Torched",
-        (PokemonType::Water, false) => "Smooth finish on",
-        (PokemonType::Water, true) => "Breezed past",
-        (PokemonType::Electric, false) => "Spark-fast finish on",
-        (PokemonType::Electric, true) => "Zapped through",
-        (PokemonType::Grass, false) => "Freshly wrapped",
-        (PokemonType::Grass, true) => "Bloomed through",
-        (PokemonType::Ice, false) => "Cool finish on",
-        (PokemonType::Ice, true) => "Cleanly iced",
-        (PokemonType::Fighting, false) => "Knockout finish on",
-        (PokemonType::Fighting, true) => "Crushed",
-        (PokemonType::Poison, false) => "Cleanly resolved",
-        (PokemonType::Poison, true) => "Neutralized",
-        (PokemonType::Ground, false) => "Solid landing on",
-        (PokemonType::Ground, true) => "Grounded",
-        (PokemonType::Flying, false) => "Breezed through",
-        (PokemonType::Flying, true) => "Soared past",
-        (PokemonType::Psychic, false) => "Nailed",
-        (PokemonType::Psychic, true) => "Solved",
-        (PokemonType::Bug, false) => "Zipped through",
-        (PokemonType::Bug, true) => "Wrapped up",
-        (PokemonType::Rock, false) => "Rock-solid finish on",
-        (PokemonType::Rock, true) => "Locked down",
-        (PokemonType::Ghost, false) => "Solved",
-        (PokemonType::Ghost, true) => "Cleared",
-        (PokemonType::Dragon, false) => "Legendary finish on",
-        (PokemonType::Dragon, true) => "Dominated",
-        (PokemonType::Dark, false) => "Slick finish on",
-        (PokemonType::Dark, true) => "Outsmarted",
-        (PokemonType::Steel, false) => "Polished",
-        (PokemonType::Steel, true) => "Forged",
-        (PokemonType::Fairy, false) => "Charmed through",
-        (PokemonType::Fairy, true) => "Sparkled through",
-        (PokemonType::Normal, false) => "Finished",
-        (PokemonType::Normal, true) => "Wrapped up",
-    }
-}
-
-/// Deterministically builds a concrete, task-aware speech line across all 5 task phases
-/// (`Starting`, `Doing`, `HitSnag`, `Finished`, `Committed`) using Pokémon-type flair
-/// and honest context fallback (`Ticket -> Topic/File/Step -> Repo/App`).
+/// Deterministically builds a concrete, task-aware battle-narrator speech line across all 5 task
+/// phases (`Starting`, `Doing`, `HitSnag`, `Finished`, `Committed`) using randomized Pokémon moves
+/// drawn equally across all of `partner_types` (defaulting to `Normal` when empty) and honest
+/// context fallback (`Ticket -> Topic/File/Step -> Repo/App`).
 pub fn pick_task_speech(
     event: TaskSpeechEvent<'_>,
-    primary_type: Option<PokemonType>,
+    partner_types: &[PokemonType],
     seed: u64,
 ) -> (String, SpeechTone) {
-    let ty = primary_type.unwrap_or(PokemonType::Normal);
-    let alt = (seed % 2) == 1;
+    let mv = pick_move(partner_types, seed);
+    let tmpl = pick_template(seed, 3);
 
     match event {
         TaskSpeechEvent::Starting { ctx } => {
             let pfx = ctx.provider_prefix();
-            let lead = starting_lead(ty, alt);
-            let subj = ctx.subject_label(true);
-            (format!("{pfx}{lead} {subj}!"), SpeechTone::Normal)
+            let has_target =
+                ctx.ticket.is_some() || ctx.topic.is_some() || ctx.repo_name.is_some();
+            let line = if has_target {
+                let subj = ctx.subject_label(true);
+                match tmpl {
+                    0 => format!("{pfx}Used {mv} on {subj}!"),
+                    1 => format!("{pfx}Unleashed {mv} on {subj}!"),
+                    _ => format!("{pfx}Struck {subj} with {mv}!"),
+                }
+            } else {
+                match tmpl {
+                    0 => format!("{pfx}Used {mv} in {}!", ctx.app_name),
+                    1 => format!("{pfx}Unleashed {mv} in {}!", ctx.app_name),
+                    _ => format!("{pfx}Charged up {mv} in {}!", ctx.app_name),
+                }
+            };
+            (line, SpeechTone::Normal)
         }
         TaskSpeechEvent::Doing { ctx } => {
             let pfx = ctx.provider_prefix();
-            let lead = doing_prefix(ty, alt);
+            let lead = match tmpl {
+                0 => format!("Used {mv}"),
+                1 => format!("Chained {mv}"),
+                _ => format!("Kept up {mv}"),
+            };
             let body = if let Some(ref action) = ctx.action {
                 let act_phrase = action.short_phrase();
                 match (ctx.ticket.as_deref(), ctx.topic.as_deref(), ctx.repo_name.as_deref()) {
@@ -415,37 +542,54 @@ pub fn pick_task_speech(
                 format!("{lead} on {subj}...")
             } else {
                 // Honest active-app fallback (never fake "Let's squash this bug!")
-                format!("{lead} with you in {}...", ctx.app_name)
+                format!("{lead} in {}...", ctx.app_name)
             };
             (format!("{pfx}{body}"), SpeechTone::Normal)
         }
         TaskSpeechEvent::HitSnag { ctx } => {
             let pfx = ctx.provider_prefix();
-            let lead = snag_prefix(ty);
             let snag = ctx.snag.as_deref().unwrap_or("command failed");
             let subj = ctx.subject_label(false);
-            (format!("{pfx}{lead} — {snag} on {subj}!"), SpeechTone::Snag)
+            let line = match tmpl {
+                0 => format!("{pfx}{mv} missed! — {snag} on {subj}!"),
+                1 => format!("{pfx}{mv} wasn't very effective... — {snag} on {subj}!"),
+                _ => format!("{pfx}Recoil from {mv}! — {snag} on {subj}!"),
+            };
+            (line, SpeechTone::Snag)
         }
         TaskSpeechEvent::Finished { ctx, exp, coins } => {
             let pfx = ctx.provider_prefix();
-            let lead = finished_lead(ty, alt);
-            let subj = match (ctx.ticket.as_deref(), ctx.topic.as_deref()) {
-                (Some(tk), Some(tp)) if tp.chars().count() <= 64 => format!("{tk} ({tp})"),
-                (Some(tk), Some(tp)) => format!("{tk} ({})", truncate_words(tp, 64)),
-                (Some(tk), None) => tk.to_string(),
-                (None, Some(tp)) => truncate_words(tp, 84),
-                (None, None) => ctx
-                    .repo_name
-                    .clone()
-                    .unwrap_or_else(|| ctx.app_name.clone()),
+            let reward = format!("+{exp} XP (+{})", format_price(coins));
+            let has_target =
+                ctx.ticket.is_some() || ctx.topic.is_some() || ctx.repo_name.is_some();
+            let line = if has_target {
+                let subj = match (ctx.ticket.as_deref(), ctx.topic.as_deref()) {
+                    (Some(tk), Some(tp)) if tp.chars().count() <= 64 => format!("{tk} ({tp})"),
+                    (Some(tk), Some(tp)) => format!("{tk} ({})", truncate_words(tp, 64)),
+                    (Some(tk), None) => tk.to_string(),
+                    (None, Some(tp)) => truncate_words(tp, 84),
+                    (None, None) => ctx
+                        .repo_name
+                        .clone()
+                        .unwrap_or_else(|| ctx.app_name.clone()),
+                };
+                match tmpl {
+                    0 => format!("{pfx}{mv} was super effective on {subj}!  {reward}"),
+                    1 => format!("{pfx}A critical hit! {mv} cleared {subj}!  {reward}"),
+                    _ => format!("{pfx}{mv} KO'd {subj}!  {reward}"),
+                }
+            } else {
+                match tmpl {
+                    0 => format!("{pfx}{mv} was super effective in {}!  {reward}", ctx.app_name),
+                    1 => format!("{pfx}A critical hit with {mv} in {}!  {reward}", ctx.app_name),
+                    _ => format!("{pfx}{mv} finished strong in {}!  {reward}", ctx.app_name),
+                }
             };
-            (
-                format!("{pfx}{lead} {subj}!  +{exp} XP (+{})", format_price(coins)),
-                SpeechTone::Done,
-            )
+            (line, SpeechTone::Done)
         }
         TaskSpeechEvent::Committed { ctx, exp, coins } => {
             let pfx = ctx.provider_prefix();
+            let reward = format!("+{exp} XP (+{})", format_price(coins));
             let detail = match (ctx.ticket.as_deref(), ctx.commit_subject.as_deref()) {
                 (Some(tk), Some(subj)) => {
                     if subj.to_ascii_lowercase().contains(&tk.to_ascii_lowercase()) {
@@ -461,13 +605,12 @@ pub fn pick_task_speech(
                     .clone()
                     .unwrap_or_else(|| ctx.app_name.clone()),
             };
-            (
-                format!(
-                    "{pfx}Committed {detail}!  +{exp} XP (+{})",
-                    format_price(coins)
-                ),
-                SpeechTone::Done,
-            )
+            let line = match tmpl {
+                0 => format!("{pfx}A critical hit! {mv} committed {detail}!  {reward}"),
+                1 => format!("{pfx}Used {mv} — committed {detail}!  {reward}"),
+                _ => format!("{pfx}{mv} was super effective — committed {detail}!  {reward}"),
+            };
+            (line, SpeechTone::Done)
         }
     }
 }
@@ -475,8 +618,8 @@ pub fn pick_task_speech(
 /// Picks a randomized 5-state task-aware speech line using thread-local RNG.
 pub fn random_task_speech(
     event: TaskSpeechEvent<'_>,
-    primary_type: Option<PokemonType>,
+    partner_types: &[PokemonType],
 ) -> (String, SpeechTone) {
     let seed: u64 = rand::thread_rng().r#gen();
-    pick_task_speech(event, primary_type, seed)
+    pick_task_speech(event, partner_types, seed)
 }
