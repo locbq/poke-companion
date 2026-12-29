@@ -641,10 +641,10 @@ mod tests {
         let mut store = Store::open(&db_path, "Red").unwrap();
         let dex = Pokedex::load(&[1, 2]).unwrap();
         let cfg = AppConfig::default();
-        // Slowpoke at Lv 37 with Link Cable in bag, holding Everstone
+        // Slowpoke at Lv 37 with King's Rock in bag, holding Everstone
         insert_mon(&mut store, 79, 37, true);
         store
-            .transact(|tx| crate::db::add_inventory(tx, "link_cable", 1))
+            .transact(|tx| crate::db::add_inventory(tx, "kings_rock", 1))
             .unwrap();
 
         let snap = store.load_snapshot().unwrap();
@@ -727,10 +727,10 @@ mod tests {
         let mut store = Store::open(&db_path, "Red").unwrap();
         let dex = Pokedex::load(&[1, 2]).unwrap();
         let cfg = AppConfig::default();
-        // Slowpoke (#79) at Lv 37 + Link Cable -> Slowbro (80, Level) AND Slowking (199, Link Cable)
+        // Slowpoke (#79) at Lv 37 + King's Rock -> Slowbro (80, Level) AND Slowking (199, King's Rock)
         insert_mon(&mut store, 79, 37, false);
         store
-            .transact(|tx| crate::db::add_inventory(tx, "link_cable", 1))
+            .transact(|tx| crate::db::add_inventory(tx, "kings_rock", 1))
             .unwrap();
 
         let snap = store.load_snapshot().unwrap();
@@ -748,7 +748,7 @@ mod tests {
         assert_eq!(picker[0].to_species_id, 80);
         assert_eq!(picker[0].consumed_item, None);
         assert_eq!(picker[1].to_species_id, 199);
-        assert_eq!(picker[1].consumed_item.as_deref(), Some("link_cable"));
+        assert_eq!(picker[1].consumed_item.as_deref(), Some("kings_rock"));
 
         // Choose Slowking (second option)
         state
@@ -761,7 +761,7 @@ mod tests {
             BoxAction::TriggerEvolution(p) => {
                 assert_eq!(p.from_species_id, 79);
                 assert_eq!(p.to_species_id, 199);
-                assert_eq!(p.consumed_item.as_deref(), Some("link_cable"));
+                assert_eq!(p.consumed_item.as_deref(), Some("kings_rock"));
             }
             other => panic!("expected Slowking TriggerEvolution, got {other:?}"),
         }

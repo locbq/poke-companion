@@ -70,9 +70,41 @@ VALID_SHOP_EVO_ITEMS = {
     "sun_stone",
     "prism_stone",
     "link_cable",
+    "kings_rock",
+    "metal_coat",
+    "dragon_scale",
+    "upgrade",
+    "deep_sea_tooth",
+    "deep_sea_scale",
+    "protector",
+    "electirizer",
+    "magmarizer",
+    "dubious_disc",
+    "reaper_cloth",
+    "prism_scale",
+    "sachet",
+    "whipped_dream",
 }
 
-# Official PokéAPI item sprites for all 12 PokéMart items (id, shop_key, pokeapi_item_slug)
+TRADE_HELD_ITEM_MAP = {
+    "kings_rock": "kings_rock",
+    "metal_coat": "metal_coat",
+    "dragon_scale": "dragon_scale",
+    "up_grade": "upgrade",
+    "upgrade": "upgrade",
+    "deep_sea_tooth": "deep_sea_tooth",
+    "deep_sea_scale": "deep_sea_scale",
+    "protector": "protector",
+    "electirizer": "electirizer",
+    "magmarizer": "magmarizer",
+    "dubious_disc": "dubious_disc",
+    "reaper_cloth": "reaper_cloth",
+    "prism_scale": "prism_scale",
+    "sachet": "sachet",
+    "whipped_dream": "whipped_dream",
+}
+
+# Official PokéAPI item sprites for all 49 PokéMart items (id, shop_key, pokeapi_item_slug)
 SHOP_ITEM_SPRITES = [
     (1, "poke_ball", "poke-ball"),
     (2, "great_ball", "great-ball"),
@@ -86,6 +118,43 @@ SHOP_ITEM_SPRITES = [
     (10, "prism_stone", "shiny-stone"),
     (11, "link_cable", "linking-cord"),
     (12, "everstone", "everstone"),
+    (13, "kings_rock", "kings-rock"),
+    (14, "metal_coat", "metal-coat"),
+    (15, "dragon_scale", "dragon-scale"),
+    (16, "upgrade", "up-grade"),
+    (17, "deep_sea_tooth", "deep-sea-tooth"),
+    (18, "deep_sea_scale", "deep-sea-scale"),
+    (19, "protector", "protector"),
+    (20, "electirizer", "electirizer"),
+    (21, "magmarizer", "magmarizer"),
+    (22, "dubious_disc", "dubious-disc"),
+    (23, "reaper_cloth", "reaper-cloth"),
+    (24, "prism_scale", "prism-scale"),
+    (25, "sachet", "sachet"),
+    (26, "whipped_dream", "whipped-dream"),
+    (27, "master_ball", "master-ball"),
+    (28, "premier_ball", "premier-ball"),
+    (29, "heal_ball", "heal-ball"),
+    (30, "net_ball", "net-ball"),
+    (31, "dive_ball", "dive-ball"),
+    (32, "nest_ball", "nest-ball"),
+    (33, "repeat_ball", "repeat-ball"),
+    (34, "timer_ball", "timer-ball"),
+    (35, "luxury_ball", "luxury-ball"),
+    (36, "quick_ball", "quick-ball"),
+    (37, "dusk_ball", "dusk-ball"),
+    (38, "dream_ball", "dream-ball"),
+    (39, "beast_ball", "beast-ball"),
+    (40, "fast_ball", "fast-ball"),
+    (41, "level_ball", "level-ball"),
+    (42, "lure_ball", "lure-ball"),
+    (43, "heavy_ball", "heavy-ball"),
+    (44, "love_ball", "love-ball"),
+    (45, "friend_ball", "friend-ball"),
+    (46, "moon_ball", "moon-ball"),
+    (47, "safari_ball", "safari-ball"),
+    (48, "sport_ball", "sport-ball"),
+    (49, "cherish_ball", "cherish-ball"),
 ]
 
 # Official PokéAPI Gen IX (Scarlet & Violet) type badge PNGs (pokeapi_type_id, canonical_key)
@@ -120,19 +189,19 @@ EVOLUTION_OVERRIDES = {
     ],
     # Primeape -> Annihilape
     57: [{"to": 979, "trigger": "level", "level": 38}],
-    # Poliwhirl -> Poliwrath (Water Stone) | Politoed (Link Cable)
+    # Poliwhirl -> Poliwrath (Water Stone) | Politoed (King's Rock)
     61: [
         {"to": 62, "trigger": "item", "item": "water_stone"},
-        {"to": 186, "trigger": "link_cable", "item": "link_cable"},
+        {"to": 186, "trigger": "item", "item": "kings_rock"},
     ],
-    # Slowpoke -> Slowbro (Lv 37) | Slowking (Link Cable)
+    # Slowpoke -> Slowbro (Lv 37) | Slowking (King's Rock)
     79: [
         {"to": 80, "trigger": "level", "level": 37},
-        {"to": 199, "trigger": "link_cable", "item": "link_cable"},
+        {"to": 199, "trigger": "item", "item": "kings_rock"},
     ],
-    # Scyther -> Scizor (Link Cable) | Kleavor (Prism Stone)
+    # Scyther -> Scizor (Metal Coat) | Kleavor (Prism Stone)
     123: [
-        {"to": 212, "trigger": "link_cable", "item": "link_cable"},
+        {"to": 212, "trigger": "item", "item": "metal_coat"},
         {"to": 900, "trigger": "item", "item": "prism_stone"},
     ],
     # Eevee -> All 8 Eeveelutions reachable via stones
@@ -182,15 +251,17 @@ EVOLUTION_OVERRIDES = {
         {"to": 291, "trigger": "level", "level": 20},
         {"to": 292, "trigger": "level", "level": 20},
     ],
+    # Feebas -> Milotic (Prism Scale)
+    349: [{"to": 350, "trigger": "item", "item": "prism_scale"}],
     # Snorunt -> Glalie (Lv 42) | Froslass (Prism Stone)
     361: [
         {"to": 362, "trigger": "level", "level": 42},
         {"to": 478, "trigger": "item", "item": "prism_stone"},
     ],
-    # Clamperl -> Huntail (Link Cable) | Gorebyss (Prism Stone)
+    # Clamperl -> Huntail (Deep Sea Tooth) | Gorebyss (Deep Sea Scale)
     366: [
-        {"to": 367, "trigger": "link_cable", "item": "link_cable"},
-        {"to": 368, "trigger": "item", "item": "prism_stone"},
+        {"to": 367, "trigger": "item", "item": "deep_sea_tooth"},
+        {"to": 368, "trigger": "item", "item": "deep_sea_scale"},
     ],
     # Burmy -> Wormadam | Mothim (both selectable at Lv 20)
     412: [
@@ -239,6 +310,8 @@ def normalize_evo_item(raw_name: str) -> str:
     slug = raw_name.strip().lower().replace("-", "_")
     if slug in {"fire_stone", "water_stone", "thunder_stone", "leaf_stone", "moon_stone", "sun_stone"}:
         return slug
+    if slug in TRADE_HELD_ITEM_MAP:
+        return TRADE_HELD_ITEM_MAP[slug]
     return "prism_stone"
 
 
@@ -376,9 +449,20 @@ def parse_evolution_chain(chain_node: dict, out: dict[int, list[dict]]) -> None:
             if to_id is None or not (1 <= to_id <= 1025):
                 continue
             details = child.get("evolution_details", []) or []
+            trade_held_key = None
+            for d in details:
+                if (d.get("trigger") or {}).get("name") == "trade":
+                    raw_held = (d.get("held_item") or {}).get("name")
+                    if raw_held:
+                        slug = raw_held.strip().lower().replace("-", "_")
+                        if slug in TRADE_HELD_ITEM_MAP:
+                            trade_held_key = TRADE_HELD_ITEM_MAP[slug]
+                            break
             detail = details[0] if details else {}
             trig = (detail.get("trigger") or {}).get("name", "level-up")
-            if trig == "trade":
+            if trade_held_key is not None:
+                rule = {"to": to_id, "trigger": "item", "item": trade_held_key}
+            elif trig == "trade":
                 rule = {"to": to_id, "trigger": "link_cable", "item": "link_cable"}
             elif trig == "use-item":
                 raw_item = (detail.get("item") or {}).get("name", "prism-stone")

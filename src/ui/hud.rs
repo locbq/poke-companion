@@ -192,9 +192,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>)
     let streak_mult = streak_multiplier(p.streak_days);
     let caught = state.snapshot.caught_species_count();
     let total_dex = state.pokedex.count();
-    let balls = state.snapshot.item_qty("poke_ball")
-        + state.snapshot.item_qty("great_ball")
-        + state.snapshot.item_qty("ultra_ball");
+    let balls = crate::game::shop::total_ball_count(&state.snapshot.inventory);
 
     let meta_para = Paragraph::new(vec![
         Line::from(vec![

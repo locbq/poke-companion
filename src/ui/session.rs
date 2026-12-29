@@ -1167,7 +1167,7 @@ enum SessionModal {
     Box(BoxViewState),
     Dex(DexViewState),
     Mart(MartViewState),
-    BallPicker,
+    BallPicker(usize),
 }
 
 fn should_draw_wrapped_frame(
@@ -1197,7 +1197,7 @@ fn sync_modal_with_snapshot(
     modal: &mut SessionModal,
     snapshot: &crate::db::models::TrainerSnapshot,
 ) -> bool {
-    if snapshot.wild_encounter.is_none() && matches!(modal, SessionModal::BallPicker) {
+    if snapshot.wild_encounter.is_none() && matches!(modal, SessionModal::BallPicker(_)) {
         *modal = SessionModal::None;
         true
     } else {
@@ -1223,7 +1223,7 @@ fn handle_modal_paste(modal: &mut SessionModal, text: &str) -> bool {
                 false
             }
         }
-        SessionModal::Mart(_) | SessionModal::BallPicker | SessionModal::None => false,
+        SessionModal::Mart(_) | SessionModal::BallPicker(_) | SessionModal::None => false,
     }
 }
 
@@ -1545,51 +1545,120 @@ pub fn run_wrapped_session(
                         let r = centered_rect(80, 80, full_area);
                         st.render(frame, r, &snapshot, true);
                     }
-                    SessionModal::BallPicker => {
-                        let r = centered_rect(54, 30, full_area);
+                    SessionModal::BallPicker(sel) => {
+                        use crate::game::encounter::{
+                            build_catch_context_now, effective_ball_catch_bonus,
+                        };
+                        use crate::game::shop::all_pokeball_items;
+                        use crate::ui::{EXP_CYAN, HP_GREEN};
+                        use ratatui::style::Color;
+                        use ratatui::widgets::{List, ListItem, ListState};
+
+                        let r = centered_rect(68, 56, full_area);
                         frame.render_widget(Clear, r);
-                        let p_qty = snapshot.item_qty("poke_ball");
-                        let g_qty = snapshot.item_qty("great_ball");
-                        let u_qty = snapshot.item_qty("ultra_ball");
+                        let owned_balls: Vec<_> = all_pokeball_items()
+                            .filter_map(|item| {
+                                let qty = snapshot.item_qty(item.key);
+                                (qty > 0).then_some((item, qty))
+                            })
+                            .collect();
+                        if !owned_balls.is_empty() && *sel >= owned_balls.len() {
+                            *sel = owned_balls.len() - 1;
+                        }
                         let wild_name = snapshot
                             .wild_encounter
                             .as_ref()
                             .and_then(|w| pokedex.get(w.species_id))
                             .map(|s| s.name.as_str())
                             .unwrap_or("Wild Pokemon");
-                        let para = Paragraph::new(vec![
-                            Line::from(Span::styled(
-                                format!("Throw a Ball at wild {wild_name}!"),
-                                Style::default().fg(GB_GOLD).add_modifier(Modifier::BOLD),
-                            )),
-                            Line::raw(""),
-                            Line::from(Span::styled(
-                                format!("[1] Poke Ball  (1.0x) — Owned: {p_qty}"),
-                                Style::default().fg(SOFT_WHITE),
-                            )),
-                            Line::from(Span::styled(
-                                format!("[2] Great Ball (1.6x) — Owned: {g_qty}"),
-                                Style::default().fg(SOFT_WHITE),
-                            )),
-                            Line::from(Span::styled(
-                                format!("[3] Ultra Ball (2.4x) — Owned: {u_qty}"),
-                                Style::default().fg(SOFT_WHITE),
-                            )),
-                            Line::raw(""),
-                            Line::from(Span::styled(
-                                "[Enter] Quick Throw  •  [r] Run Away  •  [Esc] Cancel",
-                                Style::default().fg(MUTED),
-                            )),
-                        ])
-                        .alignment(Alignment::Center)
-                        .wrap(Wrap { trim: true })
-                        .block(
-                            Block::default()
-                                .borders(Borders::ALL)
-                                .border_style(Style::default().fg(GB_GOLD))
-                                .title(" Catch Wild Pokemon "),
-                        );
-                        frame.render_widget(para, r);
+                        let catch_ctx = snapshot.wild_encounter.as_ref().and_then(|w| {
+                            let caught = snapshot
+                                .pokedex
+                                .get(&w.species_id)
+                                .is_some_and(|e| e.caught);
+                            build_catch_context_now(
+                                w,
+                                pokedex,
+                                snapshot.active_partner.as_ref(),
+                                caught,
+                            )
+                        });
+
+                        let outer = Block::default()
+                            .borders(Borders::ALL)
+                            .border_style(Style::default().fg(GB_GOLD))
+                            .title(format!(" Catch Wild {wild_name} "));
+                        let inner = outer.inner(r);
+                        frame.render_widget(outer, r);
+
+                        let parts = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Min(4), Constraint::Length(2)])
+                            .split(inner);
+
+                        if owned_balls.is_empty() {
+                            let empty = Paragraph::new(vec![
+                                Line::raw(""),
+                                Line::from(Span::styled(
+                                    "You have no Poke Balls! Press [Esc] then [m] to visit PokeMart.",
+                                    Style::default().fg(SOFT_WHITE),
+                                )),
+                            ])
+                            .alignment(Alignment::Center)
+                            .wrap(Wrap { trim: true });
+                            frame.render_widget(empty, parts[0]);
+                        } else {
+                            let items: Vec<ListItem> = owned_balls
+                                .iter()
+                                .map(|(item, qty)| {
+                                    let bonus = catch_ctx
+                                        .as_ref()
+                                        .map(|c| effective_ball_catch_bonus(item.key, c));
+                                    let reason = bonus
+                                        .as_ref()
+                                        .map(|b| b.reason.as_str())
+                                        .unwrap_or(item.description);
+                                    let col = if item.key == "master_ball" {
+                                        GB_GOLD
+                                    } else if bonus.as_ref().is_some_and(|b| b.bonus_active) {
+                                        HP_GREEN
+                                    } else {
+                                        SOFT_WHITE
+                                    };
+                                    ListItem::new(Line::from(vec![
+                                        Span::styled(
+                                            format!("{:<14}", item.name),
+                                            Style::default()
+                                                .fg(col)
+                                                .add_modifier(Modifier::BOLD),
+                                        ),
+                                        Span::styled(
+                                            format!(" x{qty:<3} "),
+                                            Style::default().fg(EXP_CYAN),
+                                        ),
+                                        Span::styled(reason.to_string(), Style::default().fg(MUTED)),
+                                    ]))
+                                })
+                                .collect();
+                            let mut list_state = ListState::default();
+                            list_state.select(Some(*sel));
+                            let list = List::new(items)
+                                .highlight_style(
+                                    Style::default()
+                                        .bg(Color::Rgb(46, 54, 74))
+                                        .fg(GB_GOLD)
+                                        .add_modifier(Modifier::BOLD),
+                                )
+                                .highlight_symbol("▶ ");
+                            frame.render_stateful_widget(list, parts[0], &mut list_state);
+                        }
+
+                        let footer = Paragraph::new(Line::from(Span::styled(
+                            "[↑↓] Select  •  [Enter] Throw  •  [q] Quick Throw  •  [r] Run  •  [Esc] Cancel",
+                            Style::default().fg(MUTED),
+                        )))
+                        .alignment(Alignment::Center);
+                        frame.render_widget(footer, parts[1]);
                     }
                 }
 
@@ -1688,85 +1757,93 @@ pub fn run_wrapped_session(
                                     modal = SessionModal::None;
                                 }
                             }
-                            SessionModal::BallPicker => match key.code {
-                                KeyCode::Esc => modal = SessionModal::None,
-                                KeyCode::Enter => {
-                                    if let Some(ball) = GameEngine::best_available_ball(&snapshot) {
-                                        attempt_catch(
+                            SessionModal::BallPicker(sel) => {
+                                let owned_keys: Vec<&'static str> =
+                                    crate::game::shop::all_pokeball_items()
+                                        .filter(|item| snapshot.item_qty(item.key) > 0)
+                                        .map(|item| item.key)
+                                        .collect();
+                                if !owned_keys.is_empty() && *sel >= owned_keys.len() {
+                                    *sel = owned_keys.len() - 1;
+                                }
+                                match key.code {
+                                    KeyCode::Esc => modal = SessionModal::None,
+                                    KeyCode::Up | KeyCode::Char('k') => {
+                                        *sel = sel.saturating_sub(1);
+                                    }
+                                    KeyCode::Down | KeyCode::Char('j') => {
+                                        if *sel + 1 < owned_keys.len() {
+                                            *sel += 1;
+                                        }
+                                    }
+                                    KeyCode::Enter => {
+                                        if let Some(&ball) = owned_keys.get(*sel) {
+                                            attempt_catch(
+                                                store,
+                                                pokedex,
+                                                config,
+                                                ball,
+                                                &mut catch_anim,
+                                                &mut detector,
+                                                &mut toast,
+                                                &mut snapshot,
+                                                &mut known_revision,
+                                            );
+                                        } else {
+                                            set_toast(
+                                                &mut toast,
+                                                "Out of Poke Balls! Press [m] for PokeMart."
+                                                    .to_string(),
+                                                4,
+                                            );
+                                        }
+                                        modal = SessionModal::None;
+                                    }
+                                    KeyCode::Char('q') => {
+                                        if let Some(ball) =
+                                            GameEngine::best_available_ball(&snapshot)
+                                        {
+                                            attempt_catch(
+                                                store,
+                                                pokedex,
+                                                config,
+                                                ball,
+                                                &mut catch_anim,
+                                                &mut detector,
+                                                &mut toast,
+                                                &mut snapshot,
+                                                &mut known_revision,
+                                            );
+                                        } else {
+                                            set_toast(
+                                                &mut toast,
+                                                "No standard Poke Balls! Select a ball or press [m] for PokeMart."
+                                                    .to_string(),
+                                                4,
+                                            );
+                                        }
+                                        modal = SessionModal::None;
+                                    }
+                                    KeyCode::Char('r') => {
+                                        let expected_id = snapshot
+                                            .wild_encounter
+                                            .as_ref()
+                                            .map(|w| w.encounter_id);
+                                        let _ = GameEngine::dismiss_wild_encounter_for(
                                             store,
-                                            pokedex,
-                                            config,
-                                            ball,
-                                            &mut catch_anim,
-                                            &mut detector,
-                                            &mut toast,
+                                            expected_id,
+                                        );
+                                        refresh_snapshot(
+                                            store,
                                             &mut snapshot,
                                             &mut known_revision,
                                         );
-                                    } else {
-                                        set_toast(
-                                            &mut toast,
-                                            "Out of Poke Balls! Press [m] for PokeMart.".to_string(),
-                                            4,
-                                        );
+                                        set_toast(&mut toast, "Got away safely!".to_string(), 3);
+                                        modal = SessionModal::None;
                                     }
-                                    modal = SessionModal::None;
+                                    _ => {}
                                 }
-                                KeyCode::Char('r') => {
-                                    let expected_id =
-                                        snapshot.wild_encounter.as_ref().map(|w| w.encounter_id);
-                                    let _ = GameEngine::dismiss_wild_encounter_for(
-                                        store,
-                                        expected_id,
-                                    );
-                                    refresh_snapshot(store, &mut snapshot, &mut known_revision);
-                                    set_toast(&mut toast, "Got away safely!".to_string(), 3);
-                                    modal = SessionModal::None;
-                                }
-                                KeyCode::Char('1') => {
-                                    attempt_catch(
-                                        store,
-                                        pokedex,
-                                        config,
-                                        "poke_ball",
-                                        &mut catch_anim,
-                                        &mut detector,
-                                        &mut toast,
-                                        &mut snapshot,
-                                        &mut known_revision,
-                                    );
-                                    modal = SessionModal::None;
-                                }
-                                KeyCode::Char('2') => {
-                                    attempt_catch(
-                                        store,
-                                        pokedex,
-                                        config,
-                                        "great_ball",
-                                        &mut catch_anim,
-                                        &mut detector,
-                                        &mut toast,
-                                        &mut snapshot,
-                                        &mut known_revision,
-                                    );
-                                    modal = SessionModal::None;
-                                }
-                                KeyCode::Char('3') => {
-                                    attempt_catch(
-                                        store,
-                                        pokedex,
-                                        config,
-                                        "ultra_ball",
-                                        &mut catch_anim,
-                                        &mut detector,
-                                        &mut toast,
-                                        &mut snapshot,
-                                        &mut known_revision,
-                                    );
-                                    modal = SessionModal::None;
-                                }
-                                _ => {}
-                            },
+                            }
                             SessionModal::None => {}
                         }
                         dirty = true;
@@ -1809,7 +1886,7 @@ pub fn run_wrapped_session(
                             }
                             KeyCode::Char('c') => {
                                 if snapshot.wild_encounter.is_some() {
-                                    modal = SessionModal::BallPicker;
+                                    modal = SessionModal::BallPicker(0);
                                 } else {
                                     set_toast(
                                         &mut toast,
@@ -2572,7 +2649,7 @@ mod tests {
 
         // BallPicker closes automatically when wild_encounter is None.
         stale_snap.wild_encounter = None;
-        let mut modal = SessionModal::BallPicker;
+        let mut modal = SessionModal::BallPicker(0);
         assert!(sync_modal_with_snapshot(&mut modal, &stale_snap));
         assert!(matches!(modal, SessionModal::None));
 

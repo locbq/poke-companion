@@ -1294,11 +1294,16 @@ impl PokeGuiApp {
                 }
             }
             GuiAction::BuyItem { key, qty } => {
-                match GameEngine::buy_item(&mut self.store, &key, qty) {
-                    Ok(rem) => {
+                match GameEngine::buy_item_detailed(&mut self.store, &key, qty) {
+                    Ok((rem, bonus_premier)) => {
                         self.reload_snapshot();
+                        let bonus_txt = if bonus_premier > 0 {
+                            format!(" + {bonus_premier}x free Premier Ball!")
+                        } else {
+                            String::new()
+                        };
                         let msg = format!(
-                            "Purchased {qty}x {} ({} left)",
+                            "Purchased {qty}x {}{bonus_txt} ({} left)",
                             crate::data::species::pretty_item_key(&key),
                             format_price(rem)
                         );

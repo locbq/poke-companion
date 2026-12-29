@@ -4,7 +4,9 @@ use crate::data::packs::{ALL_GENERATIONS, GENERATIONS};
 use crate::data::species::pretty_item_key;
 use crate::db::models::TrainerSnapshot;
 use crate::game::evolution::all_ready_evolutions;
-use crate::game::shop::{SHOP_CATALOG, format_coins, format_price};
+use crate::game::shop::{
+    ItemCategory, SHOP_CATALOG, filtered_shop_items, find_shop_item, format_coins, format_price,
+};
 use crate::game::{exp_progress_in_level, streak_multiplier};
 use crate::gui::GuiAction;
 use crate::gui::pet_viewport::{
@@ -59,6 +61,7 @@ pub struct HubState {
     pub dex_query: String,
     pub dex_gen_filter: Option<u8>,
     pub dex_selected_id: u16,
+    pub mart_category_filter: Option<ItemCategory>,
     pub trainer_name_buf: String,
     pub pinned_task_buf: String,
     pub custom_ticket_buf: String,
@@ -97,6 +100,7 @@ impl HubState {
             dex_query: String::new(),
             dex_gen_filter: None,
             dex_selected_id: 1,
+            mart_category_filter: None,
             trainer_name_buf: trainer_name.to_string(),
             pinned_task_buf: pinned_task_raw.unwrap_or("").to_string(),
             custom_ticket_buf: custom_ticket_pattern.unwrap_or("").to_string(),
@@ -424,7 +428,7 @@ pub fn render_trainer_hub_viewport(
                         elapsed_ms,
                     ),
                     HubTab::Mart => {
-                        render_mart_tab(ctx, ui, snapshot, sprites, textures, &mut actions)
+                        render_mart_tab(ctx, ui, hub, snapshot, sprites, textures, &mut actions)
                     }
                     HubTab::Connections => render_connections_tab(
                         ui,
@@ -468,43 +472,37 @@ fn responsive_grid_metrics(
 }
 
 /// Resolves how a caught Pokémon's origin (`caught_via`) displays in the PC Box detail header:
-/// official Poké Ball / Great Ball / Ultra Ball sprite icon beside `#NNNN Species` (with tooltip),
+/// official Poké Ball sprite icon beside `#NNNN Species` (with tooltip) for all 26 bundled balls,
 /// avoiding raw snake_case keys like `via great_ball`.
 pub(crate) fn caught_via_display(
     caught_via: &str,
     species_id: u16,
     species_name: &str,
 ) -> (Option<&'static str>, String, Option<String>) {
-    match caught_via {
-        "poke_ball" => (
-            Some("poke_ball"),
-            format!("#{species_id:04} {species_name}"),
-            Some("Caught in Poke Ball".to_string()),
-        ),
-        "great_ball" => (
-            Some("great_ball"),
-            format!("#{species_id:04} {species_name}"),
-            Some("Caught in Great Ball".to_string()),
-        ),
-        "ultra_ball" => (
-            Some("ultra_ball"),
-            format!("#{species_id:04} {species_name}"),
-            Some("Caught in Ultra Ball".to_string()),
-        ),
-        "starter" => (
+    if caught_via == "starter" {
+        return (
             Some("poke_ball"),
             format!("#{species_id:04} {species_name}  •  Starter"),
             Some("Starter Partner (Poke Ball)".to_string()),
-        ),
-        other => (
-            None,
-            format!(
-                "#{species_id:04} {species_name}  •  {}",
-                pretty_item_key(other)
-            ),
-            None,
-        ),
+        );
     }
+    if let Some(item) = find_shop_item(caught_via)
+        && item.category == ItemCategory::PokeBall
+    {
+        return (
+            Some(item.key),
+            format!("#{species_id:04} {species_name}"),
+            Some(format!("Caught in {}", item.name)),
+        );
+    }
+    (
+        None,
+        format!(
+            "#{species_id:04} {species_name}  •  {}",
+            pretty_item_key(caught_via)
+        ),
+        None,
+    )
 }
 
 /// Renders a pixel sprite dead-centered inside an exact `slot_size x slot_size` box so every
@@ -1479,6 +1477,7 @@ fn render_pokedex_tab(
 fn render_mart_tab(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
+    hub: &mut HubState,
     snapshot: &TrainerSnapshot,
     sprites: &SpriteBank,
     textures: &mut TextureBank,
@@ -1500,7 +1499,39 @@ fn render_mart_tab(
             .color(Color32::from_rgb(144, 158, 186)),
         );
     });
-    ui.add_space(10.0);
+    ui.add_space(6.0);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new("Category:")
+                .size(12.0)
+                .color(Color32::from_rgb(156, 170, 196)),
+        );
+        if ui
+            .selectable_label(
+                hub.mart_category_filter.is_none(),
+                format!("All ({})", SHOP_CATALOG.len()),
+            )
+            .clicked()
+        {
+            hub.mart_category_filter = None;
+        }
+        for cat in ItemCategory::ALL {
+            let count = SHOP_CATALOG.iter().filter(|i| i.category == cat).count();
+            if ui
+                .selectable_label(
+                    hub.mart_category_filter == Some(cat),
+                    format!("{} ({count})", cat.label()),
+                )
+                .clicked()
+            {
+                hub.mart_category_filter = Some(cat);
+            }
+        }
+    });
+    ui.add_space(8.0);
+
+    let visible_items = filtered_shop_items(hub.mart_category_filter);
 
     egui::ScrollArea::vertical()
         .id_salt("mart_scroll")
@@ -1512,10 +1543,13 @@ fn render_mart_tab(
                 ((avail_w - gap * (cols_n as f32 - 1.0)) / cols_n as f32).floor();
             let card_inner_w = (card_outer_w - 26.0).max(220.0);
 
-            egui::Grid::new("mart_grid")
-                .spacing([gap, 10.0])
-                .show(ui, |ui| {
-                    for (idx, item) in SHOP_CATALOG.iter().enumerate() {
+            egui::Grid::new((
+                "mart_grid",
+                hub.mart_category_filter.map(|c| c as u8).unwrap_or(255),
+            ))
+            .spacing([gap, 10.0])
+            .show(ui, |ui| {
+                for (idx, item) in visible_items.iter().enumerate() {
                         let owned = snapshot.item_qty(item.key);
                         egui::Frame::NONE
                             .fill(Color32::from_rgb(24, 30, 46))
@@ -1585,6 +1619,19 @@ fn render_mart_tab(
                                             actions.push(GuiAction::BuyItem {
                                                 key: item.key.to_string(),
                                                 qty: 5,
+                                            });
+                                        }
+                                        if item.category == ItemCategory::PokeBall
+                                            && ui
+                                                .add_enabled(
+                                                    coins >= item.price * 10,
+                                                    egui::Button::new("Buy x10"),
+                                                )
+                                                .clicked()
+                                        {
+                                            actions.push(GuiAction::BuyItem {
+                                                key: item.key.to_string(),
+                                                qty: 10,
                                             });
                                         }
                                     });

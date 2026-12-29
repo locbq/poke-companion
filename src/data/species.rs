@@ -170,6 +170,29 @@ pub fn pretty_item_key(key: &str) -> String {
         "poke_ball" => "Poke Ball".to_string(),
         "great_ball" => "Great Ball".to_string(),
         "ultra_ball" => "Ultra Ball".to_string(),
+        "master_ball" => "Master Ball".to_string(),
+        "premier_ball" => "Premier Ball".to_string(),
+        "heal_ball" => "Heal Ball".to_string(),
+        "net_ball" => "Net Ball".to_string(),
+        "dive_ball" => "Dive Ball".to_string(),
+        "nest_ball" => "Nest Ball".to_string(),
+        "repeat_ball" => "Repeat Ball".to_string(),
+        "timer_ball" => "Timer Ball".to_string(),
+        "luxury_ball" => "Luxury Ball".to_string(),
+        "quick_ball" => "Quick Ball".to_string(),
+        "dusk_ball" => "Dusk Ball".to_string(),
+        "dream_ball" => "Dream Ball".to_string(),
+        "beast_ball" => "Beast Ball".to_string(),
+        "fast_ball" => "Fast Ball".to_string(),
+        "level_ball" => "Level Ball".to_string(),
+        "lure_ball" => "Lure Ball".to_string(),
+        "heavy_ball" => "Heavy Ball".to_string(),
+        "love_ball" => "Love Ball".to_string(),
+        "friend_ball" => "Friend Ball".to_string(),
+        "moon_ball" => "Moon Ball".to_string(),
+        "safari_ball" => "Safari Ball".to_string(),
+        "sport_ball" => "Sport Ball".to_string(),
+        "cherish_ball" => "Cherish Ball".to_string(),
         "fire_stone" => "Fire Stone".to_string(),
         "water_stone" => "Water Stone".to_string(),
         "thunder_stone" => "Thunder Stone".to_string(),
@@ -178,6 +201,20 @@ pub fn pretty_item_key(key: &str) -> String {
         "sun_stone" => "Sun Stone".to_string(),
         "prism_stone" => "Prism Stone".to_string(),
         "link_cable" => "Link Cable".to_string(),
+        "kings_rock" => "King's Rock".to_string(),
+        "metal_coat" => "Metal Coat".to_string(),
+        "dragon_scale" => "Dragon Scale".to_string(),
+        "upgrade" => "Upgrade".to_string(),
+        "deep_sea_tooth" => "Deep Sea Tooth".to_string(),
+        "deep_sea_scale" => "Deep Sea Scale".to_string(),
+        "protector" => "Protector".to_string(),
+        "electirizer" => "Electirizer".to_string(),
+        "magmarizer" => "Magmarizer".to_string(),
+        "dubious_disc" => "Dubious Disc".to_string(),
+        "reaper_cloth" => "Reaper Cloth".to_string(),
+        "prism_scale" => "Prism Scale".to_string(),
+        "sachet" => "Sachet".to_string(),
+        "whipped_dream" => "Whipped Dream".to_string(),
         "everstone" => "Everstone".to_string(),
         other => other
             .split('_')
@@ -250,6 +287,20 @@ impl Species {
             | 810 | 813 | 816
             // Gen 9: Sprigatito, Fuecoco, Quaxly
             | 906 | 909 | 912
+        )
+    }
+
+    /// Returns `true` if this species is a canonical Ultra Beast (#793-#799, #803-#806)
+    /// or Paradox Pokémon (#984-#995, #1005-#1006, #1009-#1010, #1020-#1023).
+    pub fn is_ultra_beast_or_paradox(&self) -> bool {
+        matches!(
+            self.id,
+            793..=799
+                | 803..=806
+                | 984..=995
+                | 1005..=1006
+                | 1009..=1010
+                | 1020..=1023
         )
     }
 }

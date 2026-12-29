@@ -3,10 +3,13 @@ use crate::data::Pokedex;
 use crate::data::species::{PokemonType, pretty_item_key};
 use crate::db::models::TrainerSnapshot;
 use crate::game::encounter::{
-    CatchOutcome, format_countdown, wild_remaining_secs,
+    CatchOutcome, build_catch_context_now, effective_ball_catch_bonus, format_countdown,
+    wild_remaining_secs,
 };
 use crate::game::evolution::PendingEvolution;
-use crate::game::shop::{QUICK_BUY_KEYS, find_shop_item, format_price};
+use crate::game::shop::{
+    QUICK_BUY_KEYS, all_pokeball_items, ball_short_label, find_shop_item, format_price,
+};
 use crate::game::{exp_progress_in_level, streak_multiplier};
 use crate::gui::ceremony::draw_sparkle_star;
 use crate::gui::hub::HubTab;
@@ -1320,6 +1323,22 @@ pub fn render_hover_card(
     let ready_evos = rctx.ready_evos;
     let has_wild = rctx.snapshot.wild_encounter.is_some();
     let has_task = rctx.active_task.is_some();
+    let owned_ball_types = if has_wild {
+        all_pokeball_items()
+            .filter(|b| rctx.snapshot.item_qty(b.key) > 0)
+            .count()
+    } else {
+        0
+    };
+    let wild_extra_h = if !has_wild {
+        0.0
+    } else if owned_ball_types <= 3 {
+        92.0
+    } else if owned_ball_types <= 6 {
+        118.0
+    } else {
+        142.0
+    };
 
     let card_w = 356.0;
     let card_h = 166.0
@@ -1329,7 +1348,7 @@ pub fn render_hover_card(
         } else {
             0.0
         }
-        + if has_wild { 88.0 } else { 0.0 };
+        + wild_extra_h;
 
     let fallback_mon = root_ctx
         .input(|i| i.viewport().monitor_size)
@@ -1697,16 +1716,34 @@ pub fn render_hover_card(
                                         let wsz = fit_sprite_size(&wtex, 44.0, 44.0);
                                         ui.image(egui::load::SizedTexture::new(wtex.id(), wsz));
                                         ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Wild {}{wname} Lv.{}",
-                                                    if wild.is_shiny { "★SHINY " } else { "" },
-                                                    wild.level
-                                                ))
-                                                .size(12.5)
-                                                .strong()
-                                                .color(Color32::from_rgb(255, 220, 96)),
-                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Wild {}{wname} Lv.{}",
+                                                        if wild.is_shiny { "★SHINY " } else { "" },
+                                                        wild.level
+                                                    ))
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(255, 220, 96)),
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if ui
+                                                            .add_enabled(
+                                                                rctx.catch_anim.is_none(),
+                                                                egui::Button::new("Run").small(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(GuiAction::DismissWild);
+                                                        }
+                                                    },
+                                                );
+                                            });
                                             let rem = wild_remaining_secs(wild, rctx.pokedex);
                                             let expired = rem.is_some_and(|s| s <= 0);
                                             if let Some(secs) = rem {
@@ -1733,57 +1770,147 @@ pub fn render_hover_card(
                                                 );
                                             }
                                             ui.add_space(3.0);
-                                            ui.horizontal_wrapped(|ui| {
-                                                let throw_ok = !expired && rctx.catch_anim.is_none();
-                                                let pb = rctx.snapshot.item_qty("poke_ball");
-                                                let gb = rctx.snapshot.item_qty("great_ball");
-                                                let ub = rctx.snapshot.item_qty("ultra_ball");
-                                                if ui
-                                                    .add_enabled(
-                                                        throw_ok && pb > 0,
-                                                        egui::Button::new(format!("Poke ({pb})"))
-                                                            .small(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    actions.push(GuiAction::ThrowBall(
-                                                        "poke_ball".into(),
-                                                    ));
-                                                }
-                                                if ui
-                                                    .add_enabled(
-                                                        throw_ok && gb > 0,
-                                                        egui::Button::new(format!("Great ({gb})"))
-                                                            .small(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    actions.push(GuiAction::ThrowBall(
-                                                        "great_ball".into(),
-                                                    ));
-                                                }
-                                                if ui
-                                                    .add_enabled(
-                                                        throw_ok && ub > 0,
-                                                        egui::Button::new(format!("Ultra ({ub})"))
-                                                            .small(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    actions.push(GuiAction::ThrowBall(
-                                                        "ultra_ball".into(),
-                                                    ));
-                                                }
-                                                if ui
-                                                    .add_enabled(
-                                                        rctx.catch_anim.is_none(),
-                                                        egui::Button::new("Run").small(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    actions.push(GuiAction::DismissWild);
-                                                }
-                                            });
+                                            let throw_ok = !expired && rctx.catch_anim.is_none();
+                                            let owned_balls: Vec<_> = all_pokeball_items()
+                                                .filter_map(|item| {
+                                                    let qty = rctx.snapshot.item_qty(item.key);
+                                                    (qty > 0).then_some((item, qty))
+                                                })
+                                                .collect();
+                                            let already_caught = rctx
+                                                .snapshot
+                                                .pokedex
+                                                .get(&wild.species_id)
+                                                .is_some_and(|e| e.caught);
+                                            let catch_ctx = build_catch_context_now(
+                                                wild,
+                                                rctx.pokedex,
+                                                Some(partner),
+                                                already_caught,
+                                            );
+                                            if owned_balls.is_empty() {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new("Out of balls!")
+                                                            .size(11.0)
+                                                            .color(Color32::from_rgb(245, 126, 112)),
+                                                    );
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new("Open PokéMart")
+                                                                .small(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        actions.push(GuiAction::OpenHub(
+                                                            HubTab::Mart,
+                                                        ));
+                                                    }
+                                                });
+                                            } else {
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("wild_ball_picker_scroll")
+                                                    .max_height(78.0)
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.spacing_mut().item_spacing =
+                                                                Vec2::new(4.0, 4.0);
+                                                            for (item, qty) in &owned_balls {
+                                                                let bonus = catch_ctx
+                                                                    .as_ref()
+                                                                    .map(|c| {
+                                                                        effective_ball_catch_bonus(
+                                                                            item.key, c,
+                                                                        )
+                                                                    });
+                                                                let is_master =
+                                                                    item.key == "master_ball";
+                                                                let is_boosted = bonus
+                                                                    .as_ref()
+                                                                    .is_some_and(|b| {
+                                                                        b.bonus_active
+                                                                            && !b.guaranteed
+                                                                    });
+                                                                let btex = textures.get_ball(
+                                                                    ctx,
+                                                                    rctx.sprites,
+                                                                    item.key,
+                                                                );
+                                                                let bsz = fit_sprite_size(
+                                                                    &btex, 13.0, 13.0,
+                                                                );
+                                                                let star = if is_boosted {
+                                                                    "★"
+                                                                } else {
+                                                                    ""
+                                                                };
+                                                                let lbl = format!(
+                                                                    "{}{star} ({qty})",
+                                                                    ball_short_label(item.key)
+                                                                );
+                                                                let mut btn =
+                                                                    egui::Button::image_and_text(
+                                                                        egui::load::SizedTexture::new(
+                                                                            btex.id(),
+                                                                            bsz,
+                                                                        ),
+                                                                        RichText::new(lbl)
+                                                                            .size(11.0)
+                                                                            .color(if is_master {
+                                                                                Color32::from_rgb(
+                                                                                    255, 226, 122,
+                                                                                )
+                                                                            } else if is_boosted {
+                                                                                Color32::from_rgb(
+                                                                                    126, 240, 178,
+                                                                                )
+                                                                            } else {
+                                                                                Color32::from_rgb(
+                                                                                    234, 240, 252,
+                                                                                )
+                                                                            }),
+                                                                    )
+                                                                    .small();
+                                                                if is_master {
+                                                                    btn = btn
+                                                                        .fill(Color32::from_rgb(
+                                                                            72, 36, 114,
+                                                                        ))
+                                                                        .stroke(Stroke::new(
+                                                                            1.0,
+                                                                            Color32::from_rgb(
+                                                                                246, 206, 84,
+                                                                            ),
+                                                                        ));
+                                                                } else if is_boosted {
+                                                                    btn = btn.stroke(Stroke::new(
+                                                                        1.0,
+                                                                        Color32::from_rgb(
+                                                                            76, 188, 134,
+                                                                        ),
+                                                                    ));
+                                                                }
+                                                                let resp =
+                                                                    ui.add_enabled(throw_ok, btn);
+                                                                let tip = match bonus {
+                                                                    Some(b) => format!(
+                                                                        "{} — {}",
+                                                                        item.name, b.reason
+                                                                    ),
+                                                                    None => item.name.to_string(),
+                                                                };
+                                                                if resp.on_hover_text(tip).clicked()
+                                                                {
+                                                                    actions.push(
+                                                                        GuiAction::ThrowBall(
+                                                                            item.key.to_string(),
+                                                                        ),
+                                                                    );
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                            }
                                         });
                                     });
                                 });

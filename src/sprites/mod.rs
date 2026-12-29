@@ -120,6 +120,43 @@ fn shop_item_sprite_id(item_key: &str) -> Option<u16> {
         "prism_stone" => Some(10),
         "link_cable" => Some(11),
         "everstone" => Some(12),
+        "kings_rock" => Some(13),
+        "metal_coat" => Some(14),
+        "dragon_scale" => Some(15),
+        "upgrade" => Some(16),
+        "deep_sea_tooth" => Some(17),
+        "deep_sea_scale" => Some(18),
+        "protector" => Some(19),
+        "electirizer" => Some(20),
+        "magmarizer" => Some(21),
+        "dubious_disc" => Some(22),
+        "reaper_cloth" => Some(23),
+        "prism_scale" => Some(24),
+        "sachet" => Some(25),
+        "whipped_dream" => Some(26),
+        "master_ball" => Some(27),
+        "premier_ball" => Some(28),
+        "heal_ball" => Some(29),
+        "net_ball" => Some(30),
+        "dive_ball" => Some(31),
+        "nest_ball" => Some(32),
+        "repeat_ball" => Some(33),
+        "timer_ball" => Some(34),
+        "luxury_ball" => Some(35),
+        "quick_ball" => Some(36),
+        "dusk_ball" => Some(37),
+        "dream_ball" => Some(38),
+        "beast_ball" => Some(39),
+        "fast_ball" => Some(40),
+        "level_ball" => Some(41),
+        "lure_ball" => Some(42),
+        "heavy_ball" => Some(43),
+        "love_ball" => Some(44),
+        "friend_ball" => Some(45),
+        "moon_ball" => Some(46),
+        "safari_ball" => Some(47),
+        "sport_ball" => Some(48),
+        "cherish_ball" => Some(49),
         _ => None,
     }
 }
@@ -128,13 +165,13 @@ fn shop_item_sprite_id(item_key: &str) -> Option<u16> {
 pub struct SpriteBank {
     /// Per-generation sprite maps (index `gen_num - 1` for `gen_num` in `1..=9`).
     gens: [Option<HashMap<(u16, bool), SpriteAsset>>; 9],
-    /// Official bundled PokéAPI PokéMart item sprites (balls, evolution stones, Link Cable, Everstone).
+    /// Official bundled PokéAPI PokéMart item sprites (26 balls, evolution stones, trade items, Everstone).
     items: HashMap<u16, SpriteAsset>,
     pokeball: SpriteAsset,
 }
 
 impl SpriteBank {
-    /// Loads bundled offline sprites for `enabled_generations` plus all 12 official PokéMart item sprites.
+    /// Loads bundled offline sprites for `enabled_generations` plus all 49 official PokéMart item sprites.
     pub fn load(enabled_generations: &[u8]) -> Result<Self> {
         let mut raw_items = HashMap::new();
         decode_sprite_pack(packs::bundled_items_sprites_bin(), &mut raw_items)

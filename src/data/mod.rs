@@ -109,6 +109,11 @@ impl Pokedex {
             .collect()
     }
 
+    /// Iterates over all 1,025 bundled species regardless of enabled generation filters.
+    pub fn all_species_iter(&self) -> impl Iterator<Item = &Species> {
+        self.all_species.values()
+    }
+
     pub fn count(&self) -> usize {
         self.all_species
             .values()

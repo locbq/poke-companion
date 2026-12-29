@@ -14,12 +14,16 @@ use crate::db::{
 use anyhow::{Result, bail};
 use chrono::{Local, NaiveDate};
 use encounter::{
-    CatchOutcome, evaluate_catch_attempt, roll_wild_encounter, wild_remaining_secs,
+    CatchOutcome, build_catch_context_now, evaluate_catch_attempt_with_context,
+    roll_wild_encounter, wild_remaining_secs,
 };
 use evolution::{PendingEvolution, check_level_evolution};
 use rand::Rng;
 use rusqlite::params;
-use shop::{EVOLUTION_DROP_KEYS, find_shop_item, format_coins};
+use shop::{
+    ItemCategory, SHOP_CATALOG, ball_starting_friendship, find_shop_item, format_coins,
+    is_pokeball_key, roll_evolution_drop, roll_specialty_ball_drop,
+};
 use std::fmt;
 
 /// Typed error returned when a UI or concurrent caller attempts a game transition whose
@@ -75,10 +79,10 @@ impl TaskSignalKind {
 
     pub fn base_coins(self) -> i64 {
         match self {
-            Self::AiTurn => 40,
-            Self::ToolBurst => 15,
-            Self::GitCommit => 150,
-            Self::GitDiff => 40,
+            Self::AiTurn => 80,
+            Self::ToolBurst => 30,
+            Self::GitCommit => 300,
+            Self::GitDiff => 80,
         }
     }
 
@@ -415,29 +419,28 @@ impl GameEngine {
                         add_inventory(tx, "great_ball", 2)?;
                         out.dropped_items.push(("great_ball".to_string(), 2));
                     }
-                    7 => {
+                    d if d >= 7 && d % 7 == 0 => {
                         add_inventory(tx, "ultra_ball", 2)?;
-                        let stone =
-                            EVOLUTION_DROP_KEYS[rng.gen_range(0..EVOLUTION_DROP_KEYS.len())];
+                        let special_ball = roll_specialty_ball_drop(&mut rng);
+                        add_inventory(tx, special_ball, 1)?;
+                        let stone = roll_evolution_drop(pokedex, &mut rng);
                         add_inventory(tx, stone, 1)?;
                         out.dropped_items.push(("ultra_ball".to_string(), 2));
-                        out.dropped_items.push((stone.to_string(), 1));
-                    }
-                    d if d > 7 && d % 7 == 0 => {
-                        add_inventory(tx, "ultra_ball", 2)?;
-                        let stone =
-                            EVOLUTION_DROP_KEYS[rng.gen_range(0..EVOLUTION_DROP_KEYS.len())];
-                        add_inventory(tx, stone, 1)?;
-                        out.dropped_items.push(("ultra_ball".to_string(), 2));
+                        out.dropped_items.push((special_ball.to_string(), 1));
                         out.dropped_items.push((stone.to_string(), 1));
                     }
                     _ => {}
                 }
+                if streak >= 30 && streak % 30 == 0 {
+                    add_inventory(tx, "master_ball", 1)?;
+                    out.dropped_items.push(("master_ball".to_string(), 1));
+                }
             }
 
-            let mult = pacing.exp_multiplier() * streak_multiplier(streak);
+            let streak_mult = streak_multiplier(streak);
+            let mult = pacing.exp_multiplier() * streak_mult;
             let exp_gain = ((kind.base_exp() as f64) * mult).round().max(1.0) as u64;
-            let coins_gain = kind.base_coins();
+            let coins_gain = ((kind.base_coins() as f64) * streak_mult).round().max(1.0) as i64;
 
             let new_exp = partner.exp.saturating_add(exp_gain);
             let new_level = level_for_exp(new_exp);
@@ -482,15 +485,25 @@ impl GameEngine {
                     + 1;
                 set_meta(tx, "total_commits", &commits.to_string())?;
 
-                // Every 5 commits drops a Poké Ball + periodic Evolution Stone / Link Cable!
+                // Every 5 commits drops Great Ball or a Specialty/Apricorn Ball; every 10 drops
+                // an Evolution Stone/Trade Item; every 100 awards a rare Master Ball!
                 if commits % 5 == 0 {
-                    add_inventory(tx, "great_ball", 1)?;
-                    out.dropped_items.push(("great_ball".to_string(), 1));
+                    let ball_drop = if rng.gen_bool(0.5) {
+                        "great_ball"
+                    } else {
+                        roll_specialty_ball_drop(&mut rng)
+                    };
+                    add_inventory(tx, ball_drop, 1)?;
+                    out.dropped_items.push((ball_drop.to_string(), 1));
                 }
                 if commits % 10 == 0 {
-                    let drop = EVOLUTION_DROP_KEYS[rng.gen_range(0..EVOLUTION_DROP_KEYS.len())];
+                    let drop = roll_evolution_drop(pokedex, &mut rng);
                     add_inventory(tx, drop, 1)?;
                     out.dropped_items.push((drop.to_string(), 1));
+                }
+                if commits % 100 == 0 {
+                    add_inventory(tx, "master_ball", 1)?;
+                    out.dropped_items.push(("master_ball".to_string(), 1));
                 }
             }
 
@@ -707,13 +720,13 @@ impl GameEngine {
                 "poke",
                 "evolve",
                 0,
-                125,
+                250,
                 &format!("{} evolved into {}!", from_sp.name, to_sp.name),
             )?;
             let cur_coins = get_meta(tx, "pokecoins")?
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(0);
-            set_meta(tx, "pokecoins", &(cur_coins + 125).to_string())?;
+            set_meta(tx, "pokecoins", &(cur_coins + 250).to_string())?;
             Ok((true, Ok(to_sp.name.clone())))
         })?
     }
@@ -835,6 +848,17 @@ impl GameEngine {
                 ));
             }
 
+            if !is_pokeball_key(ball_key) {
+                return Ok((
+                    false,
+                    Err(StaleActionError::new(format!(
+                        "{} cannot be thrown at wild Pokemon.",
+                        pretty_item_key(ball_key)
+                    ))
+                    .into()),
+                ));
+            }
+
             if !consume_inventory_item_tx(tx, ball_key, 1)? {
                 return Ok((
                     false,
@@ -846,7 +870,23 @@ impl GameEngine {
                 ));
             }
 
-            let mut outcome = evaluate_catch_attempt(&wild, species.catch_rate, ball_key, &mut rng);
+            let active_partner = load_active_partner_tx(tx)?;
+            let already_caught: bool = tx
+                .query_row(
+                    "SELECT caught FROM pokedex WHERE species_id = ?1",
+                    params![wild.species_id as i64],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map(|v| v != 0)
+                .unwrap_or(false);
+            let catch_ctx = build_catch_context_now(
+                &wild,
+                pokedex,
+                active_partner.as_ref(),
+                already_caught,
+            )
+            .ok_or_else(|| anyhow::anyhow!("Unknown wild species #{}", wild.species_id))?;
+            let mut outcome = evaluate_catch_attempt_with_context(&catch_ctx, ball_key, &mut rng);
 
             if outcome.caught {
                 let deleted = tx.execute(
@@ -860,14 +900,16 @@ impl GameEngine {
                 }
 
                 let exp = exp_for_level(wild.level);
+                let starting_friendship = ball_starting_friendship(ball_key);
                 tx.execute(
                     "INSERT INTO pokemon (species_id, nickname, level, exp, is_shiny, friendship, everstone, caught_at, caught_via)
-                     VALUES (?1, NULL, ?2, ?3, ?4, 20, 0, ?5, ?6)",
+                     VALUES (?1, NULL, ?2, ?3, ?4, ?5, 0, ?6, ?7)",
                     params![
                         wild.species_id as i64,
                         wild.level as i64,
                         exp as i64,
                         if wild.is_shiny { 1 } else { 0 },
+                        starting_friendship as i64,
                         now_iso(),
                         ball_key
                     ],
@@ -875,7 +917,7 @@ impl GameEngine {
                 mark_pokedex(tx, wild.species_id, true, wild.is_shiny)?;
 
                 // Grant catch bonus EXP to live active partner & check if it unlocked a level evolution
-                if let Some(partner) = load_active_partner_tx(tx)? {
+                if let Some(partner) = active_partner {
                     let next_exp = partner.exp.saturating_add(outcome.bonus_exp);
                     let next_lvl = level_for_exp(next_exp);
                     tx.execute(
@@ -904,14 +946,14 @@ impl GameEngine {
                 let coins = get_meta(tx, "pokecoins")?
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(0)
-                    + 75;
+                    + 150;
                 set_meta(tx, "pokecoins", &coins.to_string())?;
                 log_activity(
                     tx,
                     "poke",
                     "catch",
                     outcome.bonus_exp as i64,
-                    75,
+                    150,
                     &format!(
                         "Caught {}{} (Lv {})!",
                         if wild.is_shiny { "SHINY " } else { "" },
@@ -1041,12 +1083,17 @@ impl GameEngine {
         })
     }
 
-    pub fn buy_item(store: &mut Store, item_key: &str, qty: u32) -> Result<i64> {
+    /// Purchases `qty` of `item_key` and returns `(remaining_coins, free_premier_balls)`.
+    /// Every 10 cumulative Poke Balls purchased automatically grants 1 free Premier Ball.
+    pub fn buy_item_detailed(store: &mut Store, item_key: &str, qty: u32) -> Result<(i64, u32)> {
         if qty == 0 {
             bail!("Purchase quantity must be at least 1");
         }
         let qty_i32 = i32::try_from(qty).map_err(|_| {
-            anyhow::anyhow!("Purchase quantity {qty} exceeds maximum allowed ({})", i32::MAX)
+            anyhow::anyhow!(
+                "Purchase quantity {qty} exceeds maximum allowed ({})",
+                i32::MAX
+            )
         })?;
         let item = find_shop_item(item_key)
             .ok_or_else(|| anyhow::anyhow!("Unknown PokeMart item '{item_key}'"))?;
@@ -1069,22 +1116,47 @@ impl GameEngine {
             let remaining = coins - cost;
             set_meta(tx, "pokecoins", &remaining.to_string())?;
             add_inventory(tx, item_key, qty_i32)?;
-            log_activity(
-                tx,
-                "mart",
-                "buy",
-                0,
-                -cost,
-                &format!("Bought {qty}x {}", item.name),
-            )?;
-            Ok(remaining)
+
+            let mut bonus_premier = 0u32;
+            if item_key == "poke_ball" {
+                let prev = get_meta(tx, "poke_balls_premier_progress")?
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let total = prev.saturating_add(u64::from(qty));
+                let earned = (total / 10).min(i32::MAX as u64) as u32;
+                let rem = total % 10;
+                set_meta(tx, "poke_balls_premier_progress", &rem.to_string())?;
+                if earned > 0 {
+                    add_inventory(tx, "premier_ball", earned as i32)?;
+                    bonus_premier = earned;
+                }
+            }
+
+            let log_msg = if bonus_premier > 0 {
+                format!(
+                    "Bought {qty}x {} (+{bonus_premier}x free Premier Ball!)",
+                    item.name
+                )
+            } else {
+                format!("Bought {qty}x {}", item.name)
+            };
+            log_activity(tx, "mart", "buy", 0, -cost, &log_msg)?;
+            Ok((remaining, bonus_premier))
         })
     }
 
+    pub fn buy_item(store: &mut Store, item_key: &str, qty: u32) -> Result<i64> {
+        Self::buy_item_detailed(store, item_key, qty).map(|(rem, _)| rem)
+    }
+
+    /// Returns the first owned non-Master Poké Ball for safe Quick Throw (Master Ball must
+    /// always be selected explicitly so players never burn it by accident).
     pub fn best_available_ball(snap: &TrainerSnapshot) -> Option<&'static str> {
-        ["poke_ball", "great_ball", "ultra_ball"]
-            .into_iter()
-            .find(|&key| snap.item_qty(key) > 0)
+        SHOP_CATALOG
+            .iter()
+            .filter(|i| i.category == ItemCategory::PokeBall && i.key != "master_ball")
+            .find(|i| snap.item_qty(i.key) > 0)
+            .map(|i| i.key)
     }
 
     /// Resets game progress (Pokemon, Pokédex, Inventory, EXP, Coins, Streak, Activity Log,
@@ -1111,7 +1183,7 @@ impl GameEngine {
             tx.execute("DELETE FROM activity_log", [])?;
             tx.execute("DELETE FROM signal_dedup", [])?;
             tx.execute(
-                "DELETE FROM meta WHERE key IN ('active_pokemon_id', 'last_active_date')",
+                "DELETE FROM meta WHERE key IN ('active_pokemon_id', 'last_active_date', 'poke_balls_premier_progress')",
                 [],
             )?;
             set_meta(tx, "pokecoins", &STARTING_POKECOINS.to_string())?;

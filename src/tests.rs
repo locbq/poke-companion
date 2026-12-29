@@ -345,8 +345,18 @@ fn pc_box_caught_via_uses_official_ball_icon_and_no_raw_snake_case() {
     assert_eq!(tip.as_deref(), Some("Starter Partner (Poke Ball)"));
 
     let (ball, sub, tip) = caught_via_display("safari_ball", 115, "Kangaskhan");
+    assert_eq!(ball, Some("safari_ball"));
+    assert_eq!(sub, "#0115 Kangaskhan");
+    assert_eq!(tip.as_deref(), Some("Caught in Safari Ball"));
+
+    let (ball, sub, tip) = caught_via_display("master_ball", 150, "Mewtwo");
+    assert_eq!(ball, Some("master_ball"));
+    assert_eq!(sub, "#0150 Mewtwo");
+    assert_eq!(tip.as_deref(), Some("Caught in Master Ball"));
+
+    let (ball, sub, tip) = caught_via_display("mystery_gift", 151, "Mew");
     assert_eq!(ball, None);
-    assert_eq!(sub, "#0115 Kangaskhan  •  Safari Ball");
+    assert_eq!(sub, "#0151 Mew  •  Mystery Gift");
     assert_eq!(tip, None);
 }
 
@@ -972,20 +982,35 @@ fn shell_init_guards_against_recursive_wrapping_and_stones_normalize_to_shop() {
         assert!(script.contains("gemini"));
     }
 
-    for raw in [
-        "fire-stone",
-        "water-stone",
-        "thunder-stone",
-        "leaf-stone",
-        "moon-stone",
-        "sun-stone",
-        "shiny-stone",
-        "dusk-stone",
-        "dawn-stone",
-        "ice-stone",
-        "metal-coat",
+    for (raw, expected) in [
+        ("fire-stone", "fire_stone"),
+        ("water-stone", "water_stone"),
+        ("thunder-stone", "thunder_stone"),
+        ("leaf-stone", "leaf_stone"),
+        ("moon-stone", "moon_stone"),
+        ("sun-stone", "sun_stone"),
+        ("shiny-stone", "prism_stone"),
+        ("dusk-stone", "prism_stone"),
+        ("dawn-stone", "prism_stone"),
+        ("ice-stone", "prism_stone"),
+        ("kings-rock", "kings_rock"),
+        ("metal-coat", "metal_coat"),
+        ("dragon-scale", "dragon_scale"),
+        ("up-grade", "upgrade"),
+        ("upgrade", "upgrade"),
+        ("deep-sea-tooth", "deep_sea_tooth"),
+        ("deep-sea-scale", "deep_sea_scale"),
+        ("protector", "protector"),
+        ("electirizer", "electirizer"),
+        ("magmarizer", "magmarizer"),
+        ("dubious-disc", "dubious_disc"),
+        ("reaper-cloth", "reaper_cloth"),
+        ("prism-scale", "prism_scale"),
+        ("sachet", "sachet"),
+        ("whipped-dream", "whipped_dream"),
     ] {
         let key = normalize_evolution_item(raw);
+        assert_eq!(key, expected, "unexpected normalization for '{raw}'");
         assert!(
             find_shop_item(&key).is_some(),
             "normalized item '{key}' from '{raw}' missing from SHOP_CATALOG"
@@ -1285,12 +1310,28 @@ fn offline_generation_toggles_keep_at_least_one_enabled_and_support_gen1_toggle(
 
 #[test]
 fn classic_pokemart_prices_formatting_and_one_time_coin_migration() {
-    use crate::game::shop::{QUICK_BUY_KEYS, SHOP_CATALOG, format_coins, format_price};
+    use crate::game::shop::{
+        ItemCategory, QUICK_BUY_KEYS, SHOP_CATALOG, TRADE_ITEM_DROP_KEYS, filtered_shop_items,
+        format_coins, format_price,
+    };
 
-    assert_eq!(SHOP_CATALOG.len(), 12);
+    assert_eq!(SHOP_CATALOG.len(), 49);
+    assert_eq!(filtered_shop_items(None).len(), 49);
+    assert_eq!(filtered_shop_items(Some(ItemCategory::PokeBall)).len(), 26);
+    assert_eq!(filtered_shop_items(Some(ItemCategory::EvolutionStone)).len(), 7);
+    assert_eq!(filtered_shop_items(Some(ItemCategory::TradeItem)).len(), 15);
+    assert_eq!(filtered_shop_items(Some(ItemCategory::HeldItem)).len(), 1);
+
     assert_eq!(find_shop_item("poke_ball").unwrap().price, 200);
     assert_eq!(find_shop_item("great_ball").unwrap().price, 600);
     assert_eq!(find_shop_item("ultra_ball").unwrap().price, 1200);
+    assert_eq!(find_shop_item("master_ball").unwrap().price, 100000);
+    assert_eq!(find_shop_item("premier_ball").unwrap().price, 200);
+    assert_eq!(find_shop_item("heal_ball").unwrap().price, 300);
+    assert_eq!(find_shop_item("quick_ball").unwrap().price, 1000);
+    assert_eq!(find_shop_item("moon_ball").unwrap().price, 1200);
+    assert_eq!(find_shop_item("beast_ball").unwrap().price, 1500);
+    assert_eq!(find_shop_item("cherish_ball").unwrap().price, 2000);
     for stone in [
         "fire_stone",
         "water_stone",
@@ -1299,10 +1340,23 @@ fn classic_pokemart_prices_formatting_and_one_time_coin_migration() {
         "moon_stone",
         "sun_stone",
     ] {
-        assert_eq!(find_shop_item(stone).unwrap().price, 2100);
+        let item = find_shop_item(stone).unwrap();
+        assert_eq!(item.price, 2100);
+        assert_eq!(item.category, ItemCategory::EvolutionStone);
     }
     assert_eq!(find_shop_item("prism_stone").unwrap().price, 2400);
-    assert_eq!(find_shop_item("link_cable").unwrap().price, 2500);
+    assert_eq!(
+        find_shop_item("prism_stone").unwrap().category,
+        ItemCategory::EvolutionStone
+    );
+    let lc = find_shop_item("link_cable").unwrap();
+    assert_eq!(lc.price, 2500);
+    assert_eq!(lc.category, ItemCategory::TradeItem);
+    for &trade_key in TRADE_ITEM_DROP_KEYS {
+        let item = find_shop_item(trade_key).unwrap();
+        assert_eq!(item.price, 2500, "{trade_key} should cost 2,500P");
+        assert_eq!(item.category, ItemCategory::TradeItem);
+    }
     assert_eq!(find_shop_item("everstone").unwrap().price, 500);
 
     // Quick-Buy keys resolve directly from SHOP_CATALOG
@@ -1318,11 +1372,11 @@ fn classic_pokemart_prices_formatting_and_one_time_coin_migration() {
     assert_eq!(format_price(1234567), "1,234,567P");
     assert_eq!(format_price(-2500), "-2,500P");
 
-    // 5x earn rates
-    assert_eq!(TaskSignalKind::ToolBurst.base_coins(), 15);
-    assert_eq!(TaskSignalKind::AiTurn.base_coins(), 40);
-    assert_eq!(TaskSignalKind::GitDiff.base_coins(), 40);
-    assert_eq!(TaskSignalKind::GitCommit.base_coins(), 150);
+    // 2x boosted earn rates targeting ~10,000P/day of active coding
+    assert_eq!(TaskSignalKind::ToolBurst.base_coins(), 30);
+    assert_eq!(TaskSignalKind::AiTurn.base_coins(), 80);
+    assert_eq!(TaskSignalKind::GitDiff.base_coins(), 80);
+    assert_eq!(TaskSignalKind::GitCommit.base_coins(), 300);
 
     // Brand-new save starts at 2,000P and does not re-multiply on reopen
     let tmp = TempDir::new().unwrap();
@@ -2016,7 +2070,7 @@ fn replaying_level_and_item_evolutions_leaves_save_state_and_revision_unchanged(
     let after_first = store.load_snapshot().unwrap();
     let log_after_first = store.load_activity(200).unwrap().len();
     let rev_after_first = store.revision().unwrap();
-    assert_eq!(after_first.profile.pokecoins, coins_before + 125);
+    assert_eq!(after_first.profile.pokecoins, coins_before + 250);
     assert_eq!(after_first.active_partner.as_ref().unwrap().species_id, 93);
     assert_eq!(log_after_first, log_before + 1);
     assert_eq!(rev_after_first, rev_before + 1);
@@ -2071,7 +2125,7 @@ fn replaying_level_and_item_evolutions_leaves_save_state_and_revision_unchanged(
     let log_after_item = store.load_activity(200).unwrap().len();
     assert_eq!(after_item.active_partner.as_ref().unwrap().species_id, 94);
     assert_eq!(after_item.item_qty("link_cable"), cables_before - 1);
-    assert_eq!(after_item.profile.pokecoins, coins_before_item + 125);
+    assert_eq!(after_item.profile.pokecoins, coins_before_item + 250);
     assert_eq!(rev_after_item, rev_before_item + 1);
     assert_eq!(log_after_item, log_before_item + 1);
 
@@ -6061,6 +6115,458 @@ fn wave3_h25_m30_h37_foreground_exe_sleep_clamp_and_win32_utf16_helpers() {
     let raw_bytes: Vec<u8> = encoded.iter().flat_map(|u| u.to_le_bytes()).collect();
     assert_eq!(decode_reg_sz_bytes(&raw_bytes).as_deref(), Some(unicode_cmd));
     assert_eq!(decode_reg_sz_bytes(&[]), None);
+}
+
+#[test]
+fn trade_held_evolution_items_rules_consumptions_and_weighted_drops() {
+    use crate::data::packs::ALL_GENERATIONS;
+    use crate::data::species::{EvolutionTrigger, pretty_item_key};
+    use crate::game::shop::{
+        EVOLUTION_DROP_KEYS, SHOP_CATALOG, TRADE_ITEM_DROP_KEYS, eligible_evolution_drop_pools,
+        roll_evolution_drop,
+    };
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+    use std::collections::{BTreeMap, HashSet};
+
+    let dex = Pokedex::load(&ALL_GENERATIONS).unwrap();
+
+    // Every shop item key formats identically to its canonical display name
+    assert_eq!(pretty_item_key("kings_rock"), "King's Rock");
+    for item in SHOP_CATALOG {
+        assert_eq!(
+            pretty_item_key(item.key),
+            item.name,
+            "pretty_item_key mismatch for {}",
+            item.key
+        );
+    }
+
+    // All 16 canonical trade-while-holding-item evolutions use their exact item directly
+    let expected_trade_item_evos: &[(u16, u16, &str)] = &[
+        (61, 186, "kings_rock"),      // Poliwhirl -> Politoed
+        (79, 199, "kings_rock"),      // Slowpoke -> Slowking
+        (95, 208, "metal_coat"),      // Onix -> Steelix
+        (112, 464, "protector"),      // Rhydon -> Rhyperior
+        (117, 230, "dragon_scale"),   // Seadra -> Kingdra
+        (123, 212, "metal_coat"),     // Scyther -> Scizor
+        (125, 466, "electirizer"),    // Electabuzz -> Electivire
+        (126, 467, "magmarizer"),     // Magmar -> Magmortar
+        (137, 233, "upgrade"),        // Porygon -> Porygon2
+        (233, 474, "dubious_disc"),   // Porygon2 -> Porygon-Z
+        (349, 350, "prism_scale"),    // Feebas -> Milotic
+        (356, 477, "reaper_cloth"),   // Dusclops -> Dusknoir
+        (366, 367, "deep_sea_tooth"), // Clamperl -> Huntail
+        (366, 368, "deep_sea_scale"), // Clamperl -> Gorebyss
+        (682, 683, "sachet"),         // Spritzee -> Aromatisse
+        (684, 685, "whipped_dream"),  // Swirlix -> Slurpuff
+    ];
+
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    let mut store = Store::open(&paths.db_file, "Red").unwrap();
+
+    for &(from_id, to_id, item_key) in expected_trade_item_evos {
+        let sp = dex.get(from_id).unwrap();
+        let rule = sp
+            .evolutions
+            .iter()
+            .find(|r| r.to == to_id)
+            .unwrap_or_else(|| panic!("missing evolution #{from_id} -> #{to_id}"));
+        assert_eq!(rule.trigger, EvolutionTrigger::Item);
+        assert_eq!(rule.item.as_deref(), Some(item_key));
+
+        // Link Cable alone must NOT unlock a held-trade-item evolution
+        let mut only_cable = BTreeMap::new();
+        only_cable.insert("link_cable".to_string(), 1);
+        let probe = crate::db::models::CaughtPokemon {
+            id: 1,
+            species_id: from_id,
+            nickname: None,
+            level: 10,
+            exp: 500,
+            is_shiny: false,
+            friendship: 50,
+            everstone: false,
+            caught_at: String::new(),
+            caught_via: "poke_ball".to_string(),
+        };
+        assert!(
+            !all_ready_evolutions(&probe, &dex, &only_cable)
+                .iter()
+                .any(|e| e.to_species_id == to_id),
+            "Link Cable must not unlock #{from_id} -> #{to_id}"
+        );
+
+        // End-to-end DB evolution using the exact item consumes 1 item and evolves cleanly
+        let mon_id: i64 = store
+            .transact(|tx| {
+                tx.execute(
+                    "INSERT INTO pokemon (species_id, nickname, level, exp, is_shiny, friendship, everstone, caught_at, caught_via)
+                     VALUES (?1, NULL, 10, 500, 0, 50, 0, '2026-01-01T00:00:00Z', 'poke_ball')",
+                    rusqlite::params![from_id as i64],
+                )?;
+                let id = tx.last_insert_rowid();
+                crate::db::add_inventory(tx, item_key, 1)?;
+                Ok(id)
+            })
+            .unwrap();
+        let snap_before = store.load_snapshot().unwrap();
+        let mon = snap_before
+            .box_pokemon
+            .iter()
+            .find(|m| m.id == mon_id)
+            .unwrap();
+        let ready = all_ready_evolutions(mon, &dex, &snap_before.inventory);
+        let pending = ready
+            .iter()
+            .find(|e| e.to_species_id == to_id)
+            .unwrap_or_else(|| panic!("expected ready evolution #{from_id} -> #{to_id} via {item_key}"));
+        assert_eq!(pending.consumed_item.as_deref(), Some(item_key));
+
+        let evolved_name = GameEngine::complete_evolution(&mut store, &dex, pending).unwrap();
+        assert_eq!(evolved_name, dex.get(to_id).unwrap().name);
+        let snap_after = store.load_snapshot().unwrap();
+        assert_eq!(
+            snap_after.item_qty(item_key),
+            snap_before.item_qty(item_key) - 1
+        );
+        assert!(snap_after.pokedex.get(&to_id).is_some_and(|e| e.caught));
+    }
+
+    // All 10 pure trade evolutions remain on Link Cable
+    let expected_pure_trades: HashSet<(u16, u16)> = [
+        (64, 65),
+        (67, 68),
+        (75, 76),
+        (93, 94),
+        (525, 526),
+        (533, 534),
+        (588, 589),
+        (616, 617),
+        (708, 709),
+        (710, 711),
+    ]
+    .into_iter()
+    .collect();
+    let actual_pure_trades: HashSet<(u16, u16)> = dex
+        .all_species_iter()
+        .flat_map(|sp| {
+            sp.evolutions
+                .iter()
+                .filter(|r| r.trigger == EvolutionTrigger::LinkCable)
+                .map(move |r| (sp.id, r.to))
+        })
+        .collect();
+    assert_eq!(actual_pure_trades, expected_pure_trades);
+
+    // Weighted 50/50 & generation-filtered random evolution drops
+    let (core_all, trade_all) = eligible_evolution_drop_pools(&dex);
+    assert_eq!(core_all.len(), EVOLUTION_DROP_KEYS.len());
+    assert_eq!(trade_all.len(), TRADE_ITEM_DROP_KEYS.len());
+
+    let core_set: HashSet<&str> = EVOLUTION_DROP_KEYS.iter().copied().collect();
+    let trade_set: HashSet<&str> = TRADE_ITEM_DROP_KEYS.iter().copied().collect();
+    let mut rng = StdRng::seed_from_u64(42);
+    let mut core_hits = 0usize;
+    let mut trade_hits = 0usize;
+    let mut seen_drops = HashSet::new();
+    for _ in 0..2000 {
+        let drop = roll_evolution_drop(&dex, &mut rng);
+        seen_drops.insert(drop);
+        if core_set.contains(drop) {
+            core_hits += 1;
+        } else if trade_set.contains(drop) {
+            trade_hits += 1;
+        } else {
+            panic!("unexpected drop key {drop}");
+        }
+    }
+    assert!(
+        (880..=1120).contains(&core_hits) && (880..=1120).contains(&trade_hits),
+        "expected ~50/50 split between core ({core_hits}) and trade ({trade_hits})"
+    );
+    assert_eq!(
+        seen_drops.len(),
+        EVOLUTION_DROP_KEYS.len() + TRADE_ITEM_DROP_KEYS.len()
+    );
+
+    // Gen 1 only: only Kanto core items drop (no Gen 2+ stones or trade items)
+    let dex_g1 = Pokedex::load(&[1]).unwrap();
+    let (core_g1, trade_g1) = eligible_evolution_drop_pools(&dex_g1);
+    assert!(trade_g1.is_empty());
+    assert!(!core_g1.contains(&"sun_stone"));
+    assert!(!core_g1.contains(&"prism_stone"));
+    for _ in 0..200 {
+        let drop = roll_evolution_drop(&dex_g1, &mut rng);
+        assert!(core_g1.contains(&drop), "Gen 1-only dropped unusable {drop}");
+    }
+
+    // Gen 1 + Gen 2: unlocks exactly the 4 Johto trade-held items
+    let dex_g12 = Pokedex::load(&[1, 2]).unwrap();
+    let (_core_g12, trade_g12) = eligible_evolution_drop_pools(&dex_g12);
+    let trade_g12_set: HashSet<&str> = trade_g12.into_iter().collect();
+    assert_eq!(
+        trade_g12_set,
+        HashSet::from(["kings_rock", "metal_coat", "dragon_scale", "upgrade"])
+    );
+
+    // Gen 4 only: cross-gen target fallback unlocks the 5 Sinnoh trade-held items
+    let dex_g4 = Pokedex::load(&[4]).unwrap();
+    let (_core_g4, trade_g4) = eligible_evolution_drop_pools(&dex_g4);
+    let trade_g4_set: HashSet<&str> = trade_g4.into_iter().collect();
+    assert_eq!(
+        trade_g4_set,
+        HashSet::from([
+            "protector",
+            "electirizer",
+            "magmarizer",
+            "dubious_disc",
+            "reaper_cloth",
+        ])
+    );
+
+    // Gen 7 only (zero item evolutions): graceful fallback without panic
+    let dex_g7 = Pokedex::load(&[7]).unwrap();
+    for _ in 0..50 {
+        let drop = roll_evolution_drop(&dex_g7, &mut rng);
+        assert!(core_set.contains(drop));
+    }
+}
+
+#[test]
+fn all_26_pokeballs_mechanics_master_ball_premier_bonus_milestones_and_2x_coins() {
+    use crate::data::packs::ALL_GENERATIONS;
+    use crate::db::models::WildEncounter;
+    use crate::game::encounter::{
+        build_catch_context_at, effective_ball_catch_bonus, evaluate_catch_attempt_with_context,
+    };
+    use crate::game::shop::{
+        ItemCategory, SPECIALTY_BALL_DROP_KEYS, all_pokeball_items, total_ball_count,
+    };
+    use chrono::{Duration as ChronoDuration, Local, Utc};
+    use rand::SeedableRng;
+    use rand::rngs::StdRng;
+
+    let dex = Pokedex::load(&ALL_GENERATIONS).unwrap();
+    let cfg = AppConfig::default();
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    let mut store = Store::open(&paths.db_file, "Red").unwrap();
+
+    // 1. All 26 Poké Balls present in SHOP_CATALOG
+    let balls: Vec<_> = all_pokeball_items().collect();
+    assert_eq!(balls.len(), 26);
+    assert_eq!(SPECIALTY_BALL_DROP_KEYS.len(), 22);
+    assert!(!SPECIALTY_BALL_DROP_KEYS.contains(&"master_ball"));
+
+    // 2. Context-aware situational bonuses across specialty & Apricorn balls
+    let now = Utc::now();
+    let make_wild = |species_id: u16, level: u8, is_shiny: bool, age_secs: i64| WildEncounter {
+        encounter_id: 1,
+        species_id,
+        level,
+        is_shiny,
+        spawned_at: (now - ChronoDuration::seconds(age_secs)).to_rfc3339(),
+        source_reason: "test".to_string(),
+    };
+    let partner = crate::db::models::CaughtPokemon {
+        id: 1,
+        species_id: 25, // Pikachu (Electric)
+        nickname: None,
+        level: 40,
+        exp: 20000,
+        is_shiny: false,
+        friendship: 80,
+        everstone: false,
+        caught_at: String::new(),
+        caught_via: "starter".to_string(),
+    };
+
+    // Quick Ball: 4.0x within 60s, 1.0x after
+    let w_fresh = make_wild(129, 15, false, 20); // Magikarp (Water, Lv 15)
+    let ctx_fresh = build_catch_context_at(&w_fresh, &dex, Some(&partner), true, now, 12).unwrap();
+    assert_eq!(effective_ball_catch_bonus("quick_ball", &ctx_fresh).multiplier, 4.0);
+    assert_eq!(effective_ball_catch_bonus("net_ball", &ctx_fresh).multiplier, 3.5);
+    assert_eq!(effective_ball_catch_bonus("dive_ball", &ctx_fresh).multiplier, 3.5);
+    assert_eq!(effective_ball_catch_bonus("lure_ball", &ctx_fresh).multiplier, 3.5);
+    assert_eq!(effective_ball_catch_bonus("nest_ball", &ctx_fresh).multiplier, 3.2);
+    assert_eq!(effective_ball_catch_bonus("repeat_ball", &ctx_fresh).multiplier, 3.5);
+    assert_eq!(effective_ball_catch_bonus("level_ball", &ctx_fresh).multiplier, 4.0);
+    assert_eq!(effective_ball_catch_bonus("dusk_ball", &ctx_fresh).multiplier, 1.0);
+
+    // Timer Ball scales up near timeout; Quick Ball expires after 60s; Dusk/Moon active at night
+    let w_late = make_wild(129, 38, false, 450);
+    let ctx_late = build_catch_context_at(&w_late, &dex, Some(&partner), false, now, 22).unwrap();
+    assert_eq!(effective_ball_catch_bonus("quick_ball", &ctx_late).multiplier, 1.0);
+    assert!(effective_ball_catch_bonus("timer_ball", &ctx_late).multiplier >= 3.4);
+    assert_eq!(effective_ball_catch_bonus("dusk_ball", &ctx_late).multiplier, 3.2);
+    assert_eq!(effective_ball_catch_bonus("moon_ball", &ctx_late).multiplier, 3.5);
+    assert_eq!(effective_ball_catch_bonus("nest_ball", &ctx_late).multiplier, 1.0);
+    assert_eq!(effective_ball_catch_bonus("repeat_ball", &ctx_late).multiplier, 1.0);
+    assert_eq!(effective_ball_catch_bonus("level_ball", &ctx_late).multiplier, 2.8);
+
+    // Beast Ball (5.0x Ultra Beast / Paradox, 2.5x Legendary), Cherish Ball (3.5x Shiny/Legendary)
+    let w_ub = make_wild(793, 50, false, 10); // Nihilego
+    let ctx_ub = build_catch_context_at(&w_ub, &dex, Some(&partner), false, now, 12).unwrap();
+    assert_eq!(effective_ball_catch_bonus("beast_ball", &ctx_ub).multiplier, 5.0);
+    assert_eq!(effective_ball_catch_bonus("cherish_ball", &ctx_ub).multiplier, 3.5);
+    assert_eq!(effective_ball_catch_bonus("heavy_ball", &ctx_ub).multiplier, 3.2); // Rock/Poison
+
+    let w_mewtwo = make_wild(150, 70, false, 10); // Mewtwo (Psychic, Legendary)
+    let ctx_mewtwo = build_catch_context_at(&w_mewtwo, &dex, Some(&partner), false, now, 12).unwrap();
+    assert_eq!(effective_ball_catch_bonus("beast_ball", &ctx_mewtwo).multiplier, 2.5);
+    assert_eq!(effective_ball_catch_bonus("dream_ball", &ctx_mewtwo).multiplier, 3.5);
+    assert!(effective_ball_catch_bonus("master_ball", &ctx_mewtwo).guaranteed);
+
+    // Love Ball (matches partner Electric type or Fairy), Fast Ball (Electric/Flying), Sport (Bug), Moon family (Clefairy #35)
+    let w_pika = make_wild(25, 25, false, 10);
+    let ctx_pika = build_catch_context_at(&w_pika, &dex, Some(&partner), false, now, 12).unwrap();
+    assert_eq!(effective_ball_catch_bonus("love_ball", &ctx_pika).multiplier, 3.5);
+    assert_eq!(effective_ball_catch_bonus("fast_ball", &ctx_pika).multiplier, 3.2);
+
+    let w_clef = make_wild(35, 25, false, 10); // Clefairy (Fairy + Moon Stone family)
+    let ctx_clef = build_catch_context_at(&w_clef, &dex, Some(&partner), false, now, 12).unwrap();
+    assert_eq!(effective_ball_catch_bonus("moon_ball", &ctx_clef).multiplier, 3.5);
+    assert_eq!(effective_ball_catch_bonus("love_ball", &ctx_clef).multiplier, 3.5);
+
+    let w_scyther = make_wild(123, 25, false, 10); // Scyther (Bug/Flying)
+    let ctx_scyther = build_catch_context_at(&w_scyther, &dex, Some(&partner), false, now, 12).unwrap();
+    assert_eq!(effective_ball_catch_bonus("sport_ball", &ctx_scyther).multiplier, 3.2);
+    assert_eq!(effective_ball_catch_bonus("fast_ball", &ctx_scyther).multiplier, 3.2);
+
+    // 3. Master Ball guarantees 100% catch across 100 Mewtwo trials
+    let mut rng = StdRng::seed_from_u64(777);
+    for _ in 0..100 {
+        let out = evaluate_catch_attempt_with_context(&ctx_mewtwo, "master_ball", &mut rng);
+        assert!(out.caught && out.shakes == 3);
+    }
+
+    // 4. End-to-end DB throw tests: Master Ball protection, non-ball rejection, starting friendship
+    GameEngine::choose_starter(&mut store, &dex, 25, None, 99999).unwrap();
+    store
+        .transact(|tx| {
+            tx.execute("DELETE FROM inventory", [])?;
+            crate::db::add_inventory(tx, "master_ball", 1)?;
+            crate::db::add_inventory(tx, "fire_stone", 1)?;
+            crate::db::set_meta(tx, "pokecoins", "5000")?;
+            tx.execute(
+                "INSERT OR REPLACE INTO wild_encounter (id, encounter_id, species_id, level, is_shiny, spawned_at, source_reason)
+                 VALUES (1, 101, 150, 70, 0, ?1, 'test')",
+                rusqlite::params![Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Quick Throw must NEVER auto-pick Master Ball!
+    let snap_only_master = store.load_snapshot().unwrap();
+    assert_eq!(total_ball_count(&snap_only_master.inventory), 1);
+    assert_eq!(GameEngine::best_available_ball(&snap_only_master), None);
+
+    // Throwing a non-ball item fails without consuming it
+    assert!(GameEngine::throw_ball(&mut store, &dex, "fire_stone").is_err());
+    assert_eq!(store.load_snapshot().unwrap().item_qty("fire_stone"), 1);
+
+    // Explicitly throwing Master Ball catches Mewtwo 100% and awards 150P catch bonus
+    let coins_pre_catch = store.load_snapshot().unwrap().profile.pokecoins;
+    let outcome = GameEngine::throw_ball(&mut store, &dex, "master_ball").unwrap();
+    assert!(outcome.caught);
+    let snap_caught = store.load_snapshot().unwrap();
+    assert_eq!(snap_caught.item_qty("master_ball"), 0);
+    assert_eq!(snap_caught.profile.pokecoins, coins_pre_catch + 150);
+    let mewtwo = snap_caught
+        .box_pokemon
+        .iter()
+        .find(|m| m.species_id == 150)
+        .unwrap();
+    assert_eq!(mewtwo.caught_via, "master_ball");
+    assert_eq!(mewtwo.friendship, 20);
+
+    // Friend Ball sets starting friendship to 200
+    store
+        .transact(|tx| {
+            crate::db::add_inventory(tx, "friend_ball", 25)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO wild_encounter (id, encounter_id, species_id, level, is_shiny, spawned_at, source_reason)
+                 VALUES (1, 102, 10, 5, 0, ?1, 'test')", // Caterpie (catch_rate 255)
+                rusqlite::params![Utc::now().to_rfc3339()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut caught_caterpie = false;
+    for _ in 0..25 {
+        if GameEngine::throw_ball(&mut store, &dex, "friend_ball")
+            .unwrap()
+            .caught
+        {
+            caught_caterpie = true;
+            break;
+        }
+    }
+    assert!(caught_caterpie);
+    let caterpie = store
+        .load_snapshot()
+        .unwrap()
+        .box_pokemon
+        .iter()
+        .find(|m| m.species_id == 10)
+        .unwrap()
+        .clone();
+    assert_eq!(caterpie.caught_via, "friend_ball");
+    assert_eq!(caterpie.friendship, 200);
+
+    // 5. Cumulative Premier Ball bonus (5 + 5 = 1 free; 10 at once = +1 free)
+    let (_, b1) = GameEngine::buy_item_detailed(&mut store, "poke_ball", 5).unwrap();
+    assert_eq!(b1, 0);
+    assert_eq!(store.load_snapshot().unwrap().item_qty("premier_ball"), 0);
+    let (_, b2) = GameEngine::buy_item_detailed(&mut store, "poke_ball", 5).unwrap();
+    assert_eq!(b2, 1);
+    assert_eq!(store.load_snapshot().unwrap().item_qty("premier_ball"), 1);
+    let (_, b3) = GameEngine::buy_item_detailed(&mut store, "poke_ball", 10).unwrap();
+    assert_eq!(b3, 1);
+    assert_eq!(store.load_snapshot().unwrap().item_qty("premier_ball"), 2);
+
+    // 6. Streak-multiplied 2x coins + 30-day streak & 100-commit Master Ball drops
+    let yesterday = (Local::now().date_naive() - ChronoDuration::days(1))
+        .format("%Y-%m-%d")
+        .to_string();
+    store
+        .transact(|tx| {
+            crate::db::set_meta(tx, "last_active_date", &yesterday)?;
+            crate::db::set_meta(tx, "streak_days", "29")?;
+            crate::db::set_meta(tx, "total_commits", "99")?;
+            Ok(())
+        })
+        .unwrap();
+    let res = GameEngine::award_signal(
+        &mut store,
+        &dex,
+        &cfg,
+        "agy",
+        TaskSignalKind::GitCommit,
+        "Milestone 100th commit on day 30",
+    )
+    .unwrap();
+    assert_eq!(res.streak_days, 30);
+    // 30-day streak = max 1.50x multiplier -> 300 * 1.50 = 450P!
+    assert_eq!(res.coins_gained, 450);
+    // Both 30-day streak AND 100th commit award 1x Master Ball each (= 2 Master Balls)!
+    assert_eq!(store.load_snapshot().unwrap().item_qty("master_ball"), 2);
+    assert_eq!(
+        res.dropped_items
+            .iter()
+            .filter(|(k, _)| k == "master_ball")
+            .map(|(_, q)| *q)
+            .sum::<u32>(),
+        2
+    );
+
+    // Verify all 26 Poké Balls have distinct ItemCategory::PokeBall entries
+    for ball in all_pokeball_items() {
+        assert_eq!(ball.category, ItemCategory::PokeBall);
+    }
 }
 
 

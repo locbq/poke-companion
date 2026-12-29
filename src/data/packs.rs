@@ -243,7 +243,10 @@ pub fn normalize_evolution_item(raw_api_name: &str) -> String {
     let slug = raw_api_name.trim().to_lowercase().replace('-', "_");
     match slug.as_str() {
         "fire_stone" | "water_stone" | "thunder_stone" | "leaf_stone" | "moon_stone"
-        | "sun_stone" => slug,
+        | "sun_stone" | "kings_rock" | "metal_coat" | "dragon_scale" | "deep_sea_tooth"
+        | "deep_sea_scale" | "protector" | "electirizer" | "magmarizer" | "dubious_disc"
+        | "reaper_cloth" | "prism_scale" | "sachet" | "whipped_dream" => slug,
+        "up_grade" | "upgrade" => "upgrade".to_string(),
         _ => "prism_stone".to_string(),
     }
 }
