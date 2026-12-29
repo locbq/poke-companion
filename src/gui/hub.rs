@@ -1960,10 +1960,16 @@ fn render_settings_tab(
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Floating Pet Size:");
-                            for (k, lbl) in
-                                [("small", "Small"), ("medium", "Medium"), ("large", "Large")]
-                            {
-                                if ui.selectable_label(config.hud.pet_size == k, lbl).clicked() {
+                            let cur_size =
+                                crate::gui::textures::PetSizePreset::from_key(&config.hud.pet_size)
+                                    .key();
+                            for (k, lbl) in [
+                                ("small", "Small"),
+                                ("medium", "Medium"),
+                                ("large", "Large"),
+                                ("xlarge", "Extra Large"),
+                            ] {
+                                if ui.selectable_label(cur_size == k, lbl).clicked() {
                                     actions.push(GuiAction::SetPetSize(k.to_string()));
                                 }
                             }

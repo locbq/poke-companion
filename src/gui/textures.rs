@@ -76,6 +76,18 @@ impl Default for GifAdaptiveSourceLimits {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpriteVisualMetrics {
+    /// Normalized horizontal visual body center (`0.25..=0.75`), weighted by squared column opacity.
+    pub visual_center_x: f32,
+    /// Normalized top of the Pokémon's resting visible pixels (`0.0..=1.0`, relative to texture height).
+    pub resting_top_ratio: f32,
+    /// Normalized bottom of the Pokémon's resting visible pixels (`0.0..=1.0`, relative to texture height).
+    pub resting_bottom_ratio: f32,
+    /// True when the rendered texture is a 3D Showdown animated sprite rather than 2D pixel art.
+    pub is_3d_animated: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedGif {
     pub width: u32,
@@ -83,6 +95,8 @@ pub struct DecodedGif {
     pub frames: Vec<(Vec<u8>, u32)>,
     pub total_rgba_bytes: usize,
     pub visual_center_x: f32,
+    pub resting_top_ratio: f32,
+    pub resting_bottom_ratio: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -945,6 +959,8 @@ pub struct AnimatedEntry<T> {
     pub height: u32,
     pub rgba_bytes: usize,
     pub visual_center_x: f32,
+    pub resting_top_ratio: f32,
+    pub resting_bottom_ratio: f32,
     pub last_used_tick: u64,
 }
 
@@ -991,6 +1007,8 @@ struct PendingUpload<T> {
     height: u32,
     total_rgba_bytes: usize,
     visual_center_x: f32,
+    resting_top_ratio: f32,
+    resting_bottom_ratio: f32,
     remaining_frames: VecDeque<(Vec<u8>, u32)>,
     uploaded_frames: Vec<T>,
     delays_ms: Vec<u32>,
@@ -1116,6 +1134,8 @@ impl<T> AnimatedTextureCache<T> {
             height: res.gif.height,
             total_rgba_bytes: res.gif.total_rgba_bytes,
             visual_center_x: res.gif.visual_center_x,
+            resting_top_ratio: res.gif.resting_top_ratio,
+            resting_bottom_ratio: res.gif.resting_bottom_ratio,
             remaining_frames: VecDeque::from(res.gif.frames),
             uploaded_frames: Vec::with_capacity(frame_count),
             delays_ms: Vec::with_capacity(frame_count),
@@ -1176,6 +1196,8 @@ impl<T> AnimatedTextureCache<T> {
                         height: pending.height,
                         rgba_bytes: pending.total_rgba_bytes,
                         visual_center_x: pending.visual_center_x,
+                        resting_top_ratio: pending.resting_top_ratio,
+                        resting_bottom_ratio: pending.resting_bottom_ratio,
                         last_used_tick: self.use_clock,
                     };
                     self.live_bytes += entry.rgba_bytes;
@@ -1567,6 +1589,55 @@ impl TextureBank {
     }
 
     /// Returns the current animated GIF frame (or bundled static fallback) alongside its
+    /// visual metrics (horizontal body center, resting vertical bounds, and 3D vs 2D style)
+    /// so the Floating Pet scales natively and anchors popups/indicators snugly to the resting pose.
+    pub fn get_animated_or_static_with_metrics(
+        &mut self,
+        ctx: &egui::Context,
+        paths: &AppPaths,
+        sprites: &SpriteBank,
+        species_id: u16,
+        shiny: bool,
+        elapsed_ms: u64,
+    ) -> (TextureHandle, SpriteVisualMetrics) {
+        let key = (species_id, shiny);
+        let style = self.sprite_style;
+        if let Some(anim) = self.anim_cache.get_mut_touch(key) {
+            if let Some(next_ms) = anim.ms_until_next_frame(elapsed_ms) {
+                self.frame_min_anim_delay_ms = Some(
+                    self.frame_min_anim_delay_ms
+                        .map_or(next_ms, |cur| cur.min(next_ms)),
+                );
+            }
+            let metrics = SpriteVisualMetrics {
+                visual_center_x: anim.visual_center_x,
+                resting_top_ratio: anim.resting_top_ratio,
+                resting_bottom_ratio: anim.resting_bottom_ratio,
+                is_3d_animated: style == SpriteStyle::ThreeD
+                    || anim.width > 96
+                    || anim.height > 96,
+            };
+            return (anim.frame_at(elapsed_ms).clone(), metrics);
+        }
+
+        if (1..=1025).contains(&species_id) && !self.anim_cache.is_pending_upload(key) {
+            let pool = self.ensure_pool(paths);
+            pool.request(key);
+        }
+
+        let visual_cx = sprites.get(species_id, shiny).visual_center_x();
+        (
+            self.get_static(ctx, sprites, species_id, shiny),
+            SpriteVisualMetrics {
+                visual_center_x: visual_cx,
+                resting_top_ratio: 0.0,
+                resting_bottom_ratio: 1.0,
+                is_3d_animated: false,
+            },
+        )
+    }
+
+    /// Returns the current animated GIF frame (or bundled static fallback) alongside its
     /// normalized horizontal visual body center (`0.25..=0.75`) so UI anchored under the pet
     /// aligns with the Pokémon's body rather than thin asymmetric tails.
     pub fn get_animated_or_static_with_center(
@@ -1578,24 +1649,10 @@ impl TextureBank {
         shiny: bool,
         elapsed_ms: u64,
     ) -> (TextureHandle, f32) {
-        let key = (species_id, shiny);
-        if let Some(anim) = self.anim_cache.get_mut_touch(key) {
-            if let Some(next_ms) = anim.ms_until_next_frame(elapsed_ms) {
-                self.frame_min_anim_delay_ms = Some(
-                    self.frame_min_anim_delay_ms
-                        .map_or(next_ms, |cur| cur.min(next_ms)),
-                );
-            }
-            return (anim.frame_at(elapsed_ms).clone(), anim.visual_center_x);
-        }
-
-        if (1..=1025).contains(&species_id) && !self.anim_cache.is_pending_upload(key) {
-            let pool = self.ensure_pool(paths);
-            pool.request(key);
-        }
-
-        let visual_cx = sprites.get(species_id, shiny).visual_center_x();
-        (self.get_static(ctx, sprites, species_id, shiny), visual_cx)
+        let (tex, metrics) = self.get_animated_or_static_with_metrics(
+            ctx, paths, sprites, species_id, shiny, elapsed_ms,
+        );
+        (tex, metrics.visual_center_x)
     }
 
     /// Returns the current animated GIF frame if already uploaded to GPU,
@@ -1683,6 +1740,65 @@ impl TextureBank {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PetSizePreset {
+    Small,
+    Medium,
+    Large,
+    ExtraLarge,
+}
+
+impl PetSizePreset {
+    pub fn from_key(key: &str) -> Self {
+        match key {
+            "small" => Self::Small,
+            "large" => Self::Large,
+            "xlarge" => Self::ExtraLarge,
+            _ => Self::Medium,
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+            Self::ExtraLarge => "xlarge",
+        }
+    }
+
+    pub fn menu_label(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+            Self::ExtraLarge => "extra large",
+        }
+    }
+
+    pub fn multiplier(self, is_3d: bool) -> f32 {
+        match (self, is_3d) {
+            (Self::Small, true) => 0.90,
+            (Self::Small, false) => 1.125,
+            (Self::Medium, true) => 1.25,
+            (Self::Medium, false) => 1.56,
+            (Self::Large, true) => 1.60,
+            (Self::Large, false) => 2.00,
+            (Self::ExtraLarge, true) => 2.00,
+            (Self::ExtraLarge, false) => 2.50,
+        }
+    }
+
+    pub fn bounds_px(self) -> (f32, f32) {
+        match self {
+            Self::Small => (44.0, 135.0),
+            Self::Medium => (56.0, 188.0),
+            Self::Large => (70.0, 240.0),
+            Self::ExtraLarge => (88.0, 300.0),
+        }
+    }
+}
+
 /// Computes an aspect-preserving size inside `max_box` that keeps pixel art clean and un-squished.
 pub fn fit_sprite_size(tex: &TextureHandle, max_w: f32, max_h: f32) -> egui::Vec2 {
     let sz = tex.size_vec2();
@@ -1691,6 +1807,48 @@ pub fn fit_sprite_size(tex: &TextureHandle, max_w: f32, max_h: f32) -> egui::Vec
     }
     let scale = (max_w / sz.x).min(max_h / sz.y);
     egui::vec2((sz.x * scale).round().max(1.0), (sz.y * scale).round().max(1.0))
+}
+
+/// Computes the floating pet's native-game-scale rendered dimensions from its raw texture size,
+/// preserving Showdown 3D / Gen 5 2D relative species scale with a floor for tiny sprites and
+/// a smooth C¹ soft-knee ceiling for giant Legendaries.
+pub fn pet_native_sprite_size_for_dims(
+    native: egui::Vec2,
+    pet_size: &str,
+    is_3d: bool,
+) -> egui::Vec2 {
+    let preset = PetSizePreset::from_key(pet_size);
+    let (min_px, max_px) = preset.bounds_px();
+    if native.x <= 0.0 || native.y <= 0.0 {
+        let fallback = ((min_px + max_px) * 0.5).round();
+        return egui::vec2(fallback, fallback);
+    }
+    let mult = preset.multiplier(is_3d);
+    let max_dim = native.x.max(native.y);
+    let raw_max = max_dim * mult;
+    let knee = max_px * 0.85;
+    let target_max = if raw_max < min_px {
+        min_px
+    } else if raw_max <= knee {
+        raw_max
+    } else {
+        let headroom = (max_px - knee).max(1.0);
+        let excess = raw_max - knee;
+        knee + headroom * (excess / (excess + headroom))
+    };
+    let scale = target_max / max_dim;
+    egui::vec2(
+        (native.x * scale).round().max(1.0),
+        (native.y * scale).round().max(1.0),
+    )
+}
+
+pub fn pet_native_sprite_size(
+    tex: &TextureHandle,
+    pet_size: &str,
+    is_3d: bool,
+) -> egui::Vec2 {
+    pet_native_sprite_size_for_dims(tex.size_vec2(), pet_size, is_3d)
 }
 
 fn sprite_to_color_image(asset: &SpriteAsset, tint_silhouette: Option<[u8; 4]>) -> ColorImage {
@@ -1882,12 +2040,16 @@ pub fn decode_trimmed_gif_frames_capped(
 
     let total_rgba_bytes = out.len().saturating_mul(frame_bytes);
     let visual_center_x = rgba_visual_center_x(crop_w, crop_h, &out);
+    let (resting_top_ratio, resting_bottom_ratio) =
+        rgba_resting_vertical_bounds(crop_w, crop_h, &out);
     Ok(DecodedGif {
         width: crop_w,
         height: crop_h,
         frames: out,
         total_rgba_bytes,
         visual_center_x,
+        resting_top_ratio,
+        resting_bottom_ratio,
     })
 }
 
@@ -2032,12 +2194,16 @@ pub fn decode_trimmed_gif_frames_adaptive(
         }
         let total_rgba_bytes = out.len().saturating_mul(frame_bytes);
         let visual_center_x = rgba_visual_center_x(crop_w, crop_h, &out);
+        let (resting_top_ratio, resting_bottom_ratio) =
+            rgba_resting_vertical_bounds(crop_w, crop_h, &out);
         return Ok(DecodedGif {
             width: crop_w,
             height: crop_h,
             frames: out,
             total_rgba_bytes,
             visual_center_x,
+            resting_top_ratio,
+            resting_bottom_ratio,
         });
     }
 
@@ -2098,13 +2264,68 @@ pub fn decode_trimmed_gif_frames_adaptive(
 
     let total_rgba_bytes = out.len().saturating_mul(frame_bytes);
     let visual_center_x = rgba_visual_center_x(crop_w, crop_h, &out);
+    let (resting_top_ratio, resting_bottom_ratio) =
+        rgba_resting_vertical_bounds(crop_w, crop_h, &out);
     Ok(DecodedGif {
         width: crop_w,
         height: crop_h,
         frames: out,
         total_rgba_bytes,
         visual_center_x,
+        resting_top_ratio,
+        resting_bottom_ratio,
     })
+}
+
+/// Computes the median visible vertical span `(resting_top_ratio, resting_bottom_ratio)` in
+/// `0.0..=1.0` across decoded RGBA GIF frames so floating UI (Hover Card, Speech Bubble, mood
+/// indicators, and ground shadow) hugs the Pokémon's resting pose even when occasional wing-flap
+/// or jump excursion frames expand the union bounding box.
+pub fn rgba_resting_vertical_bounds(
+    width: u32,
+    height: u32,
+    frames: &[(Vec<u8>, u32)],
+) -> (f32, f32) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || frames.is_empty() {
+        return (0.0, 1.0);
+    }
+    let row_bytes = w * 4;
+    let sample_step = (frames.len() / 32).max(1);
+    let mut tops: Vec<usize> = Vec::new();
+    let mut bottoms: Vec<usize> = Vec::new();
+
+    for (rgba, _) in frames.iter().step_by(sample_step) {
+        if rgba.len() < row_bytes * h {
+            continue;
+        }
+        let top = (0..h).find(|&y| {
+            let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+            row.as_chunks::<4>().0.iter().any(|px| px[3] > 16)
+        });
+        if let Some(t) = top {
+            let bot = (t..h)
+                .rev()
+                .find(|&y| {
+                    let row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+                    row.as_chunks::<4>().0.iter().any(|px| px[3] > 16)
+                })
+                .unwrap_or(t);
+            tops.push(t);
+            bottoms.push(bot + 1);
+        }
+    }
+
+    if tops.is_empty() {
+        return (0.0, 1.0);
+    }
+    tops.sort_unstable();
+    bottoms.sort_unstable();
+    let mid = tops.len() / 2;
+    let top_ratio = (tops[mid] as f32 / h as f32).clamp(0.0, 0.75);
+    let bot_ratio = (bottoms[mid] as f32 / h as f32).clamp((top_ratio + 0.15).min(1.0), 1.0);
+    (top_ratio, bot_ratio)
 }
 
 /// Computes the normalized horizontal visual body center (`0.25..=0.75`) of decoded RGBA GIF
@@ -2231,6 +2452,8 @@ mod tests {
             frames,
             total_rgba_bytes: frame_bytes * num_frames,
             visual_center_x: 0.5,
+            resting_top_ratio: 0.0,
+            resting_bottom_ratio: 1.0,
         }
     }
 
@@ -2309,12 +2532,16 @@ mod tests {
         }
         let total_rgba_bytes = out.len() * frame_bytes;
         let visual_center_x = rgba_visual_center_x(crop_w, crop_h, &out);
+        let (resting_top_ratio, resting_bottom_ratio) =
+            rgba_resting_vertical_bounds(crop_w, crop_h, &out);
         DecodedGif {
             width: crop_w,
             height: crop_h,
             frames: out,
             total_rgba_bytes,
             visual_center_x,
+            resting_top_ratio,
+            resting_bottom_ratio,
         }
     }
 
@@ -2451,6 +2678,8 @@ mod tests {
                 height: 8,
                 rgba_bytes: 1024,
                 visual_center_x: 0.5,
+                resting_top_ratio: 0.0,
+                resting_bottom_ratio: 1.0,
                 last_used_tick: 1,
             },
         );
@@ -2928,5 +3157,64 @@ mod tests {
         assert!(!dir_3d.join("25_0.gif").exists());
         assert!(!dir_2d.join("25_0.gif").exists());
         assert_eq!(bank.clear_animated_cache(&paths), 0);
+    }
+
+    #[test]
+    fn pet_native_sprite_size_preserves_hierarchy_presets_and_soft_clamps() {
+        // 3D Large: tiny Aron -> Lairon -> Charizard -> Giant Legendary
+        let aron = pet_native_sprite_size_for_dims(egui::vec2(38.0, 36.0), "large", true);
+        let lairon = pet_native_sprite_size_for_dims(egui::vec2(70.0, 56.0), "large", true);
+        let charizard = pet_native_sprite_size_for_dims(egui::vec2(120.0, 115.0), "large", true);
+        let rayquaza = pet_native_sprite_size_for_dims(egui::vec2(180.0, 170.0), "large", true);
+        let eternatus = pet_native_sprite_size_for_dims(egui::vec2(230.0, 210.0), "large", true);
+
+        assert_eq!(aron.x.max(aron.y), 70.0, "tiny sprites clamp to Large floor");
+        assert_eq!(lairon, egui::vec2(112.0, 90.0));
+        assert_eq!(charizard, egui::vec2(192.0, 184.0));
+        assert!(lairon.x > aron.x);
+        assert!(charizard.x > lairon.x * 1.5);
+        assert!(rayquaza.x > charizard.x && rayquaza.x <= 240.0);
+        assert!(
+            eternatus.x >= rayquaza.x && eternatus.x <= 240.0,
+            "soft-knee ceiling stays monotonic and bounded at 240px"
+        );
+
+        // 2D Large uses exact 2.0x integer multiple across normal sprite range (35..96px)
+        let lairon_2d = pet_native_sprite_size_for_dims(egui::vec2(58.0, 49.0), "large", false);
+        let charizard_2d = pet_native_sprite_size_for_dims(egui::vec2(74.0, 80.0), "large", false);
+        assert_eq!(lairon_2d, egui::vec2(116.0, 98.0));
+        assert_eq!(charizard_2d, egui::vec2(148.0, 160.0));
+
+        // All 4 presets scale strictly monotonically
+        let s = pet_native_sprite_size_for_dims(egui::vec2(100.0, 90.0), "small", true);
+        let m = pet_native_sprite_size_for_dims(egui::vec2(100.0, 90.0), "medium", true);
+        let l = pet_native_sprite_size_for_dims(egui::vec2(100.0, 90.0), "large", true);
+        let xl = pet_native_sprite_size_for_dims(egui::vec2(100.0, 90.0), "xlarge", true);
+        assert!(s.x < m.x && m.x < l.x && l.x < xl.x);
+        let giant_xl = pet_native_sprite_size_for_dims(egui::vec2(240.0, 240.0), "xlarge", true);
+        assert!(giant_xl.x <= 300.0 && giant_xl.x > 250.0);
+    }
+
+    #[test]
+    fn rgba_resting_vertical_bounds_ignores_brief_excursion_frames() {
+        let w = 10u32;
+        let h = 100u32;
+        let make_frame = |y0: u32, y1: u32| -> (Vec<u8>, u32) {
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for y in y0..y1 {
+                let idx = ((y * w + 5) * 4) as usize;
+                rgba[idx] = 255;
+                rgba[idx + 3] = 255;
+            }
+            (rgba, 80)
+        };
+        // 1 wing-flap excursion frame reaching y=0..100, plus 7 resting frames at y=20..95
+        let mut frames = vec![make_frame(0, 100)];
+        for _ in 0..7 {
+            frames.push(make_frame(20, 95));
+        }
+        let (top, bot) = rgba_resting_vertical_bounds(w, h, &frames);
+        assert!((top - 0.20).abs() < 1e-4, "expected 0.20, got {top}");
+        assert!((bot - 0.95).abs() < 1e-4, "expected 0.95, got {bot}");
     }
 }

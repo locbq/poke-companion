@@ -23,10 +23,10 @@ use crate::gui::macos_overlay::{
 };
 use crate::gui::pet_viewport::{
     ContextMenuState, ContextSubmenu, GuiCatchAnim, PetRenderCtx, SPEECH_BUBBLE_LIFETIME_SECS,
-    pet_visual_anchor_rect, pet_window_size, render_context_menu_viewport, render_floating_pet,
-    render_hover_card, render_speech_bubble,
+    initial_pet_window_size, pet_visual_anchor_rect, render_context_menu_viewport,
+    render_floating_pet, render_hover_card, render_speech_bubble,
 };
-use crate::gui::textures::{TextureBank, WakeupCallback, build_pokeball_rgba};
+use crate::gui::textures::{PetSizePreset, TextureBank, WakeupCallback, build_pokeball_rgba};
 use crate::gui::tray::{AppTray, TrayAction};
 use crate::pet::speech::{
     SpeechEvent, SpeechTone, TaskSpeechEvent, random_speech, random_task_speech,
@@ -203,6 +203,19 @@ pub fn clamp_pet_pos_to_screen(pos: Pos2, size: Vec2, screen: Rect) -> Pos2 {
         max_y
     };
     Pos2::new(x, y)
+}
+
+/// Computes the new top-left window position when dynamically resizing the floating pet from
+/// `old_rect` to `new_size` while keeping the pet's feet (bottom-center) anchored in place,
+/// clamped strictly inside `screen`.
+pub fn anchor_pet_resize_bottom_center(old_rect: Rect, new_size: Vec2, screen: Rect) -> Pos2 {
+    let feet_x = old_rect.center().x;
+    let feet_y = old_rect.bottom();
+    let desired = Pos2::new(
+        (feet_x - new_size.x * 0.5).round(),
+        (feet_y - new_size.y).round(),
+    );
+    clamp_pet_pos_to_screen(desired, new_size, screen)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -465,6 +478,8 @@ struct PokeGuiApp {
     // Floating Pet, Hover Card, Ceremony, and Hub state
     pet_visible: bool,
     pet_outer_rect: Rect,
+    last_applied_pet_size: Option<Vec2>,
+    pending_pet_geom: Option<(Pos2, Vec2, Instant)>,
     initial_pos_clamped: bool,
     last_observed_pos: Option<Pos2>,
     expected_roam_pos: Option<Pos2>,
@@ -521,7 +536,13 @@ impl PokeGuiApp {
             Some(wakeup.clone()),
         );
         let tray = AppTray::init(Some(wakeup.clone()));
-        let init_sz = pet_window_size(&config.hud.pet_size);
+        let init_sz = initial_pet_window_size(
+            &config.hud.pet_size,
+            snapshot
+                .active_partner
+                .as_ref()
+                .map(|p| sprites.get(p.species_id, p.is_shiny)),
+        );
         let last_cli_mood_file_meta = read_file_poll_meta(&pet::cli_mood_path(&paths));
         let last_cli_toast_id = if last_cli_mood_file_meta.is_some() {
             pet::read_cli_mood(&paths)
@@ -593,6 +614,8 @@ impl PokeGuiApp {
             catch_anim_settled_at: None,
             pet_visible: true,
             pet_outer_rect: Rect::from_min_size(init_pos, init_sz),
+            last_applied_pet_size: Some(init_sz),
+            pending_pet_geom: None,
             initial_pos_clamped: false,
             last_observed_pos: Some(init_pos),
             expected_roam_pos: None,
@@ -1272,10 +1295,15 @@ impl PokeGuiApp {
                 }
             }
             GuiAction::SetPetSize(sz) => {
-                self.config.hud.pet_size = sz.clone();
+                let preset = PetSizePreset::from_key(&sz);
+                self.config.hud.pet_size = preset.key().to_string();
                 let _ = self.config.save(&self.paths);
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(pet_window_size(&sz)));
-                self.hub.status_banner = Some(format!("Floating pet size set to {sz}."));
+                self.last_applied_pet_size = None;
+                ctx.request_repaint();
+                self.hub.status_banner = Some(format!(
+                    "Floating pet size set to {}.",
+                    preset.menu_label()
+                ));
             }
             GuiAction::SetSpriteStyle(style) => {
                 if self.config.hud.sprite_style != style {
@@ -1576,9 +1604,9 @@ impl PokeGuiApp {
                             self.textures.on_pack_reset();
                             self.pokedex
                                 .set_enabled_generations(&self.config.gameplay.enabled_generations);
-                            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                                pet_window_size(&self.config.hud.pet_size),
-                            ));
+                            self.last_applied_pet_size = None;
+                            self.pending_pet_geom = None;
+                            ctx.request_repaint();
                             self.hub.custom_ticket_buf.clear();
                             self.hub.pinned_task_buf.clear();
                             self.last_pinned_sync_ms = None;
@@ -1656,6 +1684,13 @@ impl eframe::App for PokeGuiApp {
         let mut pos_save_at = None;
         if let Some(outer) = ctx.input(|i| i.viewport().outer_rect) {
             self.pet_outer_rect = outer;
+            if let Some((exp_pos, exp_sz, issued_at)) = self.pending_pet_geom
+                && (issued_at.elapsed() >= Duration::from_millis(250)
+                    || ((outer.min - exp_pos).length_sq() <= 6.25
+                        && (outer.size() - exp_sz).length_sq() <= 6.25))
+            {
+                self.pending_pet_geom = None;
+            }
             if !self.initial_pos_clamped {
                 self.initial_pos_clamped = true;
                 let fallback_mon = ctx
@@ -1688,6 +1723,7 @@ impl eframe::App for PokeGuiApp {
                 }
                 PetMoveKind::UserDrag => {
                     self.expected_roam_pos = None;
+                    self.pending_pet_geom = None;
                     self.last_observed_pos = Some(cur_pos);
                     self.last_pos_changed_at = Instant::now();
                     self.pos_dirty_from_drag = true;
@@ -1882,13 +1918,46 @@ impl eframe::App for PokeGuiApp {
         };
 
         // 1. Render Floating Pet (Root Viewport)
-        let (pet_hovered, pin_hover, rendered_sprite_h, mut pending_actions) =
-            render_floating_pet(ctx, &rctx, &mut self.textures);
+        let pet_frame = render_floating_pet(ctx, &rctx, &mut self.textures);
+        let pet_hovered = pet_frame.hovered;
+        let pin_hover = pet_frame.pin_hover;
+        let mut pending_actions = pet_frame.actions;
+
+        if self.pet_visible
+            && !is_dragging_pet
+            && self
+                .last_applied_pet_size
+                .is_none_or(|prev| (prev - pet_frame.desired_window_size).length_sq() > 1.5)
+        {
+            let target_sz = pet_frame.desired_window_size;
+            let base_rect = self
+                .pending_pet_geom
+                .map(|(p, s, _)| Rect::from_min_size(p, s))
+                .unwrap_or(self.pet_outer_rect);
+            let fallback_mon = ctx
+                .input(|i| i.viewport().monitor_size)
+                .unwrap_or(Vec2::new(1440.0, 900.0));
+            let screen = screen_bounds_for_point(
+                base_rect.center(),
+                ctx.pixels_per_point(),
+                fallback_mon,
+            );
+            let anchored_pos = anchor_pet_resize_bottom_center(base_rect, target_sz, screen);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target_sz));
+            if (anchored_pos - base_rect.min).length_sq() > 0.5 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(anchored_pos));
+            }
+            self.expected_roam_pos = Some(anchored_pos);
+            self.pending_pet_geom = Some((anchored_pos, target_sz, Instant::now()));
+            self.last_applied_pet_size = Some(target_sz);
+            self.pet_outer_rect = Rect::from_min_size(anchored_pos, target_sz);
+            ctx.request_repaint();
+        }
 
         let has_evolve_pill = !self.cached_ready_evos.is_empty();
         let popup_anchor_rect = pet_visual_anchor_rect(
             self.pet_outer_rect,
-            rendered_sprite_h,
+            pet_frame.resting_anchor_height,
             has_evolve_pill,
             self.snapshot.wild_encounter.is_some(),
         );
@@ -2132,11 +2201,20 @@ pub fn run_native_gui() -> Result<()> {
 
     let config = AppConfig::load_or_create(&paths)?;
     let pokedex = Pokedex::load(&config.gameplay.enabled_generations)?;
-    let sprites = SpriteBank::load(&config.gameplay.enabled_generations)?;
+    let mut sprites = SpriteBank::load(&config.gameplay.enabled_generations)?;
     let store = Store::open(&paths.db_file, &config.trainer_name)?;
     let snapshot = store.load_snapshot()?;
+    if let Some(ref partner) = snapshot.active_partner {
+        sprites.ensure_species_loaded([partner.species_id]);
+    }
 
-    let init_sz = pet_window_size(&config.hud.pet_size);
+    let init_sz = initial_pet_window_size(
+        &config.hud.pet_size,
+        snapshot
+            .active_partner
+            .as_ref()
+            .map(|p| sprites.get(p.species_id, p.is_shiny)),
+    );
     let raw_init_pos = pet::load_pet_pos(&paths)
         .map(|p| Pos2::new(p.x, p.y))
         .unwrap_or(Pos2::new(1080.0, 620.0));
@@ -2665,5 +2743,36 @@ mod tests {
             all_ready_evolutions(snap4.active_partner.as_ref().unwrap(), &dex, &snap4.inventory);
         assert_eq!(evos_g1.len(), fresh_g1.len());
         assert!(evos_g1.is_empty());
+    }
+
+    #[test]
+    fn anchor_pet_resize_bottom_center_keeps_feet_planted_and_clamps_to_screen() {
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+        // Lairon (144x156) standing at bottom-center (1072, 756)
+        let lairon_rect = Rect::from_min_size(Pos2::new(1000.0, 600.0), Vec2::new(144.0, 156.0));
+        // Grow to Charizard (220x248): feet remain at (1072, 756)
+        let char_sz = Vec2::new(220.0, 248.0);
+        let char_pos = anchor_pet_resize_bottom_center(lairon_rect, char_sz, screen);
+        let char_rect = Rect::from_min_size(char_pos, char_sz);
+        assert!((char_rect.center().x - lairon_rect.center().x).abs() <= 1.0);
+        assert!((char_rect.bottom() - lairon_rect.bottom()).abs() <= 1.0);
+
+        // Shrink back to tiny Aron (124x134): feet still planted at (1072, 756)
+        let aron_sz = Vec2::new(124.0, 134.0);
+        let aron_pos = anchor_pet_resize_bottom_center(char_rect, aron_sz, screen);
+        let aron_rect = Rect::from_min_size(aron_pos, aron_sz);
+        assert!((aron_rect.center().x - lairon_rect.center().x).abs() <= 1.0);
+        assert!((aron_rect.bottom() - lairon_rect.bottom()).abs() <= 1.0);
+
+        // Growing near top-right corner of a negative-X secondary monitor clamps strictly inside bounds
+        let left_screen = Rect::from_min_max(Pos2::new(-1920.0, 0.0), Pos2::new(0.0, 1080.0));
+        let corner_rect = Rect::from_min_size(Pos2::new(-135.0, 15.0), Vec2::new(124.0, 134.0));
+        let big_sz = Vec2::new(268.0, 284.0);
+        let clamped_pos = anchor_pet_resize_bottom_center(corner_rect, big_sz, left_screen);
+        let clamped_rect = Rect::from_min_size(clamped_pos, big_sz);
+        assert!(clamped_rect.left() >= left_screen.left() + 10.0);
+        assert!(clamped_rect.right() <= left_screen.right() - 10.0);
+        assert!(clamped_rect.top() >= left_screen.top() + 10.0);
+        assert!(clamped_rect.bottom() <= left_screen.bottom() - 10.0);
     }
 }

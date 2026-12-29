@@ -106,7 +106,7 @@ pub struct HudConfig {
     /// Use the native cross-platform floating desktop pet (macOS & Windows).
     #[serde(default = "default_floating_pet")]
     pub use_floating_pet: bool,
-    /// Floating pet sprite size ("small", "medium", "large").
+    /// Floating pet sprite size ("small", "medium", "large", "xlarge").
     #[serde(default = "default_pet_size")]
     pub pet_size: String,
     /// Animated sprite style for pet, wild encounter card, previews & ceremonies ("3d" or "2d").

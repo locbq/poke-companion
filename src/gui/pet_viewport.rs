@@ -11,7 +11,10 @@ use crate::game::{exp_progress_in_level, streak_multiplier};
 use crate::gui::ceremony::draw_sparkle_star;
 use crate::gui::hub::HubTab;
 use crate::gui::macos_overlay::{ensure_overlay_transparency, screen_bounds_for_point};
-use crate::gui::textures::{TextureBank, fit_sprite_size};
+use crate::gui::textures::{
+    PetSizePreset, TextureBank, fit_sprite_size, pet_native_sprite_size,
+    pet_native_sprite_size_for_dims,
+};
 use crate::gui::{GuiAction, HeartParticle};
 use crate::pet::speech::SpeechTone;
 use crate::signals::CompanionMood;
@@ -83,12 +86,20 @@ pub enum ContextSubmenu {
     Pacing,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ContextMenuLayoutKey {
+    submenu: ContextSubmenu,
+    ready_evos_count: usize,
+    box_count: usize,
+}
+
 pub struct ContextMenuState {
     pub open: bool,
     pub opened_at: Instant,
     pub last_inside_at: Instant,
     pub last_applied_rect: Option<(Pos2, Vec2)>,
     pub submenu: ContextSubmenu,
+    measured_height: Option<(ContextMenuLayoutKey, f32)>,
 }
 
 impl Default for ContextMenuState {
@@ -100,8 +111,33 @@ impl Default for ContextMenuState {
             last_inside_at: now,
             last_applied_rect: None,
             submenu: ContextSubmenu::None,
+            measured_height: None,
         }
     }
+}
+
+const CONTEXT_MENU_MAX_HEIGHT: f32 = 630.0;
+const CONTEXT_MENU_VERTICAL_CHROME: f32 = 22.0; // outer shrink(3) * 2 + inner shrink(8) * 2
+
+fn estimate_context_menu_height(
+    submenu: ContextSubmenu,
+    ready_evos_count: usize,
+    box_count: usize,
+) -> f32 {
+    let mut extra_h = 0.0_f32;
+    if ready_evos_count > 0 {
+        extra_h += (ready_evos_count.min(4) as f32) * 27.0 + 9.0;
+    }
+    match submenu {
+        ContextSubmenu::None => {}
+        ContextSubmenu::SwitchPartner => {
+            extra_h += (box_count.clamp(1, 24) as f32) * 27.0;
+        }
+        ContextSubmenu::QuickBuy => extra_h += 4.0 * 27.0,
+        ContextSubmenu::PetSize => extra_h += 4.0 * 27.0,
+        ContextSubmenu::Pacing => extra_h += 3.0 * 27.0,
+    }
+    (402.0 + extra_h).min(CONTEXT_MENU_MAX_HEIGHT)
 }
 
 /// Computes a tight, bob-free visual bounding rectangle in global screen coordinates around the
@@ -401,19 +437,59 @@ pub fn render_speech_bubble(
 }
 
 pub fn pet_window_size(pet_size: &str) -> Vec2 {
-    match pet_size {
-        "small" => Vec2::new(132.0, 148.0),
-        "large" => Vec2::new(194.0, 212.0),
-        _ => Vec2::new(158.0, 174.0),
+    match PetSizePreset::from_key(pet_size) {
+        PetSizePreset::Small => Vec2::new(132.0, 148.0),
+        PetSizePreset::Medium => Vec2::new(158.0, 174.0),
+        PetSizePreset::Large => Vec2::new(194.0, 212.0),
+        PetSizePreset::ExtraLarge => Vec2::new(224.0, 244.0),
     }
 }
 
-fn pet_sprite_box(pet_size: &str) -> f32 {
-    match pet_size {
-        "small" => 74.0,
-        "large" => 128.0,
-        _ => 98.0,
+/// Computes tight dynamic transparent window dimensions around a rendered floating pet sprite,
+/// preserving headroom for the top `↑ Evolve` pill, celebrating jumps, shadow, and bottom
+/// `! Wild <name>` pill while keeping click/hover area snug on small Pokémon.
+pub fn pet_window_size_for_sprite(sprite_size: Vec2) -> Vec2 {
+    let w = (sprite_size.x + 28.0).ceil().max(124.0);
+    let h = (sprite_size.y + 64.0).ceil().max(118.0);
+    Vec2::new(w, h)
+}
+
+/// Computes the initial floating pet window size at startup from the active partner's bundled
+/// sprite (falling back to preset defaults when no starter has been picked yet).
+pub fn initial_pet_window_size(
+    pet_size: &str,
+    sprite: Option<&crate::sprites::SpriteAsset>,
+) -> Vec2 {
+    if let Some(sp) = sprite {
+        let draw_sz = pet_native_sprite_size_for_dims(
+            Vec2::new(sp.width as f32, sp.height as f32),
+            pet_size,
+            false,
+        );
+        pet_window_size_for_sprite(draw_sz)
+    } else {
+        pet_window_size(pet_size)
     }
+}
+
+fn pet_fallback_anchor_height(pet_size: &str) -> f32 {
+    match PetSizePreset::from_key(pet_size) {
+        PetSizePreset::Small => 74.0,
+        PetSizePreset::Medium => 98.0,
+        PetSizePreset::Large => 128.0,
+        PetSizePreset::ExtraLarge => 160.0,
+    }
+}
+
+pub struct PetFrameResult {
+    pub hovered: bool,
+    pub pin_hover: bool,
+    /// Bob-free height from the sprite's baseline up to its resting visual top (used to anchor
+    /// the Hover Stats Card and Speech Bubble snugly above the Pokémon's resting head).
+    pub resting_anchor_height: f32,
+    /// Tight dynamic window dimensions needed for the active partner at the current preset.
+    pub desired_window_size: Vec2,
+    pub actions: Vec<GuiAction>,
 }
 
 pub struct PetRenderCtx<'a> {
@@ -435,19 +511,25 @@ pub struct PetRenderCtx<'a> {
 }
 
 /// Renders the transparent borderless Floating Desktop Pet inside the root viewport.
-/// Returns `(is_hovered, should_pin_hover, steady_sprite_height, emitted_actions)`.
 pub fn render_floating_pet(
     ctx: &egui::Context,
     rctx: &PetRenderCtx<'_>,
     textures: &mut TextureBank,
-) -> (bool, bool, f32, Vec<GuiAction>) {
+) -> PetFrameResult {
     let mut actions = Vec::new();
     let mut is_hovered = false;
     let mut pin_hover = false;
-    let mut rendered_sprite_h = pet_sprite_box(&rctx.config.hud.pet_size);
+    let mut resting_anchor_height = pet_fallback_anchor_height(&rctx.config.hud.pet_size);
+    let mut desired_window_size = pet_window_size(&rctx.config.hud.pet_size);
 
     if !rctx.pet_visible {
-        return (false, false, rendered_sprite_h, actions);
+        return PetFrameResult {
+            hovered: false,
+            pin_hover: false,
+            resting_anchor_height,
+            desired_window_size,
+            actions,
+        };
     }
 
     let t = rctx.elapsed_ms as f32 / 1000.0;
@@ -558,9 +640,8 @@ pub fn render_floating_pet(
                 }
             }
 
-            // 2. Main crisp NEAREST animated Pokemon sprite + soft shadow
-            let max_sprite = pet_sprite_box(&rctx.config.hud.pet_size);
-            let (tex, visual_cx_ratio) = textures.get_animated_or_static_with_center(
+            // 2. Main crisp NEAREST animated Pokemon sprite (native game scale) + soft shadow
+            let (tex, metrics) = textures.get_animated_or_static_with_metrics(
                 ctx,
                 rctx.paths,
                 rctx.sprites,
@@ -569,8 +650,10 @@ pub fn render_floating_pet(
                 rctx.elapsed_ms,
             );
             let is_animated = textures.is_animated_cached(partner.species_id, partner.is_shiny);
-            let draw_sz = fit_sprite_size(&tex, max_sprite, max_sprite);
-            rendered_sprite_h = draw_sz.y;
+            let draw_sz =
+                pet_native_sprite_size(&tex, &rctx.config.hud.pet_size, metrics.is_3d_animated);
+            desired_window_size = pet_window_size_for_sprite(draw_sz);
+            resting_anchor_height = draw_sz.y * (1.0 - metrics.resting_top_ratio);
 
             let bob_y = match rctx.mood {
                 CompanionMood::Celebrating => -(t * 10.0).sin().abs() * 7.5,
@@ -590,7 +673,7 @@ pub fn render_floating_pet(
                     }
                 }
             };
-            let desired_shift_x = (0.5 - visual_cx_ratio) * draw_sz.x;
+            let desired_shift_x = (0.5 - metrics.visual_center_x) * draw_sz.x;
             let min_cx = full.left() + 4.0 + draw_sz.x * 0.5;
             let max_cx = full.right() - 4.0 - draw_sz.x * 0.5;
             let sprite_cx = if min_cx <= max_cx {
@@ -603,10 +686,13 @@ pub fn render_floating_pet(
                 full.bottom() - 26.0 - draw_sz.y * 0.5 + bob_y,
             );
             let sprite_rect = Rect::from_center_size(sprite_center, draw_sz);
-            let visual_body_cx = sprite_rect.left() + draw_sz.x * visual_cx_ratio;
+            let visual_body_cx = sprite_rect.left() + draw_sz.x * metrics.visual_center_x;
+            let resting_top_y = sprite_rect.top() + draw_sz.y * metrics.resting_top_ratio;
+            let resting_bottom_y = sprite_rect.top() + draw_sz.y * metrics.resting_bottom_ratio;
 
-            let shadow_y = full.bottom() - 24.0;
-            let shadow_w = (draw_sz.x * 0.38).clamp(20.0, 48.0);
+            let shadow_y = (resting_bottom_y + 2.0)
+                .clamp(sprite_rect.bottom() - 16.0, full.bottom() - 24.0);
+            let shadow_w = (draw_sz.x * 0.34).clamp(18.0, 64.0);
             painter.rect_filled(
                 Rect::from_center_size(
                     Pos2::new(visual_body_cx, shadow_y),
@@ -623,12 +709,12 @@ pub fn render_floating_pet(
                 Color32::WHITE,
             );
 
-            // 3. Mood micro-indicators (pure vector dots & sparkle stars — zero missing glyphs)
+            // 3. Mood micro-indicators (anchored snugly to the resting pose, zero missing glyphs)
             match rctx.mood {
                 CompanionMood::Thinking => {
                     let dot_phase = ((rctx.elapsed_ms / 320) % 3) as usize;
-                    let base_x = sprite_rect.right().min(full.right() - 24.0);
-                    let base_y = sprite_rect.top().max(full.top() + 34.0);
+                    let base_x = sprite_rect.right().min(full.right() - 18.0);
+                    let base_y = resting_top_y.max(full.top() + 34.0);
                     for i in 0..3 {
                         let a = if i == dot_phase { 245 } else { 110 };
                         painter.circle_filled(
@@ -643,7 +729,7 @@ pub fn render_floating_pet(
                     painter.text(
                         Pos2::new(
                             sprite_rect.right().min(full.right() - 18.0),
-                            sprite_rect.top().max(full.top() + 36.0) + z_bob,
+                            resting_top_y.max(full.top() + 36.0) + z_bob,
                         ),
                         Align2::CENTER_CENTER,
                         "z Z",
@@ -653,24 +739,26 @@ pub fn render_floating_pet(
                 }
                 CompanionMood::Celebrating => {
                     let sp_a = (150.0 + 100.0 * (t * 8.0).sin()) as u8;
+                    let sp_top = resting_top_y.max(full.top() + 34.0);
                     draw_sparkle_star(
                         &painter,
-                        Pos2::new(sprite_rect.left() + 6.0, sprite_rect.top() + 6.0),
+                        Pos2::new(sprite_rect.left() + 6.0, sp_top + 4.0),
                         6.0,
                         Color32::from_rgba_unmultiplied(255, 220, 84, sp_a),
                     );
                     draw_sparkle_star(
                         &painter,
-                        Pos2::new(sprite_rect.right() - 6.0, sprite_rect.top() + 12.0),
+                        Pos2::new(sprite_rect.right() - 6.0, sp_top + 10.0),
                         5.0,
                         Color32::from_rgba_unmultiplied(110, 232, 255, sp_a),
                     );
                 }
                 CompanionMood::Idle if partner.is_shiny => {
                     let sp_a = (110.0 + 110.0 * (t * 3.5).sin()) as u8;
+                    let sp_top = resting_top_y.max(full.top() + 34.0);
                     draw_sparkle_star(
                         &painter,
-                        Pos2::new(sprite_rect.right() - 4.0, sprite_rect.top() + 6.0),
+                        Pos2::new(sprite_rect.right() - 4.0, sp_top + 4.0),
                         5.5,
                         Color32::from_rgba_unmultiplied(255, 224, 96, sp_a),
                     );
@@ -679,12 +767,13 @@ pub fn render_floating_pet(
             }
 
             // 4. Floating ♥ pet heart particles
+            let heart_origin_y = resting_top_y + (resting_bottom_y - resting_top_y) * 0.25;
             for heart in rctx.hearts {
                 let age = heart.born.elapsed().as_secs_f32();
                 if age < 1.35 {
                     let p = age / 1.35;
                     let hx = visual_body_cx + heart.dx + (age * 5.0 + heart.dx).sin() * 4.0;
-                    let hy = sprite_center.y - 16.0 - p * 44.0;
+                    let hy = heart_origin_y - p * 44.0;
                     let a = ((1.0 - p) * 255.0) as u8;
                     painter.text(
                         Pos2::new(hx, hy),
@@ -800,7 +889,14 @@ pub fn render_floating_pet(
             }
 
             // 6. Sprite click (Pet), drag (Move), and right-click (dedicated unclipped Context Menu viewport)
-            let hit_rect = pet_sprite_hit_rect(sprite_rect, wild_pill_rect);
+            let visible_rect = Rect::from_min_max(
+                Pos2::new(sprite_rect.left(), resting_top_y),
+                Pos2::new(
+                    sprite_rect.right(),
+                    resting_bottom_y.max(sprite_rect.bottom() - 6.0),
+                ),
+            );
+            let hit_rect = pet_sprite_hit_rect(visible_rect, wild_pill_rect);
             let resp = ui.allocate_rect(hit_rect, egui::Sense::click_and_drag());
             if resp.hovered() {
                 is_hovered = true;
@@ -814,7 +910,13 @@ pub fn render_floating_pet(
             }
         });
 
-    (is_hovered, pin_hover, rendered_sprite_h, actions)
+    PetFrameResult {
+        hovered: is_hovered,
+        pin_hover,
+        resting_anchor_height,
+        desired_window_size,
+        actions,
+    }
 }
 
 /// Renders the Floating Pet right-click context menu in its OWN dedicated OS viewport so it is
@@ -834,22 +936,20 @@ pub fn render_context_menu_viewport(
     let partner = rctx.snapshot.active_partner.as_ref();
     let ready_evos = rctx.ready_evos;
 
-    let mut extra_rows = 0usize;
-    if !ready_evos.is_empty() {
-        extra_rows += ready_evos.len().min(4) + 1;
-    }
-    match menu_state.submenu {
-        ContextSubmenu::None => {}
-        ContextSubmenu::SwitchPartner => {
-            extra_rows += rctx.snapshot.box_pokemon.len().clamp(1, 8);
-        }
-        ContextSubmenu::QuickBuy => extra_rows += 4,
-        ContextSubmenu::PetSize => extra_rows += 3,
-        ContextSubmenu::Pacing => extra_rows += 3,
-    }
-
+    let layout_key = ContextMenuLayoutKey {
+        submenu: menu_state.submenu,
+        ready_evos_count: ready_evos.len().min(4),
+        box_count: rctx.snapshot.box_pokemon.len().min(24),
+    };
     let menu_w = 240.0;
-    let menu_h = (454.0 + extra_rows as f32 * 27.0).min(630.0);
+    let menu_h = match menu_state.measured_height {
+        Some((k, h)) if k == layout_key => h,
+        _ => estimate_context_menu_height(
+            layout_key.submenu,
+            layout_key.ready_evos_count,
+            layout_key.box_count,
+        ),
+    };
 
     let fallback_mon = root_ctx
         .input(|i| i.viewport().monitor_size)
@@ -922,218 +1022,240 @@ pub fn render_context_menu_viewport(
                         egui::ScrollArea::vertical()
                             .id_salt("ctx_menu_scroll")
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 3.0;
-                                let row_w = ui.available_width();
+                                let content_resp = ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 3.0;
+                                    let row_w = ui.available_width();
 
-                                if menu_row_button(ui, row_w, "Open Trainer Hub...", Color32::from_rgb(242, 246, 255)) {
-                                    actions.push(GuiAction::OpenHub(HubTab::Box));
-                                    close_menu = true;
-                                }
-                                if menu_row_button(ui, row_w, "♥ Pet Partner", Color32::from_rgb(255, 134, 174)) {
-                                    actions.push(GuiAction::PetPartner);
-                                    close_menu = true;
-                                }
-
-                                if !ready_evos.is_empty() {
-                                    ui.separator();
-                                    for evo in ready_evos.iter().take(4) {
-                                        let to_name = rctx
-                                            .pokedex
-                                            .get(evo.to_species_id)
-                                            .map(|s| s.name.as_str())
-                                            .unwrap_or("?");
-                                        let lbl = match &evo.consumed_item {
-                                            Some(k) => {
-                                                format!("★ Evolve -> {to_name} ({})", pretty_item_key(k))
-                                            }
-                                            None => format!("★ Evolve -> {to_name}"),
-                                        };
-                                        if menu_row_button(ui, row_w, &lbl, Color32::from_rgb(255, 214, 74)) {
-                                            actions.push(GuiAction::StartEvolution(evo.clone()));
-                                            close_menu = true;
-                                        }
+                                    if menu_row_button(ui, row_w, "Open Trainer Hub...", Color32::from_rgb(242, 246, 255)) {
+                                        actions.push(GuiAction::OpenHub(HubTab::Box));
+                                        close_menu = true;
                                     }
-                                }
-
-                                ui.separator();
-
-                                // Expandable: Switch Partner
-                                let sw_open = menu_state.submenu == ContextSubmenu::SwitchPartner;
-                                let sw_lbl = if sw_open { "v Switch Partner" } else { "> Switch Partner" };
-                                if menu_row_button(ui, row_w, sw_lbl, Color32::from_rgb(220, 230, 248)) {
-                                    menu_state.submenu = if sw_open {
-                                        ContextSubmenu::None
-                                    } else {
-                                        ContextSubmenu::SwitchPartner
-                                    };
-                                }
-                                if sw_open {
-                                    let active_id = partner.map(|p| p.id);
-                                    for mon in rctx.snapshot.box_pokemon.iter().take(24) {
-                                        let sp = rctx
-                                            .pokedex
-                                            .get(mon.species_id)
-                                            .map(|s| s.name.as_str())
-                                            .unwrap_or("Pokemon");
-                                        let is_act = Some(mon.id) == active_id;
-                                        let tag = if is_act { " (Active)" } else { "" };
-                                        let sh = if mon.is_shiny { " ★" } else { "" };
-                                        let txt = format!(
-                                            "   {}{} Lv.{}{tag}",
-                                            mon.display_name(sp),
-                                            sh,
-                                            mon.level
-                                        );
-                                        let col = if is_act {
-                                            Color32::from_rgb(255, 214, 74)
-                                        } else {
-                                            Color32::from_rgb(184, 198, 224)
-                                        };
-                                        if menu_row_button(ui, row_w, &txt, col) {
-                                            actions.push(GuiAction::SwitchPartner(mon.id));
-                                            close_menu = true;
-                                        }
+                                    if menu_row_button(ui, row_w, "♥ Pet Partner", Color32::from_rgb(255, 134, 174)) {
+                                        actions.push(GuiAction::PetPartner);
+                                        close_menu = true;
                                     }
-                                }
 
-                                // Expandable: PokeMart Quick-Buy
-                                let qb_open = menu_state.submenu == ContextSubmenu::QuickBuy;
-                                let qb_lbl = if qb_open { "v PokeMart Quick-Buy" } else { "> PokeMart Quick-Buy" };
-                                if menu_row_button(ui, row_w, qb_lbl, Color32::from_rgb(220, 230, 248)) {
-                                    menu_state.submenu = if qb_open {
-                                        ContextSubmenu::None
-                                    } else {
-                                        ContextSubmenu::QuickBuy
-                                    };
-                                }
-                                if qb_open {
-                                    for &key in QUICK_BUY_KEYS {
-                                        if let Some(item) = find_shop_item(key) {
-                                            let lbl = format!(
-                                                "   {} — {}",
-                                                item.name,
-                                                format_price(item.price)
-                                            );
-                                            if menu_row_button(
-                                                ui,
-                                                row_w,
-                                                &lbl,
-                                                Color32::from_rgb(184, 198, 224),
-                                            ) {
-                                                actions.push(GuiAction::BuyItem {
-                                                    key: item.key.to_string(),
-                                                    qty: 1,
-                                                });
+                                    if !ready_evos.is_empty() {
+                                        ui.separator();
+                                        for evo in ready_evos.iter().take(4) {
+                                            let to_name = rctx
+                                                .pokedex
+                                                .get(evo.to_species_id)
+                                                .map(|s| s.name.as_str())
+                                                .unwrap_or("?");
+                                            let lbl = match &evo.consumed_item {
+                                                Some(k) => {
+                                                    format!("★ Evolve -> {to_name} ({})", pretty_item_key(k))
+                                                }
+                                                None => format!("★ Evolve -> {to_name}"),
+                                            };
+                                            if menu_row_button(ui, row_w, &lbl, Color32::from_rgb(255, 214, 74)) {
+                                                actions.push(GuiAction::StartEvolution(evo.clone()));
                                                 close_menu = true;
                                             }
                                         }
                                     }
-                                    if menu_row_button(ui, row_w, "   Open Full PokeMart...", Color32::from_rgb(92, 222, 242)) {
-                                        actions.push(GuiAction::OpenHub(HubTab::Mart));
+
+                                    ui.separator();
+
+                                    // Expandable: Switch Partner
+                                    let sw_open = menu_state.submenu == ContextSubmenu::SwitchPartner;
+                                    let sw_lbl = if sw_open { "v Switch Partner" } else { "> Switch Partner" };
+                                    if menu_row_button(ui, row_w, sw_lbl, Color32::from_rgb(220, 230, 248)) {
+                                        menu_state.submenu = if sw_open {
+                                            ContextSubmenu::None
+                                        } else {
+                                            ContextSubmenu::SwitchPartner
+                                        };
+                                    }
+                                    if sw_open {
+                                        let active_id = partner.map(|p| p.id);
+                                        for mon in rctx.snapshot.box_pokemon.iter().take(24) {
+                                            let sp = rctx
+                                                .pokedex
+                                                .get(mon.species_id)
+                                                .map(|s| s.name.as_str())
+                                                .unwrap_or("Pokemon");
+                                            let is_act = Some(mon.id) == active_id;
+                                            let tag = if is_act { " (Active)" } else { "" };
+                                            let sh = if mon.is_shiny { " ★" } else { "" };
+                                            let txt = format!(
+                                                "   {}{} Lv.{}{tag}",
+                                                mon.display_name(sp),
+                                                sh,
+                                                mon.level
+                                            );
+                                            let col = if is_act {
+                                                Color32::from_rgb(255, 214, 74)
+                                            } else {
+                                                Color32::from_rgb(184, 198, 224)
+                                            };
+                                            if menu_row_button(ui, row_w, &txt, col) {
+                                                actions.push(GuiAction::SwitchPartner(mon.id));
+                                                close_menu = true;
+                                            }
+                                        }
+                                    }
+
+                                    // Expandable: PokeMart Quick-Buy
+                                    let qb_open = menu_state.submenu == ContextSubmenu::QuickBuy;
+                                    let qb_lbl = if qb_open { "v PokeMart Quick-Buy" } else { "> PokeMart Quick-Buy" };
+                                    if menu_row_button(ui, row_w, qb_lbl, Color32::from_rgb(220, 230, 248)) {
+                                        menu_state.submenu = if qb_open {
+                                            ContextSubmenu::None
+                                        } else {
+                                            ContextSubmenu::QuickBuy
+                                        };
+                                    }
+                                    if qb_open {
+                                        for &key in QUICK_BUY_KEYS {
+                                            if let Some(item) = find_shop_item(key) {
+                                                let lbl = format!(
+                                                    "   {} — {}",
+                                                    item.name,
+                                                    format_price(item.price)
+                                                );
+                                                if menu_row_button(
+                                                    ui,
+                                                    row_w,
+                                                    &lbl,
+                                                    Color32::from_rgb(184, 198, 224),
+                                                ) {
+                                                    actions.push(GuiAction::BuyItem {
+                                                        key: item.key.to_string(),
+                                                        qty: 1,
+                                                    });
+                                                    close_menu = true;
+                                                }
+                                            }
+                                        }
+                                        if menu_row_button(ui, row_w, "   Open Full PokeMart...", Color32::from_rgb(92, 222, 242)) {
+                                            actions.push(GuiAction::OpenHub(HubTab::Mart));
+                                            close_menu = true;
+                                        }
+                                    }
+
+                                    // Expandable: Pet Size
+                                    let sz_open = menu_state.submenu == ContextSubmenu::PetSize;
+                                    let cur_preset = PetSizePreset::from_key(&rctx.config.hud.pet_size);
+                                    let sz_lbl = format!(
+                                        "{} Pet Size ({})",
+                                        if sz_open { "v" } else { ">" },
+                                        cur_preset.menu_label()
+                                    );
+                                    if menu_row_button(ui, row_w, &sz_lbl, Color32::from_rgb(220, 230, 248)) {
+                                        menu_state.submenu = if sz_open {
+                                            ContextSubmenu::None
+                                        } else {
+                                            ContextSubmenu::PetSize
+                                        };
+                                    }
+                                    if sz_open {
+                                        for (k, lbl) in [
+                                            ("small", "Small"),
+                                            ("medium", "Medium"),
+                                            ("large", "Large"),
+                                            ("xlarge", "Extra Large"),
+                                        ] {
+                                            let active = cur_preset.key() == k;
+                                            let txt = format!("   {lbl}{}", if active { "  (Current)" } else { "" });
+                                            let col = if active {
+                                                Color32::from_rgb(255, 214, 74)
+                                            } else {
+                                                Color32::from_rgb(184, 198, 224)
+                                            };
+                                            if menu_row_button(ui, row_w, &txt, col) {
+                                                actions.push(GuiAction::SetPetSize(k.to_string()));
+                                                close_menu = true;
+                                            }
+                                        }
+                                    }
+
+                                    // Expandable: EXP Pacing
+                                    let pc_open = menu_state.submenu == ContextSubmenu::Pacing;
+                                    let pc_lbl = format!(
+                                        "{} EXP Pacing ({})",
+                                        if pc_open { "v" } else { ">" },
+                                        rctx.config.gameplay.pacing.label()
+                                    );
+                                    if menu_row_button(ui, row_w, &pc_lbl, Color32::from_rgb(220, 230, 248)) {
+                                        menu_state.submenu = if pc_open {
+                                            ContextSubmenu::None
+                                        } else {
+                                            ContextSubmenu::Pacing
+                                        };
+                                    }
+                                    if pc_open {
+                                        for (p, lbl) in [
+                                            (PacingPreset::Fast, "Fast (3.0x)"),
+                                            (PacingPreset::Normal, "Normal (1.0x)"),
+                                            (PacingPreset::Slow, "Slow (0.45x)"),
+                                        ] {
+                                            let active = rctx.config.gameplay.pacing == p;
+                                            let txt = format!("   {lbl}{}", if active { "  (Current)" } else { "" });
+                                            let col = if active {
+                                                Color32::from_rgb(255, 214, 74)
+                                            } else {
+                                                Color32::from_rgb(184, 198, 224)
+                                            };
+                                            if menu_row_button(ui, row_w, &txt, col) {
+                                                actions.push(GuiAction::SetPacing(p));
+                                                close_menu = true;
+                                            }
+                                        }
+                                    }
+
+                                    // Clean native checkboxes (no missing Unicode checkmark glyphs!)
+                                    ui.add_space(2.0);
+                                    let mut speech = rctx.config.hud.pet_speech;
+                                    if ui.checkbox(&mut speech, "Pet Speech").changed() {
+                                        actions.push(GuiAction::TogglePetSpeech);
+                                    }
+                                    let mut task_speech = rctx.config.hud.task_aware_speech;
+                                    if ui.checkbox(&mut task_speech, "Task-Aware Speech").changed() {
+                                        actions.push(GuiAction::ToggleTaskAwareSpeech);
+                                    }
+                                    let mut roam = rctx.config.hud.gentle_roam;
+                                    if ui.checkbox(&mut roam, "Gentle Roam").changed() {
+                                        actions.push(GuiAction::ToggleGentleRoam);
+                                    }
+                                    let mut chimes = rctx.config.audio.enabled;
+                                    if ui.checkbox(&mut chimes, "8-bit Chimes").changed() {
+                                        actions.push(GuiAction::ToggleAudio);
+                                    }
+
+                                    ui.separator();
+                                    if menu_row_button(ui, row_w, "App Connections...", Color32::from_rgb(92, 222, 242)) {
+                                        actions.push(GuiAction::OpenHub(HubTab::Connections));
                                         close_menu = true;
                                     }
-                                }
-
-                                // Expandable: Pet Size
-                                let sz_open = menu_state.submenu == ContextSubmenu::PetSize;
-                                let sz_lbl = format!(
-                                    "{} Pet Size ({})",
-                                    if sz_open { "v" } else { ">" },
-                                    rctx.config.hud.pet_size
-                                );
-                                if menu_row_button(ui, row_w, &sz_lbl, Color32::from_rgb(220, 230, 248)) {
-                                    menu_state.submenu = if sz_open {
-                                        ContextSubmenu::None
-                                    } else {
-                                        ContextSubmenu::PetSize
-                                    };
-                                }
-                                if sz_open {
-                                    for (k, lbl) in [("small", "Small"), ("medium", "Medium"), ("large", "Large")] {
-                                        let active = rctx.config.hud.pet_size == k;
-                                        let txt = format!("   {lbl}{}", if active { "  (Current)" } else { "" });
-                                        let col = if active {
-                                            Color32::from_rgb(255, 214, 74)
-                                        } else {
-                                            Color32::from_rgb(184, 198, 224)
-                                        };
-                                        if menu_row_button(ui, row_w, &txt, col) {
-                                            actions.push(GuiAction::SetPetSize(k.to_string()));
-                                            close_menu = true;
-                                        }
+                                    if menu_row_button(ui, row_w, "Reset Save & Pick Starter...", Color32::from_rgb(245, 114, 114)) {
+                                        actions.push(GuiAction::OpenResetModal);
+                                        close_menu = true;
                                     }
-                                }
-
-                                // Expandable: EXP Pacing
-                                let pc_open = menu_state.submenu == ContextSubmenu::Pacing;
-                                let pc_lbl = format!(
-                                    "{} EXP Pacing ({})",
-                                    if pc_open { "v" } else { ">" },
-                                    rctx.config.gameplay.pacing.label()
-                                );
-                                if menu_row_button(ui, row_w, &pc_lbl, Color32::from_rgb(220, 230, 248)) {
-                                    menu_state.submenu = if pc_open {
-                                        ContextSubmenu::None
-                                    } else {
-                                        ContextSubmenu::Pacing
-                                    };
-                                }
-                                if pc_open {
-                                    for (p, lbl) in [
-                                        (PacingPreset::Fast, "Fast (3.0x)"),
-                                        (PacingPreset::Normal, "Normal (1.0x)"),
-                                        (PacingPreset::Slow, "Slow (0.45x)"),
-                                    ] {
-                                        let active = rctx.config.gameplay.pacing == p;
-                                        let txt = format!("   {lbl}{}", if active { "  (Current)" } else { "" });
-                                        let col = if active {
-                                            Color32::from_rgb(255, 214, 74)
-                                        } else {
-                                            Color32::from_rgb(184, 198, 224)
-                                        };
-                                        if menu_row_button(ui, row_w, &txt, col) {
-                                            actions.push(GuiAction::SetPacing(p));
-                                            close_menu = true;
-                                        }
+                                    ui.separator();
+                                    if menu_row_button(ui, row_w, "Hide Floating Pet", Color32::from_rgb(190, 202, 226)) {
+                                        actions.push(GuiAction::HidePet);
+                                        close_menu = true;
                                     }
-                                }
-
-                                // Clean native checkboxes (no missing Unicode checkmark glyphs!)
-                                ui.add_space(2.0);
-                                let mut speech = rctx.config.hud.pet_speech;
-                                if ui.checkbox(&mut speech, "Pet Speech").changed() {
-                                    actions.push(GuiAction::TogglePetSpeech);
-                                }
-                                let mut task_speech = rctx.config.hud.task_aware_speech;
-                                if ui.checkbox(&mut task_speech, "Task-Aware Speech").changed() {
-                                    actions.push(GuiAction::ToggleTaskAwareSpeech);
-                                }
-                                let mut roam = rctx.config.hud.gentle_roam;
-                                if ui.checkbox(&mut roam, "Gentle Roam").changed() {
-                                    actions.push(GuiAction::ToggleGentleRoam);
-                                }
-                                let mut chimes = rctx.config.audio.enabled;
-                                if ui.checkbox(&mut chimes, "8-bit Chimes").changed() {
-                                    actions.push(GuiAction::ToggleAudio);
-                                }
-
-                                ui.separator();
-                                if menu_row_button(ui, row_w, "App Connections...", Color32::from_rgb(92, 222, 242)) {
-                                    actions.push(GuiAction::OpenHub(HubTab::Connections));
-                                    close_menu = true;
-                                }
-                                if menu_row_button(ui, row_w, "Reset Save & Pick Starter...", Color32::from_rgb(245, 114, 114)) {
-                                    actions.push(GuiAction::OpenResetModal);
-                                    close_menu = true;
-                                }
-                                ui.separator();
-                                if menu_row_button(ui, row_w, "Hide Floating Pet", Color32::from_rgb(190, 202, 226)) {
-                                    actions.push(GuiAction::HidePet);
-                                    close_menu = true;
-                                }
-                                if menu_row_button(ui, row_w, "Quit Poke Companion", Color32::from_rgb(235, 130, 130)) {
-                                    actions.push(GuiAction::Quit);
-                                    close_menu = true;
+                                    if menu_row_button(ui, row_w, "Quit Poke Companion", Color32::from_rgb(235, 130, 130)) {
+                                        actions.push(GuiAction::Quit);
+                                        close_menu = true;
+                                    }
+                                });
+                                if menu_state.submenu != layout_key.submenu {
+                                    root_ctx.request_repaint();
+                                } else {
+                                    let exact_h = (content_resp.response.rect.height()
+                                        + CONTEXT_MENU_VERTICAL_CHROME)
+                                        .ceil()
+                                        .clamp(120.0, CONTEXT_MENU_MAX_HEIGHT);
+                                    if menu_state.measured_height.is_none_or(|(k, h)| {
+                                        k != layout_key || (h - exact_h).abs() > 1.0
+                                    }) {
+                                        menu_state.measured_height = Some((layout_key, exact_h));
+                                        root_ctx.request_repaint();
+                                    }
                                 }
                             });
                     });
@@ -1153,6 +1275,7 @@ pub fn render_context_menu_viewport(
         menu_state.open = false;
         menu_state.last_applied_rect = None;
         menu_state.submenu = ContextSubmenu::None;
+        menu_state.measured_height = None;
     }
 
     actions
@@ -1833,5 +1956,29 @@ mod tests {
             wild_pill.top()
         );
         assert!(!hit.intersects(wild_pill));
+    }
+
+    #[test]
+    fn pet_window_size_for_sprite_enforces_pill_minimums_and_wraps_large_sprites() {
+        let tiny = pet_window_size_for_sprite(Vec2::new(44.0, 44.0));
+        assert_eq!(tiny, Vec2::new(124.0, 118.0));
+
+        let charizard = pet_window_size_for_sprite(Vec2::new(192.0, 184.0));
+        assert_eq!(charizard, Vec2::new(220.0, 248.0));
+
+        assert!(pet_window_size("xlarge").x > pet_window_size("large").x);
+    }
+
+    #[test]
+    fn context_menu_height_estimate_eliminates_bottom_gap_and_caps_scroll_height() {
+        let collapsed = estimate_context_menu_height(ContextSubmenu::None, 0, 6);
+        assert!(
+            (390.0..=410.0).contains(&collapsed),
+            "collapsed menu height ({collapsed}) should tightly match actual rows (~402px)"
+        );
+        let with_size = estimate_context_menu_height(ContextSubmenu::PetSize, 0, 6);
+        assert!((with_size - collapsed - 4.0 * 27.0).abs() < 1e-3);
+        let huge_box = estimate_context_menu_height(ContextSubmenu::SwitchPartner, 4, 24);
+        assert_eq!(huge_box, CONTEXT_MENU_MAX_HEIGHT);
     }
 }
