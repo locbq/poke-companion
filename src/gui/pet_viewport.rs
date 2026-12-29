@@ -23,7 +23,7 @@ use crate::pet::speech::SpeechTone;
 use crate::signals::CompanionMood;
 use crate::signals::connectors::app_display_name;
 use crate::signals::task_context::{ActiveTaskDisplay, TaskPhase};
-use crate::sprites::SpriteBank;
+use crate::sprites::{SpriteBank, SpriteFootprint};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2,
 };
@@ -69,6 +69,72 @@ fn speech_bubble_alpha(age: f32, lifetime: f32) -> f32 {
     } else {
         1.0
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundShadowLayout {
+    pub center: Pos2,
+    pub size: Vec2,
+    pub peak_alpha: u8,
+}
+
+/// Computes the grounded, bob-decoupled feathered elliptical shadow layout for a floating
+/// Pokémon sprite. The shadow stays anchored on the steady ground plane while subtly
+/// contracting and softening whenever the sprite lifts upward during idle bobbing or jumps.
+pub fn pet_ground_shadow_layout(
+    full: Rect,
+    steady_sprite_rect: Rect,
+    footprint: SpriteFootprint,
+    bob_y: f32,
+) -> GroundShadowLayout {
+    let draw_sz = steady_sprite_rect.size();
+    let base_w =
+        (draw_sz.x * footprint.width_ratio * 1.55).clamp(34.0, (draw_sz.x * 0.96).max(34.0));
+    let base_h = (base_w * 0.27).clamp(12.0, 38.0);
+
+    // Negative bob_y means the Pokémon lifted upward above the steady ground baseline.
+    let lift = (-bob_y / 10.0).clamp(-0.22, 1.0);
+    let scale = (1.0 - lift * 0.16).clamp(0.76, 1.04);
+    let opacity_mult = (1.0 - lift * 0.30).clamp(0.60, 1.06);
+
+    let shadow_w = base_w * scale;
+    let shadow_h = base_h * scale;
+    let peak_alpha = (132.0 * opacity_mult).round().clamp(64.0, 148.0) as u8;
+
+    let ground_y = steady_sprite_rect.top() + draw_sz.y * footprint.bottom_ratio;
+    let raw_cy = ground_y - base_h * 0.14;
+    let min_cy = steady_sprite_rect.top() + draw_sz.y * 0.55;
+    let max_cy = (full.bottom() - 2.0 - shadow_h * 0.5).max(min_cy);
+    let shadow_cy = raw_cy.clamp(min_cy, max_cy);
+
+    let raw_cx = steady_sprite_rect.left() + draw_sz.x * footprint.center_x;
+    let half_w = shadow_w * 0.5;
+    let min_cx = full.left() + 2.0 + half_w;
+    let max_cx = (full.right() - 2.0 - half_w).max(min_cx);
+    let shadow_cx = raw_cx.clamp(min_cx, max_cx);
+
+    GroundShadowLayout {
+        center: Pos2::new(shadow_cx, shadow_cy),
+        size: Vec2::new(shadow_w, shadow_h),
+        peak_alpha,
+    }
+}
+
+fn draw_ground_shadow(
+    painter: &egui::Painter,
+    shadow_tex: &egui::TextureHandle,
+    layout: GroundShadowLayout,
+) {
+    let rect = Rect::from_center_size(layout.center, layout.size);
+    // Texture stores premultiplied black (0, 0, 0, a_tex); white-alpha tint scales alpha
+    // linearly without introducing any RGB shift.
+    let tint = Color32::from_white_alpha(layout.peak_alpha);
+    painter.image(
+        shadow_tex.id(),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        tint,
+    );
 }
 
 fn pet_sprite_hit_rect(sprite_rect: Rect, wild_pill_rect: Option<Rect>) -> Rect {
@@ -549,12 +615,17 @@ pub fn render_floating_pet(
 
             let Some(partner) = &rctx.snapshot.active_partner else {
                 let ball_tex = textures.get_ball(ctx, rctx.sprites, "poke_ball");
+                let shadow_tex = textures.get_ground_shadow(ctx);
                 let center = full.center();
                 let ball_rect = Rect::from_center_size(center, Vec2::new(56.0, 56.0));
-                painter.circle_filled(
-                    Pos2::new(center.x, center.y + 30.0),
-                    22.0,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 65),
+                draw_ground_shadow(
+                    &painter,
+                    &shadow_tex,
+                    GroundShadowLayout {
+                        center: Pos2::new(center.x, ball_rect.bottom() - 2.5),
+                        size: Vec2::new(58.0, 16.0),
+                        peak_alpha: 132,
+                    },
                 );
                 painter.image(
                     ball_tex.id(),
@@ -684,26 +755,21 @@ pub fn render_floating_pet(
             } else {
                 full.center().x
             };
-            let sprite_center = Pos2::new(
+            let steady_sprite_center = Pos2::new(
                 sprite_cx,
-                full.bottom() - 26.0 - draw_sz.y * 0.5 + bob_y,
+                full.bottom() - 26.0 - draw_sz.y * 0.5,
             );
+            let steady_sprite_rect = Rect::from_center_size(steady_sprite_center, draw_sz);
+            let sprite_center = Pos2::new(sprite_cx, steady_sprite_center.y + bob_y);
             let sprite_rect = Rect::from_center_size(sprite_center, draw_sz);
             let visual_body_cx = sprite_rect.left() + draw_sz.x * metrics.visual_center_x;
             let resting_top_y = sprite_rect.top() + draw_sz.y * metrics.resting_top_ratio;
             let resting_bottom_y = sprite_rect.top() + draw_sz.y * metrics.resting_bottom_ratio;
 
-            let shadow_y = (resting_bottom_y + 2.0)
-                .clamp(sprite_rect.bottom() - 16.0, full.bottom() - 24.0);
-            let shadow_w = (draw_sz.x * 0.34).clamp(18.0, 64.0);
-            painter.rect_filled(
-                Rect::from_center_size(
-                    Pos2::new(visual_body_cx, shadow_y),
-                    Vec2::new(shadow_w * 2.0, 9.0),
-                ),
-                CornerRadius::same(5),
-                Color32::from_rgba_unmultiplied(0, 0, 0, 72),
-            );
+            let shadow_tex = textures.get_ground_shadow(ctx);
+            let shadow_layout =
+                pet_ground_shadow_layout(full, steady_sprite_rect, metrics.footprint, bob_y);
+            draw_ground_shadow(&painter, &shadow_tex, shadow_layout);
 
             painter.image(
                 tex.id(),
@@ -2167,5 +2233,57 @@ mod tests {
         assert!((with_size - collapsed - 4.0 * 27.0).abs() < 1e-3);
         let huge_box = estimate_context_menu_height(ContextSubmenu::SwitchPartner, 4, 24);
         assert_eq!(huge_box, CONTEXT_MENU_MAX_HEIGHT);
+    }
+
+    #[test]
+    fn ground_shadow_stays_anchored_and_softens_during_jumps_without_clipping() {
+        let draw_sz = Vec2::new(158.0, 131.0);
+        let win_sz = pet_window_size_for_sprite(draw_sz);
+        let full = Rect::from_min_size(Pos2::ZERO, win_sz);
+        let steady_center = Pos2::new(full.center().x, full.bottom() - 26.0 - draw_sz.y * 0.5);
+        let steady_rect = Rect::from_center_size(steady_center, draw_sz);
+        let footprint = SpriteFootprint {
+            center_x: 0.52,
+            width_ratio: 0.55,
+            bottom_ratio: 0.95,
+        };
+
+        let at_rest = pet_ground_shadow_layout(full, steady_rect, footprint, 0.0);
+        let jumping = pet_ground_shadow_layout(full, steady_rect, footprint, -7.5);
+        let dipping = pet_ground_shadow_layout(full, steady_rect, footprint, 2.0);
+
+        // Ground baseline stays steady regardless of vertical bob/jump.
+        assert!((at_rest.center.y - jumping.center.y).abs() < 1e-4);
+        assert!((at_rest.center.y - dipping.center.y).abs() < 1e-4);
+
+        // Jumping upward contracts and softens the shadow; dipping subtly expands/deepens it.
+        assert!(jumping.size.x < at_rest.size.x);
+        assert!(jumping.size.y < at_rest.size.y);
+        assert!(jumping.peak_alpha < at_rest.peak_alpha);
+        assert!(dipping.size.x > at_rest.size.x);
+        assert!(dipping.peak_alpha > at_rest.peak_alpha);
+
+        // Perspective oval stays meaningfully taller than the old flat 9px bar, and never clips.
+        assert!(at_rest.size.y >= 20.0 && at_rest.size.x > at_rest.size.y * 3.0);
+        for layout in [at_rest, jumping, dipping] {
+            let rect = Rect::from_center_size(layout.center, layout.size);
+            assert!(rect.left() >= full.left() + 1.5);
+            assert!(rect.right() <= full.right() - 1.5);
+            assert!(rect.bottom() <= full.bottom() - 1.5);
+        }
+
+        // Tiny and extra-large sprites also stay unclipped inside their dynamic windows.
+        for sz in [Vec2::new(44.0, 44.0), Vec2::new(260.0, 240.0)] {
+            let w_full = Rect::from_min_size(Pos2::ZERO, pet_window_size_for_sprite(sz));
+            let s_rect = Rect::from_center_size(
+                Pos2::new(w_full.center().x, w_full.bottom() - 26.0 - sz.y * 0.5),
+                sz,
+            );
+            let lay = pet_ground_shadow_layout(w_full, s_rect, SpriteFootprint::default(), 0.0);
+            let rect = Rect::from_center_size(lay.center, lay.size);
+            assert!(rect.left() >= w_full.left() + 1.5);
+            assert!(rect.right() <= w_full.right() - 1.5);
+            assert!(rect.bottom() <= w_full.bottom() - 1.5);
+        }
     }
 }

@@ -1,7 +1,7 @@
 use crate::config::{AppPaths, SpriteStyle};
 use crate::data::species::PokemonType;
 use crate::pet;
-use crate::sprites::{SpriteAsset, SpriteBank};
+use crate::sprites::{SpriteAsset, SpriteBank, SpriteFootprint, footprint_from_columns};
 use anyhow::{Result, bail};
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use image::codecs::gif::GifDecoder;
@@ -84,6 +84,8 @@ pub struct SpriteVisualMetrics {
     pub resting_top_ratio: f32,
     /// Normalized bottom of the Pokémon's resting visible pixels (`0.0..=1.0`, relative to texture height).
     pub resting_bottom_ratio: f32,
+    /// Normalized lower-body footprint (center, width, feet baseline) for ground shadow placement.
+    pub footprint: SpriteFootprint,
     /// True when the rendered texture is a 3D Showdown animated sprite rather than 2D pixel art.
     pub is_3d_animated: bool,
 }
@@ -97,6 +99,7 @@ pub struct DecodedGif {
     pub visual_center_x: f32,
     pub resting_top_ratio: f32,
     pub resting_bottom_ratio: f32,
+    pub footprint: SpriteFootprint,
 }
 
 #[derive(Debug, Clone)]
@@ -961,6 +964,7 @@ pub struct AnimatedEntry<T> {
     pub visual_center_x: f32,
     pub resting_top_ratio: f32,
     pub resting_bottom_ratio: f32,
+    pub footprint: SpriteFootprint,
     pub last_used_tick: u64,
 }
 
@@ -1009,6 +1013,7 @@ struct PendingUpload<T> {
     visual_center_x: f32,
     resting_top_ratio: f32,
     resting_bottom_ratio: f32,
+    footprint: SpriteFootprint,
     remaining_frames: VecDeque<(Vec<u8>, u32)>,
     uploaded_frames: Vec<T>,
     delays_ms: Vec<u32>,
@@ -1136,6 +1141,7 @@ impl<T> AnimatedTextureCache<T> {
             visual_center_x: res.gif.visual_center_x,
             resting_top_ratio: res.gif.resting_top_ratio,
             resting_bottom_ratio: res.gif.resting_bottom_ratio,
+            footprint: res.gif.footprint,
             remaining_frames: VecDeque::from(res.gif.frames),
             uploaded_frames: Vec::with_capacity(frame_count),
             delays_ms: Vec::with_capacity(frame_count),
@@ -1198,6 +1204,7 @@ impl<T> AnimatedTextureCache<T> {
                         visual_center_x: pending.visual_center_x,
                         resting_top_ratio: pending.resting_top_ratio,
                         resting_bottom_ratio: pending.resting_bottom_ratio,
+                        footprint: pending.footprint,
                         last_used_tick: self.use_clock,
                     };
                     self.live_bytes += entry.rgba_bytes;
@@ -1355,6 +1362,7 @@ pub struct TextureBank {
     silhouette_cache: BoundedTextureCache<(u16, [u8; 4]), TextureHandle>,
     ball_cache: HashMap<String, TextureHandle>,
     type_badge_cache: HashMap<PokemonType, TextureHandle>,
+    ground_shadow: Option<TextureHandle>,
     anim_cache: AnimatedTextureCache<TextureHandle>,
     pool: Option<AnimatedGifPool>,
     sprite_style: SpriteStyle,
@@ -1371,6 +1379,7 @@ impl Default for TextureBank {
             silhouette_cache: BoundedTextureCache::new(DEFAULT_SILHOUETTE_CACHE_MAX_ENTRIES),
             ball_cache: HashMap::new(),
             type_badge_cache: HashMap::new(),
+            ground_shadow: None,
             anim_cache: AnimatedTextureCache::new(
                 DEFAULT_ANIM_GPU_BUDGET_BYTES,
                 DEFAULT_UPLOAD_FRAMES_PER_TICK,
@@ -1613,6 +1622,7 @@ impl TextureBank {
                 visual_center_x: anim.visual_center_x,
                 resting_top_ratio: anim.resting_top_ratio,
                 resting_bottom_ratio: anim.resting_bottom_ratio,
+                footprint: anim.footprint,
                 is_3d_animated: style == SpriteStyle::ThreeD
                     || anim.width > 96
                     || anim.height > 96,
@@ -1625,13 +1635,16 @@ impl TextureBank {
             pool.request(key);
         }
 
-        let visual_cx = sprites.get(species_id, shiny).visual_center_x();
+        let static_sprite = sprites.get(species_id, shiny);
+        let visual_cx = static_sprite.visual_center_x();
+        let footprint = static_sprite.footprint();
         (
             self.get_static(ctx, sprites, species_id, shiny),
             SpriteVisualMetrics {
                 visual_center_x: visual_cx,
                 resting_top_ratio: 0.0,
                 resting_bottom_ratio: 1.0,
+                footprint,
                 is_3d_animated: false,
             },
         )
@@ -1737,6 +1750,28 @@ impl TextureBank {
         );
         self.type_badge_cache.insert(ty, handle.clone());
         Some(handle)
+    }
+
+    /// Returns the cached smooth bilinear two-layer radial ground shadow texture
+    /// (`[0, 0, 0, alpha]` with a 1px zero-alpha border and clamp-to-edge wrapping).
+    pub fn get_ground_shadow(&mut self, ctx: &egui::Context) -> TextureHandle {
+        if let Some(tex) = &self.ground_shadow {
+            return tex.clone();
+        }
+        let rgba = build_ground_shadow_rgba(GROUND_SHADOW_TEX_W, GROUND_SHADOW_TEX_H);
+        let img = ColorImage::from_rgba_unmultiplied(
+            [GROUND_SHADOW_TEX_W, GROUND_SHADOW_TEX_H],
+            &rgba,
+        );
+        let opts = TextureOptions {
+            magnification: egui::TextureFilter::Linear,
+            minification: egui::TextureFilter::Linear,
+            wrap_mode: egui::TextureWrapMode::ClampToEdge,
+            mipmap_mode: Some(egui::TextureFilter::Linear),
+        };
+        let handle = ctx.load_texture("poke_ground_shadow", img, opts);
+        self.ground_shadow = Some(handle.clone());
+        handle
     }
 }
 
@@ -2042,6 +2077,14 @@ pub fn decode_trimmed_gif_frames_capped(
     let visual_center_x = rgba_visual_center_x(crop_w, crop_h, &out);
     let (resting_top_ratio, resting_bottom_ratio) =
         rgba_resting_vertical_bounds(crop_w, crop_h, &out);
+    let footprint = rgba_footprint(
+        crop_w,
+        crop_h,
+        &out,
+        visual_center_x,
+        resting_top_ratio,
+        resting_bottom_ratio,
+    );
     Ok(DecodedGif {
         width: crop_w,
         height: crop_h,
@@ -2050,6 +2093,7 @@ pub fn decode_trimmed_gif_frames_capped(
         visual_center_x,
         resting_top_ratio,
         resting_bottom_ratio,
+        footprint,
     })
 }
 
@@ -2196,6 +2240,14 @@ pub fn decode_trimmed_gif_frames_adaptive(
         let visual_center_x = rgba_visual_center_x(crop_w, crop_h, &out);
         let (resting_top_ratio, resting_bottom_ratio) =
             rgba_resting_vertical_bounds(crop_w, crop_h, &out);
+        let footprint = rgba_footprint(
+            crop_w,
+            crop_h,
+            &out,
+            visual_center_x,
+            resting_top_ratio,
+            resting_bottom_ratio,
+        );
         return Ok(DecodedGif {
             width: crop_w,
             height: crop_h,
@@ -2204,6 +2256,7 @@ pub fn decode_trimmed_gif_frames_adaptive(
             visual_center_x,
             resting_top_ratio,
             resting_bottom_ratio,
+            footprint,
         });
     }
 
@@ -2266,6 +2319,14 @@ pub fn decode_trimmed_gif_frames_adaptive(
     let visual_center_x = rgba_visual_center_x(crop_w, crop_h, &out);
     let (resting_top_ratio, resting_bottom_ratio) =
         rgba_resting_vertical_bounds(crop_w, crop_h, &out);
+    let footprint = rgba_footprint(
+        crop_w,
+        crop_h,
+        &out,
+        visual_center_x,
+        resting_top_ratio,
+        resting_bottom_ratio,
+    );
     Ok(DecodedGif {
         width: crop_w,
         height: crop_h,
@@ -2274,6 +2335,7 @@ pub fn decode_trimmed_gif_frames_adaptive(
         visual_center_x,
         resting_top_ratio,
         resting_bottom_ratio,
+        footprint,
     })
 }
 
@@ -2374,6 +2436,158 @@ pub fn rgba_visual_center_x(width: u32, height: u32, frames: &[(Vec<u8>, u32)]) 
     }
 }
 
+/// Computes normalized lower-body footprint metrics (`center_x`, `width_ratio`, `bottom_ratio`)
+/// across sampled RGBA GIF frames so ground shadows hug the Pokémon's resting feet instead of
+/// stretching across wide wings or drooping tails.
+pub fn rgba_footprint(
+    width: u32,
+    height: u32,
+    frames: &[(Vec<u8>, u32)],
+    visual_center_x: f32,
+    resting_top_ratio: f32,
+    resting_bottom_ratio: f32,
+) -> SpriteFootprint {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || frames.is_empty() {
+        return SpriteFootprint {
+            center_x: visual_center_x.clamp(0.20, 0.80),
+            width_ratio: 0.52,
+            bottom_ratio: resting_bottom_ratio.clamp(0.15, 1.0),
+        };
+    }
+
+    let rest_top = (resting_top_ratio * h as f32)
+        .floor()
+        .clamp(0.0, (h - 1) as f32) as usize;
+    let rest_bot = (resting_bottom_ratio * h as f32)
+        .ceil()
+        .clamp((rest_top + 1) as f32, h as f32) as usize;
+    let span_h = rest_bot.saturating_sub(rest_top).max(1);
+    let band_start =
+        (rest_top + ((span_h as f32) * 0.65).floor() as usize).min(rest_bot.saturating_sub(1));
+
+    let sample_step = (frames.len() / 16).max(1);
+    let mut lower_cols = vec![0.0_f64; w];
+    let mut full_cols = vec![0.0_f64; w];
+    let mut sampled = 0usize;
+    let row_bytes = w * 4;
+
+    for (rgba, _) in frames.iter().step_by(sample_step) {
+        if rgba.len() < row_bytes * h {
+            continue;
+        }
+        sampled += 1;
+        for y in rest_top..rest_bot {
+            let row_off = y * row_bytes;
+            let in_lower = y >= band_start;
+            for x in 0..w {
+                if rgba[row_off + x * 4 + 3] > 16 {
+                    full_cols[x] += 1.0;
+                    if in_lower {
+                        lower_cols[x] += 1.0;
+                    }
+                }
+            }
+        }
+    }
+
+    if sampled == 0 {
+        return SpriteFootprint {
+            center_x: visual_center_x.clamp(0.20, 0.80),
+            width_ratio: 0.52,
+            bottom_ratio: resting_bottom_ratio.clamp(0.15, 1.0),
+        };
+    }
+
+    let inv_sampled = 1.0 / sampled as f64;
+    for c in &mut lower_cols {
+        *c *= inv_sampled;
+    }
+    for c in &mut full_cols {
+        *c *= inv_sampled;
+    }
+
+    let (center_x, width_ratio, fx0, fx1) =
+        footprint_from_columns(w, &lower_cols, &full_cols, visual_center_x);
+
+    let mut frame_bots = Vec::with_capacity(sampled);
+    let mut col_bots = Vec::with_capacity(fx1.saturating_sub(fx0));
+    for (rgba, _) in frames.iter().step_by(sample_step) {
+        if rgba.len() < row_bytes * h {
+            continue;
+        }
+        col_bots.clear();
+        for x in fx0..fx1 {
+            if let Some(y) = (rest_top..h)
+                .rev()
+                .find(|&y| rgba[y * row_bytes + x * 4 + 3] > 16)
+            {
+                col_bots.push(y + 1);
+            }
+        }
+        if !col_bots.is_empty() {
+            col_bots.sort_unstable();
+            let idx = (col_bots.len() - 1) * 85 / 100;
+            frame_bots.push(col_bots[idx]);
+        }
+    }
+
+    let rest_bot_clamped = resting_bottom_ratio.clamp(0.15, 1.0);
+    let bottom_ratio = if frame_bots.is_empty() {
+        rest_bot_clamped
+    } else {
+        frame_bots.sort_unstable();
+        let median_bot = frame_bots[frame_bots.len() / 2] as f32 / h as f32;
+        let min_bot =
+            (rest_bot_clamped - 0.12).max((resting_top_ratio + 0.15).min(rest_bot_clamped));
+        median_bot.clamp(min_bot, rest_bot_clamped)
+    };
+
+    SpriteFootprint {
+        center_x,
+        width_ratio,
+        bottom_ratio,
+    }
+}
+
+pub const GROUND_SHADOW_TEX_W: usize = 128;
+pub const GROUND_SHADOW_TEX_H: usize = 64;
+
+/// Builds a smooth two-layer radial elliptical ground shadow RGBA texture (`[0, 0, 0, alpha]`)
+/// with a slightly darker contact core right under the feet blending seamlessly into a wide
+/// soft penumbra that reaches exact zero alpha inside a 1px transparent border.
+pub fn build_ground_shadow_rgba(width: usize, height: usize) -> Vec<u8> {
+    let mut rgba = vec![0u8; width * height * 4];
+    if width < 4 || height < 4 {
+        return rgba;
+    }
+    let cx = (width as f32 - 1.0) * 0.5;
+    let cy = (height as f32 - 1.0) * 0.5;
+    let rx = ((width as f32 - 3.0) * 0.5).max(1.0);
+    let ry = ((height as f32 - 3.0) * 0.5).max(1.0);
+
+    for y in 0..height {
+        let v = (y as f32 - cy) / ry;
+        let v2 = v * v;
+        for x in 0..width {
+            let u = (x as f32 - cx) / rx;
+            let r2 = u * u + v2;
+            let alpha = if r2 >= 1.0 {
+                0u8
+            } else {
+                let win = (1.0 - r2) * (1.0 - r2);
+                let core = (-5.0 * r2).exp();
+                let penumbra = (-1.7 * r2).exp();
+                let f = win * (0.48 * core + 0.52 * penumbra);
+                (f * 255.0).round().clamp(0.0, 255.0) as u8
+            };
+            rgba[(y * width + x) * 4 + 3] = alpha;
+        }
+    }
+    rgba
+}
+
 /// Decodes a GIF byte buffer using the default safety limits and crops every frame to the shared
 /// union non-transparent bounding box.
 pub fn decode_trimmed_gif_frames(bytes: &[u8]) -> Result<DecodedGifFrames> {
@@ -2454,6 +2668,7 @@ mod tests {
             visual_center_x: 0.5,
             resting_top_ratio: 0.0,
             resting_bottom_ratio: 1.0,
+            footprint: SpriteFootprint::default(),
         }
     }
 
@@ -2534,6 +2749,14 @@ mod tests {
         let visual_center_x = rgba_visual_center_x(crop_w, crop_h, &out);
         let (resting_top_ratio, resting_bottom_ratio) =
             rgba_resting_vertical_bounds(crop_w, crop_h, &out);
+        let footprint = rgba_footprint(
+            crop_w,
+            crop_h,
+            &out,
+            visual_center_x,
+            resting_top_ratio,
+            resting_bottom_ratio,
+        );
         DecodedGif {
             width: crop_w,
             height: crop_h,
@@ -2542,6 +2765,7 @@ mod tests {
             visual_center_x,
             resting_top_ratio,
             resting_bottom_ratio,
+            footprint,
         }
     }
 
@@ -2680,6 +2904,7 @@ mod tests {
                 visual_center_x: 0.5,
                 resting_top_ratio: 0.0,
                 resting_bottom_ratio: 1.0,
+                footprint: SpriteFootprint::default(),
                 last_used_tick: 1,
             },
         );
@@ -3216,5 +3441,79 @@ mod tests {
         let (top, bot) = rgba_resting_vertical_bounds(w, h, &frames);
         assert!((top - 0.20).abs() < 1e-4, "expected 0.20, got {top}");
         assert!((bot - 0.95).abs() < 1e-4, "expected 0.95, got {bot}");
+    }
+
+    #[test]
+    fn ground_shadow_texture_is_smooth_black_radial_with_zero_border() {
+        let w = GROUND_SHADOW_TEX_W;
+        let h = GROUND_SHADOW_TEX_H;
+        let rgba = build_ground_shadow_rgba(w, h);
+        assert_eq!(rgba.len(), w * h * 4);
+
+        // RGB must be pure black everywhere so bilinear filtering never causes color fringing.
+        for px in rgba.chunks_exact(4) {
+            assert_eq!(&px[0..3], &[0, 0, 0]);
+        }
+
+        // All four outer 1px borders must be strictly zero alpha (no hard box/bleed edges).
+        let alpha_at = |x: usize, y: usize| rgba[(y * w + x) * 4 + 3];
+        for x in 0..w {
+            assert_eq!(alpha_at(x, 0), 0);
+            assert_eq!(alpha_at(x, h - 1), 0);
+        }
+        for y in 0..h {
+            assert_eq!(alpha_at(0, y), 0);
+            assert_eq!(alpha_at(w - 1, y), 0);
+        }
+
+        // Center peaks at ~255 and decays monotonically outward to 0.
+        let center_a = alpha_at(w / 2, h / 2);
+        let mid_a = alpha_at(w / 2 + w / 5, h / 2);
+        let outer_a = alpha_at(w / 2 + w * 2 / 5, h / 2);
+        assert!(center_a >= 250, "expected peak near 255, got {center_a}");
+        assert!(center_a > mid_a && mid_a > outer_a && outer_a > 0);
+        assert_eq!(alpha_at(w - 1, h / 2), 0);
+    }
+
+    #[test]
+    fn rgba_footprint_focuses_on_torso_and_feet_ignoring_thin_tail_and_wingtip() {
+        // 100x80 sprite: thick body/legs in x=25..55, y=0..76; thin tail in x=60..98, y=74..80;
+        // thin wingtip in x=2..12, y=68..74.
+        let w = 100u32;
+        let h = 80u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        let mut paint = |x0: u32, x1: u32, y0: u32, y1: u32| {
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let idx = ((y * w + x) * 4) as usize;
+                    rgba[idx] = 240;
+                    rgba[idx + 3] = 255;
+                }
+            }
+        };
+        paint(25, 55, 0, 76); // main body & legs/feet ending at y=76 (ratio 0.95)
+        paint(60, 98, 74, 80); // thin drooping tail reaching y=80 (ratio 1.00)
+        paint(2, 12, 68, 74); // thin wingtip on far left
+
+        let frames = vec![(rgba, 80u32)];
+        let vcx = rgba_visual_center_x(w, h, &frames);
+        let (rtop, rbot) = rgba_resting_vertical_bounds(w, h, &frames);
+        let fp = rgba_footprint(w, h, &frames, vcx, rtop, rbot);
+
+        assert!(
+            (fp.center_x - 0.40).abs() < 0.05,
+            "footprint center should hug torso/feet (~0.40), got {}",
+            fp.center_x
+        );
+        assert!(
+            fp.width_ratio < 0.42,
+            "footprint width should ignore wingtip + long tail (<0.42), got {}",
+            fp.width_ratio
+        );
+        assert!(
+            (fp.bottom_ratio - 0.95).abs() < 0.03,
+            "footprint baseline should match feet (0.95) instead of drooping tail (1.0), got {}",
+            fp.bottom_ratio
+        );
     }
 }

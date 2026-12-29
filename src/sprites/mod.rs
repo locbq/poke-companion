@@ -8,6 +8,84 @@ use std::io::{Read, Write};
 use crate::data::packs;
 use crate::data::species::PokemonType;
 
+/// Normalized lower-body footprint metrics (`0.0..=1.0`) derived from opaque pixels in the
+/// bottom ~35% of the resting sprite weighted by full-column body mass, so wide wings and
+/// drooping tails do not over-stretch or misalign the ground shadow.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpriteFootprint {
+    /// Horizontal center of the lower-body/feet footprint (`0.20..=0.80`).
+    pub center_x: f32,
+    /// Horizontal span of the lower-body/feet footprint (`0.28..=0.84`).
+    pub width_ratio: f32,
+    /// Normalized bottom baseline of the feet inside the footprint (`0.0..=1.0`).
+    pub bottom_ratio: f32,
+}
+
+impl Default for SpriteFootprint {
+    fn default() -> Self {
+        Self {
+            center_x: 0.5,
+            width_ratio: 0.52,
+            bottom_ratio: 1.0,
+        }
+    }
+}
+
+/// Computes `(center_x, width_ratio, core_col_start, core_col_end)` from per-column lower-band
+/// and full-height opacity counts, weighting each column by `lower^2 * full` so legs/feet under
+/// main torso mass dominate over thin protruding tails or wingtips.
+pub fn footprint_from_columns(
+    width: usize,
+    lower_cols: &[f64],
+    full_cols: &[f64],
+    fallback_center_x: f32,
+) -> (f32, f32, usize, usize) {
+    if width == 0 || lower_cols.len() < width || full_cols.len() < width {
+        return (fallback_center_x.clamp(0.20, 0.80), 0.52, 0, width);
+    }
+    let mut weights = Vec::with_capacity(width);
+    let mut total_w = 0.0_f64;
+    let mut weighted_x = 0.0_f64;
+    for x in 0..width {
+        let lc = lower_cols[x].max(0.0);
+        let fc = full_cols[x].max(0.0);
+        let wt = lc * lc * fc;
+        weights.push(wt);
+        if wt > 0.0 {
+            weighted_x += (x as f64 + 0.5) * wt;
+            total_w += wt;
+        }
+    }
+    if total_w <= 0.0 {
+        return (fallback_center_x.clamp(0.20, 0.80), 0.52, 0, width);
+    }
+
+    let quantile = |q: f64| -> f64 {
+        let target = total_w * q;
+        let mut acc = 0.0_f64;
+        for (x, &wt) in weights.iter().enumerate() {
+            if wt > 0.0 && acc + wt >= target {
+                let frac = ((target - acc) / wt).clamp(0.0, 1.0);
+                return (x as f64 + frac) / width as f64;
+            }
+            acc += wt;
+        }
+        1.0
+    };
+
+    let center_x = ((weighted_x / total_w) / width as f64).clamp(0.20, 0.80) as f32;
+    let p06 = quantile(0.06);
+    let p94 = quantile(0.94);
+    let width_ratio = (p94 - p06).clamp(0.28, 0.84) as f32;
+    let fx0 = (quantile(0.10) * width as f64)
+        .floor()
+        .clamp(0.0, (width - 1) as f64) as usize;
+    let fx1 = (quantile(0.90) * width as f64)
+        .ceil()
+        .clamp((fx0 + 1) as f64, width as f64) as usize;
+    (center_x, width_ratio, fx0, fx1)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpriteAsset {
     pub width: u8,
@@ -59,6 +137,67 @@ impl SpriteAsset {
             0.5
         } else {
             ((weighted_x / total_weight) / w as f64).clamp(0.25, 0.75) as f32
+        }
+    }
+
+    /// Computes normalized lower-body footprint metrics (`center_x`, `width_ratio`, `bottom_ratio`)
+    /// so ground shadows hug the Pokémon's feet instead of stretching across wide wings or tails.
+    pub fn footprint(&self) -> SpriteFootprint {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 {
+            return SpriteFootprint::default();
+        }
+        let Some(y0) = (0..h).find(|&y| (0..w).any(|x| self.pixels[y * w + x] != 0)) else {
+            return SpriteFootprint::default();
+        };
+        let y1 = (y0..h)
+            .rev()
+            .find(|&y| (0..w).any(|x| self.pixels[y * w + x] != 0))
+            .map(|y| y + 1)
+            .unwrap_or(h);
+        let span_h = y1.saturating_sub(y0).max(1);
+        let band_start = (y0 + ((span_h as f32) * 0.65).floor() as usize).min(y1.saturating_sub(1));
+
+        let mut lower_cols = vec![0.0_f64; w];
+        let mut full_cols = vec![0.0_f64; w];
+        for y in y0..y1 {
+            let row_off = y * w;
+            let in_lower = y >= band_start;
+            for x in 0..w {
+                if self.pixels[row_off + x] != 0 {
+                    full_cols[x] += 1.0;
+                    if in_lower {
+                        lower_cols[x] += 1.0;
+                    }
+                }
+            }
+        }
+
+        let (center_x, width_ratio, fx0, fx1) =
+            footprint_from_columns(w, &lower_cols, &full_cols, self.visual_center_x());
+
+        let mut col_bots = Vec::with_capacity(fx1.saturating_sub(fx0));
+        for x in fx0..fx1 {
+            if let Some(y) = (y0..y1).rev().find(|&y| self.pixels[y * w + x] != 0) {
+                col_bots.push(y + 1);
+            }
+        }
+        let rest_bot_ratio = (y1 as f32 / h as f32).clamp(0.15, 1.0);
+        let bottom_ratio = if col_bots.is_empty() {
+            rest_bot_ratio
+        } else {
+            col_bots.sort_unstable();
+            let idx = (col_bots.len() - 1) * 85 / 100;
+            let raw = col_bots[idx] as f32 / h as f32;
+            let min_bot = (rest_bot_ratio - 0.12).max(0.15);
+            raw.clamp(min_bot, rest_bot_ratio)
+        };
+
+        SpriteFootprint {
+            center_x,
+            width_ratio,
+            bottom_ratio,
         }
     }
 
@@ -451,4 +590,58 @@ pub fn build_pokeball_sprite(top_rgb: (u8, u8, u8)) -> SpriteAsset {
         "....OOOOOO....",
     ];
     build_ball_from_pattern(PATTERN, top_rgb, top_rgb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_sprite_footprint_hugs_feet_and_ignores_thin_protruding_tail() {
+        let w = 40u8;
+        let h = 32u8;
+        let mut raw = vec![None; (w as usize) * (h as usize)];
+        let body = Some((240, 140, 60));
+        // Thick torso + legs at x=10..22, y=0..30
+        for y in 0..30usize {
+            for x in 10..22usize {
+                raw[y * (w as usize) + x] = body;
+            }
+        }
+        // Thin drooping tail sticking far right at x=24..40, y=29..32
+        for y in 29..32usize {
+            for x in 24..40usize {
+                raw[y * (w as usize) + x] = body;
+            }
+        }
+        let sprite = SpriteAsset::from_optional_rgb(w, h, &raw);
+        let fp = sprite.footprint();
+        assert!(
+            (fp.center_x - 0.40).abs() < 0.05,
+            "expected footprint center near 0.40, got {}",
+            fp.center_x
+        );
+        assert!(
+            fp.width_ratio < 0.42,
+            "expected compact footprint width (<0.42), got {}",
+            fp.width_ratio
+        );
+        assert!(
+            (fp.bottom_ratio - (30.0 / 32.0)).abs() < 0.04,
+            "expected feet bottom near {}, got {}",
+            30.0 / 32.0,
+            fp.bottom_ratio
+        );
+    }
+
+    #[test]
+    fn bundled_gen1_sprites_produce_sane_footprints() {
+        let bank = SpriteBank::load(&[1]).unwrap();
+        for id in [1u16, 6, 25, 143] {
+            let fp = bank.get(id, false).footprint();
+            assert!((0.20..=0.80).contains(&fp.center_x), "id={id} center={}", fp.center_x);
+            assert!((0.28..=0.84).contains(&fp.width_ratio), "id={id} width={}", fp.width_ratio);
+            assert!((0.80..=1.0).contains(&fp.bottom_ratio), "id={id} bottom={}", fp.bottom_ratio);
+        }
+    }
 }

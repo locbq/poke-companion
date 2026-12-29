@@ -3981,6 +3981,7 @@ fn issue_6_event_driven_repaint_schedule_hidden_static_animated_and_deadlines() 
         visual_center_x: 0.5,
         resting_top_ratio: 0.0,
         resting_bottom_ratio: 1.0,
+        footprint: crate::sprites::SpriteFootprint::default(),
         last_used_tick: 1,
     };
 
