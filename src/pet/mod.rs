@@ -1511,9 +1511,44 @@ impl Drop for SessionLease {
     }
 }
 
-/// Returns the on-disk directory where validated Gen 5 animated pixel-art GIFs are cached.
+/// Returns the on-disk directory where validated 2D animated pixel-art GIFs are cached.
 pub fn animated_gif_cache_dir(paths: &AppPaths) -> PathBuf {
     paths.data_dir.join("sprites").join("animated")
+}
+
+/// Returns the style-specific on-disk cache directory for animated Pokémon GIFs so 3D and 2D
+/// caches never collide and switching styles in Settings is instant without re-downloading.
+pub fn animated_gif_cache_dir_for_style(
+    paths: &AppPaths,
+    style: crate::config::SpriteStyle,
+) -> PathBuf {
+    match style {
+        crate::config::SpriteStyle::ThreeD => {
+            paths.data_dir.join("sprites").join("animated_3d")
+        }
+        crate::config::SpriteStyle::TwoD => animated_gif_cache_dir(paths),
+    }
+}
+
+/// Removes all cached animated GIF files across both 3D and 2D cache directories, returning the
+/// number of files deleted. Never follows symlinks and safely ignores missing directories.
+pub fn clear_animated_gif_caches(paths: &AppPaths) -> usize {
+    let mut removed = 0usize;
+    for dir in [
+        animated_gif_cache_dir_for_style(paths, crate::config::SpriteStyle::ThreeD),
+        animated_gif_cache_dir_for_style(paths, crate::config::SpriteStyle::TwoD),
+    ] {
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|ft| ft.is_file())
+                    && fs::remove_file(entry.path()).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+    }
+    removed
 }
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);

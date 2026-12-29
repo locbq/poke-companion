@@ -614,12 +614,21 @@ fn reset_save_game_only_and_full_factory() {
     let dex = Pokedex::load(&[1]).unwrap();
     let mut cfg = AppConfig::default();
     cfg.hud.pet_size = "large".to_string();
+    cfg.hud.sprite_style = crate::config::SpriteStyle::TwoD;
     cfg.gameplay.pacing = PacingPreset::Fast;
     cfg.connections.chatgpt_desktop = false;
     cfg.save(&paths).unwrap();
 
-    // Seed a fake cached Gen 2 pack file to verify preservation vs factory wipe
+    // Seed a fake cached Gen 2 pack file and 3D/2D GIF cache files to verify preservation vs factory wipe
     std::fs::write(paths.packs_dir.join("gen2_pokedex.json"), "[]").unwrap();
+    let dir_3d =
+        crate::pet::animated_gif_cache_dir_for_style(&paths, crate::config::SpriteStyle::ThreeD);
+    let dir_2d =
+        crate::pet::animated_gif_cache_dir_for_style(&paths, crate::config::SpriteStyle::TwoD);
+    std::fs::create_dir_all(&dir_3d).unwrap();
+    std::fs::create_dir_all(&dir_2d).unwrap();
+    std::fs::write(dir_3d.join("25_0.gif"), b"GIF89a").unwrap();
+    std::fs::write(dir_2d.join("25_0.gif"), b"GIF89a").unwrap();
 
     let mut store = Store::open(&paths.db_file, "Red").unwrap();
     GameEngine::choose_starter(&mut store, &dex, 4, Some("Blaze".into()), 99999).unwrap();
@@ -646,11 +655,14 @@ fn reset_save_game_only_and_full_factory() {
     assert_eq!(after_soft.item_qty("great_ball"), 0);
     assert!(after_soft.recent_activity.is_empty());
 
-    // Settings, Connections & cached Gen 2 pack MUST be preserved
+    // Settings, Connections, cached Gen 2 pack & animated GIF caches MUST be preserved
     assert_eq!(cfg.hud.pet_size, "large");
+    assert_eq!(cfg.hud.sprite_style, crate::config::SpriteStyle::TwoD);
     assert_eq!(cfg.gameplay.pacing, PacingPreset::Fast);
     assert!(!cfg.connections.chatgpt_desktop);
     assert!(paths.packs_dir.join("gen2_pokedex.json").exists());
+    assert!(dir_3d.join("25_0.gif").exists());
+    assert!(dir_2d.join("25_0.gif").exists());
 
     // 2. Choose a new starter right after reset (grants fresh 10 Poke Balls + 5 Great Balls),
     // then test Full Factory Reset (`full_factory = true`)
@@ -663,9 +675,12 @@ fn reset_save_game_only_and_full_factory() {
     let after_hard = store.load_snapshot().unwrap();
     assert!(after_hard.active_partner.is_none());
     assert_eq!(cfg.hud.pet_size, "medium");
+    assert_eq!(cfg.hud.sprite_style, crate::config::SpriteStyle::ThreeD);
     assert_eq!(cfg.gameplay.pacing, PacingPreset::Normal);
     assert!(cfg.connections.chatgpt_desktop);
     assert!(!paths.packs_dir.join("gen2_pokedex.json").exists());
+    assert!(!dir_3d.join("25_0.gif").exists());
+    assert!(!dir_2d.join("25_0.gif").exists());
 }
 
 #[test]
@@ -3268,21 +3283,50 @@ fn cross_process_and_cross_source_dedup_counts_one_turn_once_and_preserves_disti
 #[cfg(feature = "desktop")]
 #[test]
 fn animated_gif_urls_cover_gen1_to_gen9_and_bounded_static_cache_evicts_lru() {
+    use crate::config::SpriteStyle;
     use crate::gui::textures::{BoundedTextureCache, GifPoolConfig, animated_gif_candidate_urls};
     use std::sync::Arc;
 
     let dex = Pokedex::load(&[1, 6, 9]).unwrap();
-    let mut cfg = GifPoolConfig::default_for_dir(std::path::PathBuf::from("/tmp/anim"));
-    cfg.species_slugs = Arc::new(dex.slug_map());
 
-    // Gen 1-5 (#25 Pikachu): PokeAPI Gen 5 official 2D animated GIFs
-    let pika_urls = animated_gif_candidate_urls(25, false, &cfg);
+    // 1. Default style = 3D Animated across ALL 9 generations (#0001-#1025)
+    let mut cfg_3d = GifPoolConfig::default_for_dir(std::path::PathBuf::from("/tmp/anim_3d"));
+    assert_eq!(cfg_3d.sprite_style, SpriteStyle::ThreeD);
+    cfg_3d.species_slugs = Arc::new(dex.slug_map());
+
+    let pika_3d = animated_gif_candidate_urls(25, false, &cfg_3d);
+    assert_eq!(
+        pika_3d[0],
+        "https://play.pokemonshowdown.com/sprites/ani/pikachu.gif"
+    );
+    assert!(pika_3d[1].ends_with("/other/showdown/25.gif"));
+
+    let pika_3d_shiny = animated_gif_candidate_urls(25, true, &cfg_3d);
+    assert_eq!(
+        pika_3d_shiny[0],
+        "https://play.pokemonshowdown.com/sprites/ani-shiny/pikachu.gif"
+    );
+    assert!(pika_3d_shiny[1].ends_with("/other/showdown/shiny/25.gif"));
+
+    let pecharunt_3d = animated_gif_candidate_urls(1025, true, &cfg_3d);
+    assert_eq!(
+        pecharunt_3d[0],
+        "https://play.pokemonshowdown.com/sprites/ani-shiny/pecharunt.gif"
+    );
+
+    // 2. Classic 2D Pixel style: Gen 1-5 PokeAPI 2D; Gen 6-9 Showdown gen5ani -> ani 3D fallback
+    let mut cfg_2d = GifPoolConfig::default_for_style(
+        std::path::PathBuf::from("/tmp/anim"),
+        SpriteStyle::TwoD,
+    );
+    cfg_2d.species_slugs = Arc::new(dex.slug_map());
+
+    let pika_urls = animated_gif_candidate_urls(25, false, &cfg_2d);
     assert!(pika_urls[0].contains("/generation-v/black-white/animated/25.gif"));
-    let pika_shiny = animated_gif_candidate_urls(25, true, &cfg);
+    let pika_shiny = animated_gif_candidate_urls(25, true, &cfg_2d);
     assert!(pika_shiny[0].contains("/generation-v/black-white/animated/shiny/25.gif"));
 
-    // Gen 6-9 (#658 Greninja, #906 Sprigatito): Showdown gen5ani 2D -> ani 3D fallback
-    let greninja = animated_gif_candidate_urls(658, false, &cfg);
+    let greninja = animated_gif_candidate_urls(658, false, &cfg_2d);
     assert_eq!(
         greninja,
         vec![
@@ -3290,7 +3334,7 @@ fn animated_gif_urls_cover_gen1_to_gen9_and_bounded_static_cache_evicts_lru() {
             "https://play.pokemonshowdown.com/sprites/ani/greninja.gif",
         ]
     );
-    let sprig_shiny = animated_gif_candidate_urls(906, true, &cfg);
+    let sprig_shiny = animated_gif_candidate_urls(906, true, &cfg_2d);
     assert_eq!(
         sprig_shiny,
         vec![
@@ -3510,9 +3554,11 @@ fn issue_6_animated_gif_pool_retry_corrupt_deletion_oversized_and_shutdown() {
     let mut pool = AnimatedGifPool::new(
         GifPoolConfig {
             animated_dir: anim_dir.clone(),
+            sprite_style: crate::config::SpriteStyle::TwoD,
             base_urls: vec![format!("http://{addr}")],
             showdown_2d_base_urls: vec![],
             showdown_3d_base_urls: vec![],
+            pokeapi_3d_base_urls: vec![],
             species_slugs: Arc::new(HashMap::new()),
             worker_count: 2,
             max_pending_requests: 16,
@@ -3522,6 +3568,7 @@ fn issue_6_animated_gif_pool_retry_corrupt_deletion_oversized_and_shutdown() {
             base_retry_cooldown: Duration::from_millis(50),
             max_retry_cooldown: Duration::from_millis(200),
             decode_limits: strict_limits,
+            adaptive_source_limits: None,
         },
         Some(Arc::new(move || {
             wake_c.fetch_add(1, Ordering::Relaxed);
@@ -3673,9 +3720,11 @@ fn issue_6_browse_150_animated_sprites_budget_pinning_and_frame_times() {
     let mut pool = AnimatedGifPool::new(
         GifPoolConfig {
             animated_dir: anim_dir,
+            sprite_style: crate::config::SpriteStyle::TwoD,
             base_urls: vec![],
             showdown_2d_base_urls: vec![],
             showdown_3d_base_urls: vec![],
+            pokeapi_3d_base_urls: vec![],
             species_slugs: std::sync::Arc::new(HashMap::new()),
             worker_count: 2,
             max_pending_requests: 32,
@@ -3685,6 +3734,7 @@ fn issue_6_browse_150_animated_sprites_budget_pinning_and_frame_times() {
             base_retry_cooldown: Duration::from_millis(50),
             max_retry_cooldown: Duration::from_millis(200),
             decode_limits: GifDecodeLimits::default(),
+            adaptive_source_limits: None,
         },
         None,
     );
@@ -3984,9 +4034,11 @@ fn multi_tick_gif_upload_completes_without_requeue_livelock() {
     let mut pool = AnimatedGifPool::new(
         GifPoolConfig {
             animated_dir: anim_dir,
+            sprite_style: crate::config::SpriteStyle::TwoD,
             base_urls: vec![],
             showdown_2d_base_urls: vec![],
             showdown_3d_base_urls: vec![],
+            pokeapi_3d_base_urls: vec![],
             species_slugs: std::sync::Arc::new(HashMap::new()),
             worker_count: 1,
             max_pending_requests: 8,
@@ -3996,6 +4048,7 @@ fn multi_tick_gif_upload_completes_without_requeue_livelock() {
             base_retry_cooldown: Duration::from_millis(50),
             max_retry_cooldown: Duration::from_millis(200),
             decode_limits: GifDecodeLimits::default(),
+            adaptive_source_limits: None,
         },
         None,
     );

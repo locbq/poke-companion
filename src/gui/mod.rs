@@ -6,7 +6,7 @@ pub mod textures;
 pub mod tray;
 
 use crate::audio::{SfxKind, play_sfx};
-use crate::config::{AppConfig, AppPaths, ConnectionsConfig, PacingPreset};
+use crate::config::{AppConfig, AppPaths, ConnectionsConfig, PacingPreset, SpriteStyle};
 use crate::data::Pokedex;
 use crate::data::packs::{ALL_GENERATIONS, gen_info, normalize_enabled_generations};
 use crate::data::species::PokemonType;
@@ -112,6 +112,8 @@ pub enum GuiAction {
         qty: u32,
     },
     SetPetSize(String),
+    SetSpriteStyle(SpriteStyle),
+    ClearGifCache,
     SetPacing(PacingPreset),
     ToggleAudio,
     SetAudioVolume {
@@ -549,6 +551,7 @@ impl PokeGuiApp {
 
         let mut textures = TextureBank::with_wakeup(wakeup);
         textures.set_species_slugs(pokedex.slug_map());
+        textures.set_sprite_style(config.hud.sprite_style);
 
         let now = Instant::now();
         let mut hub_focus = HubFocusState::default();
@@ -1274,6 +1277,28 @@ impl PokeGuiApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(pet_window_size(&sz)));
                 self.hub.status_banner = Some(format!("Floating pet size set to {sz}."));
             }
+            GuiAction::SetSpriteStyle(style) => {
+                if self.config.hud.sprite_style != style {
+                    self.config.hud.sprite_style = style;
+                    let _ = self.config.save(&self.paths);
+                    self.textures.set_sprite_style(style);
+                    ctx.request_repaint();
+                    self.hub.status_banner =
+                        Some(format!("Animated sprite style set to {}.", style.label()));
+                }
+            }
+            GuiAction::ClearGifCache => {
+                let removed = self.textures.clear_animated_cache(&self.paths);
+                ctx.request_repaint();
+                self.hub.status_banner = Some(if removed > 0 {
+                    format!(
+                        "Cleared {removed} cached animated GIF{}.",
+                        if removed == 1 { "" } else { "s" }
+                    )
+                } else {
+                    "Animated GIF cache is already empty.".to_string()
+                });
+            }
             GuiAction::SetPacing(pacing) => {
                 self.config.gameplay.pacing = pacing;
                 let _ = self.config.save(&self.paths);
@@ -1531,6 +1556,10 @@ impl PokeGuiApp {
                     Some("Enabled all 9 generations (#0001–#1025) offline!".to_string());
             }
             GuiAction::ResetSave { full_factory } => {
+                if full_factory {
+                    // Stop animated GIF workers before deleting disk cache files to eliminate write races.
+                    self.textures.reset_animated_pool_and_cache();
+                }
                 match GameEngine::reset_save(
                     &mut self.store,
                     &self.paths,
@@ -1543,6 +1572,7 @@ impl PokeGuiApp {
                         }
                         self.conn_wake.request_refresh();
                         if full_factory {
+                            self.textures.set_sprite_style(self.config.hud.sprite_style);
                             self.textures.on_pack_reset();
                             self.pokedex
                                 .set_enabled_generations(&self.config.gameplay.enabled_generations);

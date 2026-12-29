@@ -34,6 +34,31 @@ impl PacingPreset {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SpriteStyle {
+    #[default]
+    #[serde(rename = "3d")]
+    ThreeD,
+    #[serde(rename = "2d")]
+    TwoD,
+}
+
+impl SpriteStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ThreeD => "3D Animated",
+            Self::TwoD => "2D Pixel",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::ThreeD => "3d",
+            Self::TwoD => "2d",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HudLayoutMode {
     #[default]
@@ -84,6 +109,9 @@ pub struct HudConfig {
     /// Floating pet sprite size ("small", "medium", "large").
     #[serde(default = "default_pet_size")]
     pub pet_size: String,
+    /// Animated sprite style for pet, wild encounter card, previews & ceremonies ("3d" or "2d").
+    #[serde(default)]
+    pub sprite_style: SpriteStyle,
     /// Optional gentle desktop roaming when idle (off by default).
     #[serde(default)]
     pub gentle_roam: bool,
@@ -112,6 +140,7 @@ impl Default for HudConfig {
         Self {
             use_floating_pet: default_floating_pet(),
             pet_size: default_pet_size(),
+            sprite_style: SpriteStyle::default(),
             gentle_roam: false,
             pet_speech: true,
             task_aware_speech: true,
@@ -503,6 +532,24 @@ mod tests {
         let reloaded = AppConfig::load_or_create(&paths).unwrap();
         assert_eq!(reloaded.trainer_name, "Lance");
         assert_eq!(reloaded.gameplay.pacing, PacingPreset::Slow);
+        assert_eq!(reloaded.hud.sprite_style, SpriteStyle::ThreeD);
+
+        // Legacy config without `sprite_style` defaults to All 3D ("3d") on upgrade,
+        // while explicit "2d" round-trips cleanly.
+        let legacy_toml = r#"
+trainer_name = "Ash"
+[hud]
+pet_size = "small"
+"#;
+        let legacy: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert_eq!(legacy.hud.sprite_style, SpriteStyle::ThreeD);
+
+        cfg.hud.sprite_style = SpriteStyle::TwoD;
+        cfg.save(&paths).unwrap();
+        let raw_2d = fs::read_to_string(&paths.config_file).unwrap();
+        assert!(raw_2d.contains(r#"sprite_style = "2d""#));
+        let reloaded_2d = AppConfig::load_or_create(&paths).unwrap();
+        assert_eq!(reloaded_2d.hud.sprite_style, SpriteStyle::TwoD);
 
         let leftover_tmps: Vec<_> = fs::read_dir(&paths.config_dir)
             .unwrap()

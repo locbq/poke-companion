@@ -1135,6 +1135,7 @@ impl GameEngine {
             let _ = std::fs::remove_file(&pos_file);
             let _ = crate::pet::clear_pinned_task(paths);
             crate::data::packs::clear_legacy_packs_dir(&paths.packs_dir);
+            let _ = crate::pet::clear_animated_gif_caches(paths);
         }
 
         Ok(())

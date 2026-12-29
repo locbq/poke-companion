@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, AppPaths, PacingPreset};
+use crate::config::{AppConfig, AppPaths, PacingPreset, SpriteStyle};
 use crate::data::Pokedex;
 use crate::data::packs::{ALL_GENERATIONS, GENERATIONS};
 use crate::data::species::pretty_item_key;
@@ -1971,6 +1971,32 @@ fn render_settings_tab(
 
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
+                            ui.label("Animated Sprite Style:");
+                            for (style, lbl) in [
+                                (SpriteStyle::ThreeD, "3D Animated"),
+                                (SpriteStyle::TwoD, "2D Pixel"),
+                            ] {
+                                if ui
+                                    .selectable_label(config.hud.sprite_style == style, lbl)
+                                    .clicked()
+                                {
+                                    actions.push(GuiAction::SetSpriteStyle(style));
+                                }
+                            }
+                            ui.add_space(10.0);
+                            if ui
+                                .small_button("Clear GIF Cache")
+                                .on_hover_text(
+                                    "Delete cached 3D & 2D animated GIFs so they re-download fresh",
+                                )
+                                .clicked()
+                            {
+                                actions.push(GuiAction::ClearGifCache);
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
                             ui.label("EXP Pacing:");
                             for (p, lbl) in [
                                 (PacingPreset::Fast, "Fast (3.0x)"),
@@ -2228,7 +2254,7 @@ fn render_settings_tab(
                 ui.add_space(8.0);
                 ui.checkbox(
                     &mut hub.reset_full_factory,
-                    "Also reset settings, app connections, and cached Gen 2–9 packs (Full factory reset)",
+                    "Also reset settings, app connections, and cached GIFs/packs (Full factory reset)",
                 );
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {

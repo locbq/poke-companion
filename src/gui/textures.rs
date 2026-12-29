@@ -1,4 +1,4 @@
-use crate::config::AppPaths;
+use crate::config::{AppPaths, SpriteStyle};
 use crate::data::species::PokemonType;
 use crate::pet;
 use crate::sprites::{SpriteAsset, SpriteBank};
@@ -23,6 +23,8 @@ pub const DEFAULT_GIF_MAX_WIDTH: u32 = 256;
 pub const DEFAULT_GIF_MAX_HEIGHT: u32 = 256;
 pub const DEFAULT_GIF_MAX_FRAMES: usize = 200;
 pub const DEFAULT_GIF_MAX_TOTAL_PIXELS: u64 = 2 * 1024 * 1024;
+pub const DEFAULT_GIF_MAX_SOURCE_FRAMES: usize = 512;
+pub const DEFAULT_GIF_MAX_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
 
 pub const DEFAULT_ANIM_GPU_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_UPLOAD_FRAMES_PER_TICK: usize = 16;
@@ -56,6 +58,24 @@ impl Default for GifDecodeLimits {
     }
 }
 
+/// Hard raw-input safety ceilings for adaptive frame-stride decimation when a legitimate
+/// long/high-FPS animation (such as a 30fps Gen 8/9 3D loop) exceeds `GifDecodeLimits`
+/// before cropping and temporal decimation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GifAdaptiveSourceLimits {
+    pub max_source_frames: usize,
+    pub max_source_pixels: u64,
+}
+
+impl Default for GifAdaptiveSourceLimits {
+    fn default() -> Self {
+        Self {
+            max_source_frames: DEFAULT_GIF_MAX_SOURCE_FRAMES,
+            max_source_pixels: DEFAULT_GIF_MAX_SOURCE_PIXELS,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DecodedGif {
     pub width: u32,
@@ -83,12 +103,17 @@ pub enum GifKeyState {
 #[derive(Debug, Clone)]
 pub struct GifPoolConfig {
     pub animated_dir: PathBuf,
-    /// PokeAPI Gen 5 official 2D animated GIF base URLs (used for #0001-#0649).
+    /// Sprite style: `ThreeD` uses Showdown 3D GIFs for all 1,025 Pokémon; `TwoD` uses classic
+    /// Gen 1–5 2D GIFs and Gen 6–9 Showdown `gen5ani` with `ani` 3D fallback.
+    pub sprite_style: SpriteStyle,
+    /// PokeAPI Gen 5 official 2D animated GIF base URLs (used for #0001-#0649 in 2D mode).
     pub base_urls: Vec<String>,
-    /// Showdown 2D Gen 5-style animated pixel GIF base URLs (primary for #0650-#1025).
+    /// Showdown 2D Gen 5-style animated pixel GIF base URLs (primary for #0650-#1025 in 2D mode).
     pub showdown_2d_base_urls: Vec<String>,
-    /// Showdown 3D animated GIF base URLs (fallback for #0650-#1025 when 2D GIF is unavailable).
+    /// Showdown 3D animated GIF base URLs (primary for all #0001-#1025 in 3D mode; fallback for #0650-#1025 in 2D mode).
     pub showdown_3d_base_urls: Vec<String>,
+    /// PokéAPI Showdown 3D mirror base URLs (secondary fallback by National Dex ID in 3D mode).
+    pub pokeapi_3d_base_urls: Vec<String>,
     /// National Dex ID -> Pokémon Showdown lowercase alphanumeric sprite slug.
     pub species_slugs: Arc<HashMap<u16, String>>,
     pub worker_count: usize,
@@ -99,12 +124,20 @@ pub struct GifPoolConfig {
     pub base_retry_cooldown: Duration,
     pub max_retry_cooldown: Duration,
     pub decode_limits: GifDecodeLimits,
+    /// Optional raw-input ceilings for adaptive frame-stride decimation into `decode_limits`.
+    /// When `None`, strict rejection via `decode_trimmed_gif_frames_capped` is used.
+    pub adaptive_source_limits: Option<GifAdaptiveSourceLimits>,
 }
 
 impl GifPoolConfig {
     pub fn default_for_dir(animated_dir: PathBuf) -> Self {
+        Self::default_for_style(animated_dir, SpriteStyle::default())
+    }
+
+    pub fn default_for_style(animated_dir: PathBuf, sprite_style: SpriteStyle) -> Self {
         Self {
             animated_dir,
+            sprite_style,
             base_urls: vec![
                 "https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/pokemon/versions/generation-v/black-white/animated".to_string(),
                 "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-v/black-white/animated".to_string(),
@@ -115,6 +148,10 @@ impl GifPoolConfig {
             showdown_3d_base_urls: vec![
                 "https://play.pokemonshowdown.com/sprites/ani".to_string(),
             ],
+            pokeapi_3d_base_urls: vec![
+                "https://cdn.jsdelivr.net/gh/PokeAPI/sprites@master/sprites/pokemon/other/showdown".to_string(),
+                "https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/other/showdown".to_string(),
+            ],
             species_slugs: Arc::new(HashMap::new()),
             worker_count: 2,
             max_pending_requests: 32,
@@ -124,38 +161,70 @@ impl GifPoolConfig {
             base_retry_cooldown: Duration::from_secs(2),
             max_retry_cooldown: Duration::from_secs(60),
             decode_limits: GifDecodeLimits::default(),
+            adaptive_source_limits: Some(GifAdaptiveSourceLimits::default()),
         }
+    }
+
+    pub fn clear_remote_urls(&mut self) {
+        self.base_urls.clear();
+        self.showdown_2d_base_urls.clear();
+        self.showdown_3d_base_urls.clear();
+        self.pokeapi_3d_base_urls.clear();
     }
 }
 
 /// Builds the ordered on-demand animated GIF candidate URLs for `(species_id, shiny)`:
-/// - `#0001-#0649` (Gen 1–5): official PokeAPI Gen 5 2D pixel GIFs (`{base}/{shiny/}{id}.gif`).
-/// - `#0650-#1025` (Gen 6–9): Showdown `gen5ani` 2D pixel GIFs, falling back to Showdown `ani` 3D GIFs
-///   (`{base}{-shiny}/{slug}.gif`).
+/// - `SpriteStyle::ThreeD` (default): Showdown `ani` 3D GIFs (`{base}{-shiny}/{slug}.gif`) for
+///   all `#0001-#1025`, falling back to PokéAPI's `other/showdown` mirror (`{base}/{shiny/}{id}.gif`).
+/// - `SpriteStyle::TwoD` (classic):
+///   - `#0001-#0649` (Gen 1–5): official PokeAPI Gen 5 2D pixel GIFs (`{base}/{shiny/}{id}.gif`).
+///   - `#0650-#1025` (Gen 6–9): Showdown `gen5ani` 2D pixel GIFs, falling back to Showdown `ani` 3D GIFs.
 pub fn animated_gif_candidate_urls(
     species_id: u16,
     shiny: bool,
     config: &GifPoolConfig,
 ) -> Vec<String> {
     let mut urls = Vec::new();
-    if (1..=649).contains(&species_id) {
-        let sub = if shiny { "shiny/" } else { "" };
-        for base in &config.base_urls {
-            let trimmed = base.trim_end_matches('/');
-            urls.push(format!("{trimmed}/{sub}{species_id}.gif"));
+    if !(1..=1025).contains(&species_id) {
+        return urls;
+    }
+    match config.sprite_style {
+        SpriteStyle::ThreeD => {
+            if let Some(slug) = config.species_slugs.get(&species_id)
+                && !slug.is_empty()
+            {
+                let shiny_sfx = if shiny { "-shiny" } else { "" };
+                for base in &config.showdown_3d_base_urls {
+                    let trimmed = base.trim_end_matches('/');
+                    urls.push(format!("{trimmed}{shiny_sfx}/{slug}.gif"));
+                }
+            }
+            let sub = if shiny { "shiny/" } else { "" };
+            for base in &config.pokeapi_3d_base_urls {
+                let trimmed = base.trim_end_matches('/');
+                urls.push(format!("{trimmed}/{sub}{species_id}.gif"));
+            }
         }
-    } else if (650..=1025).contains(&species_id)
-        && let Some(slug) = config.species_slugs.get(&species_id)
-        && !slug.is_empty()
-    {
-        let shiny_sfx = if shiny { "-shiny" } else { "" };
-        for base in &config.showdown_2d_base_urls {
-            let trimmed = base.trim_end_matches('/');
-            urls.push(format!("{trimmed}{shiny_sfx}/{slug}.gif"));
-        }
-        for base in &config.showdown_3d_base_urls {
-            let trimmed = base.trim_end_matches('/');
-            urls.push(format!("{trimmed}{shiny_sfx}/{slug}.gif"));
+        SpriteStyle::TwoD => {
+            if (1..=649).contains(&species_id) {
+                let sub = if shiny { "shiny/" } else { "" };
+                for base in &config.base_urls {
+                    let trimmed = base.trim_end_matches('/');
+                    urls.push(format!("{trimmed}/{sub}{species_id}.gif"));
+                }
+            } else if let Some(slug) = config.species_slugs.get(&species_id)
+                && !slug.is_empty()
+            {
+                let shiny_sfx = if shiny { "-shiny" } else { "" };
+                for base in &config.showdown_2d_base_urls {
+                    let trimmed = base.trim_end_matches('/');
+                    urls.push(format!("{trimmed}{shiny_sfx}/{slug}.gif"));
+                }
+                for base in &config.showdown_3d_base_urls {
+                    let trimmed = base.trim_end_matches('/');
+                    urls.push(format!("{trimmed}{shiny_sfx}/{slug}.gif"));
+                }
+            }
         }
     }
     urls
@@ -782,7 +851,11 @@ where
     // 1. Try existing disk cache first. If bytes are corrupt/oversized, DO NOT delete `dest`;
     //    only overwrite it atomically after a valid network fetch succeeds.
     if let Ok(bytes) = fs::read(&dest)
-        && let Ok(decoded) = decode_trimmed_gif_frames_capped(&bytes, &config.decode_limits)
+        && let Ok(decoded) = decode_trimmed_gif_frames_adaptive(
+            &bytes,
+            &config.decode_limits,
+            config.adaptive_source_limits.as_ref(),
+        )
     {
         return Ok((decoded, false));
     }
@@ -824,7 +897,11 @@ where
         }
 
         // Validate and decode BEFORE touching disk.
-        let decoded = match decode_trimmed_gif_frames_capped(&buf, &config.decode_limits) {
+        let decoded = match decode_trimmed_gif_frames_adaptive(
+            &buf,
+            &config.decode_limits,
+            config.adaptive_source_limits.as_ref(),
+        ) {
             Ok(d) => d,
             Err(e) => {
                 last_err = e;
@@ -1258,6 +1335,7 @@ pub struct TextureBank {
     type_badge_cache: HashMap<PokemonType, TextureHandle>,
     anim_cache: AnimatedTextureCache<TextureHandle>,
     pool: Option<AnimatedGifPool>,
+    sprite_style: SpriteStyle,
     species_slugs: Arc<HashMap<u16, String>>,
     wakeup: Option<WakeupCallback>,
     pack_epoch: u64,
@@ -1276,6 +1354,7 @@ impl Default for TextureBank {
                 DEFAULT_UPLOAD_FRAMES_PER_TICK,
             ),
             pool: None,
+            sprite_style: SpriteStyle::default(),
             species_slugs: Arc::new(HashMap::new()),
             wakeup: None,
             pack_epoch: 1,
@@ -1292,14 +1371,51 @@ impl TextureBank {
         }
     }
 
-    /// Registers National Dex ID -> Showdown sprite slug mappings used for Gen 6–9 animated GIFs.
+    pub fn sprite_style(&self) -> SpriteStyle {
+        self.sprite_style
+    }
+
+    /// Registers National Dex ID -> Showdown sprite slug mappings used for animated GIFs.
     pub fn set_species_slugs(&mut self, slugs: HashMap<u16, String>) {
         self.species_slugs = Arc::new(slugs);
     }
 
+    /// Switches the active animated GIF style (`ThreeD` vs `TwoD`), immediately invalidating
+    /// GPU animated frames and detaching/dropping the prior worker pool so the next frame
+    /// cleanly loads from the new style's separate cache directory. Returns `true` if changed.
+    pub fn set_sprite_style(&mut self, style: SpriteStyle) -> bool {
+        if self.sprite_style == style {
+            return false;
+        }
+        self.sprite_style = style;
+        self.reset_animated_pool_and_cache();
+        true
+    }
+
+    /// Shuts down and drops the active GIF worker pool while invalidating GPU animated frames
+    /// (used prior to disk cache deletion or full factory reset to eliminate write races).
+    pub fn reset_animated_pool_and_cache(&mut self) {
+        self.pack_epoch = self.pack_epoch.wrapping_add(1);
+        if self.pack_epoch == 0 {
+            self.pack_epoch = 1;
+        }
+        self.anim_cache.reset_epoch(self.pack_epoch);
+        if let Some(mut pool) = self.pool.take() {
+            pool.shutdown_detached();
+        }
+    }
+
+    /// Stops any in-flight GIF workers, clears GPU animated caches, and deletes all cached
+    /// animated GIFs on disk across both 3D and 2D directories. Returns files removed.
+    pub fn clear_animated_cache(&mut self, paths: &AppPaths) -> usize {
+        self.reset_animated_pool_and_cache();
+        pet::clear_animated_gif_caches(paths)
+    }
+
     fn ensure_pool(&mut self, paths: &AppPaths) -> &AnimatedGifPool {
         if self.pool.is_none() {
-            let mut cfg = GifPoolConfig::default_for_dir(pet::animated_gif_cache_dir(paths));
+            let dir = pet::animated_gif_cache_dir_for_style(paths, self.sprite_style);
+            let mut cfg = GifPoolConfig::default_for_style(dir, self.sprite_style);
             cfg.species_slugs = Arc::clone(&self.species_slugs);
             let pool = AnimatedGifPool::new(cfg, self.wakeup.clone());
             if self.pack_epoch != 1 {
@@ -1604,6 +1720,60 @@ fn sprite_to_color_image(asset: &SpriteAsset, tint_silhouette: Option<[u8; 4]>) 
 
 pub type DecodedGifFrames = (u32, u32, Vec<(Vec<u8>, u32)>);
 
+fn update_opaque_bbox(
+    raw: &[u8],
+    w: u32,
+    min_x: &mut u32,
+    min_y: &mut u32,
+    max_x: &mut u32,
+    max_y: &mut u32,
+) {
+    let row_bytes = (w as usize) * 4;
+    for (y, row) in raw.chunks_exact(row_bytes).enumerate() {
+        let y = y as u32;
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+            if px[3] > 16 {
+                let x = x as u32;
+                *min_x = (*min_x).min(x);
+                *min_y = (*min_y).min(y);
+                *max_x = (*max_x).max(x);
+                *max_y = (*max_y).max(y);
+            }
+        }
+    }
+}
+
+fn crop_frame_to_rgba(
+    raw: &[u8],
+    bw: u32,
+    bh: u32,
+    min_x: u32,
+    min_y: u32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Vec<u8> {
+    let frame_bytes = (crop_w as usize) * (crop_h as usize) * 4;
+    let dst_stride = (crop_w as usize) * 4;
+    let src_stride = (bw as usize) * 4;
+    let mut rgba = vec![0u8; frame_bytes];
+    if min_x < bw {
+        let copy_w = crop_w.min(bw - min_x) as usize;
+        let copy_bytes = copy_w * 4;
+        let src_x_off = (min_x as usize) * 4;
+        for y in 0..crop_h {
+            let sy = min_y + y;
+            if sy >= bh {
+                break;
+            }
+            let src_start = (sy as usize) * src_stride + src_x_off;
+            let dst_start = (y as usize) * dst_stride;
+            rgba[dst_start..dst_start + copy_bytes]
+                .copy_from_slice(&raw[src_start..src_start + copy_bytes]);
+        }
+    }
+    rgba
+}
+
 /// Decodes a GIF byte buffer with strict size, dimension, frame-count, and total-decoded-pixel
 /// caps checked **before** collecting all frames, then crops every frame to the shared union
 /// non-transparent bounding box.
@@ -1673,20 +1843,14 @@ pub fn decode_trimmed_gif_frames_capped(
             );
         }
 
-        let raw = buf.as_raw();
-        let row_bytes = (w as usize) * 4;
-        for (y, row) in raw.chunks_exact(row_bytes).enumerate() {
-            let y = y as u32;
-            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
-                if px[3] > 16 {
-                    let x = x as u32;
-                    min_x = min_x.min(x);
-                    min_y = min_y.min(y);
-                    max_x = max_x.max(x);
-                    max_y = max_y.max(y);
-                }
-            }
-        }
+        update_opaque_bbox(
+            buf.as_raw(),
+            w,
+            &mut min_x,
+            &mut min_y,
+            &mut max_x,
+            &mut max_y,
+        );
         frames.push(frame);
     }
 
@@ -1705,7 +1869,6 @@ pub fn decode_trimmed_gif_frames_capped(
     let crop_w = (max_x - min_x + 1).max(1);
     let crop_h = (max_y - min_y + 1).max(1);
     let frame_bytes = (crop_w as usize) * (crop_h as usize) * 4;
-    let dst_stride = (crop_w as usize) * 4;
 
     let mut out = Vec::with_capacity(frames.len());
     for frame in frames {
@@ -1713,25 +1876,224 @@ pub fn decode_trimmed_gif_frames_capped(
         let delay = num.checked_div(den).map_or(90, |ms| ms.clamp(35, 600));
         let buf = frame.buffer();
         let (bw, bh) = buf.dimensions();
-        let raw = buf.as_raw();
-        let src_stride = (bw as usize) * 4;
-        let mut rgba = vec![0u8; frame_bytes];
-        if min_x < bw {
-            let copy_w = crop_w.min(bw - min_x) as usize;
-            let copy_bytes = copy_w * 4;
-            let src_x_off = (min_x as usize) * 4;
-            for y in 0..crop_h {
-                let sy = min_y + y;
-                if sy >= bh {
-                    break;
-                }
-                let src_start = (sy as usize) * src_stride + src_x_off;
-                let dst_start = (y as usize) * dst_stride;
-                rgba[dst_start..dst_start + copy_bytes]
-                    .copy_from_slice(&raw[src_start..src_start + copy_bytes]);
+        let rgba = crop_frame_to_rgba(buf.as_raw(), bw, bh, min_x, min_y, crop_w, crop_h);
+        out.push((rgba, delay));
+    }
+
+    let total_rgba_bytes = out.len().saturating_mul(frame_bytes);
+    let visual_center_x = rgba_visual_center_x(crop_w, crop_h, &out);
+    Ok(DecodedGif {
+        width: crop_w,
+        height: crop_h,
+        frames: out,
+        total_rgba_bytes,
+        visual_center_x,
+    })
+}
+
+/// Decodes and crops a GIF into `limits`, optionally applying constant-memory adaptive
+/// temporal frame-stride decimation (accumulating skipped delays to preserve playback speed)
+/// when a legitimate long/large animation (e.g., 30fps Gen 8/9 3D Showdown GIFs with 200–380
+/// frames) exceeds `limits` before cropping while staying within `source_limits`.
+///
+/// When `source_limits` is `None`, enforces `limits` strictly via `decode_trimmed_gif_frames_capped`.
+pub fn decode_trimmed_gif_frames_adaptive(
+    bytes: &[u8],
+    limits: &GifDecodeLimits,
+    source_limits: Option<&GifAdaptiveSourceLimits>,
+) -> Result<DecodedGif> {
+    let Some(src) = source_limits else {
+        return decode_trimmed_gif_frames_capped(bytes, limits);
+    };
+
+    if bytes.len() > limits.max_file_bytes {
+        bail!(
+            "GIF file exceeds maximum size ({} > {} bytes)",
+            bytes.len(),
+            limits.max_file_bytes
+        );
+    }
+    if !(bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        bail!("Invalid GIF header");
+    }
+    if limits.max_frames == 0 || limits.max_total_decoded_pixels == 0 {
+        bail!("GIF output decode limits are zero");
+    }
+
+    let decoder = GifDecoder::new(Cursor::new(bytes))?;
+    let (canvas_w, canvas_h) = decoder.dimensions();
+    if canvas_w == 0
+        || canvas_h == 0
+        || canvas_w > limits.max_width
+        || canvas_h > limits.max_height
+    {
+        bail!(
+            "GIF dimensions {}x{} exceed limit {}x{}",
+            canvas_w,
+            canvas_h,
+            limits.max_width,
+            limits.max_height
+        );
+    }
+
+    let hard_max_frames = src.max_source_frames.max(limits.max_frames);
+    let hard_max_pixels = src.max_source_pixels.max(limits.max_total_decoded_pixels);
+
+    let mut frames = Vec::new();
+    let mut adaptive_mode = false;
+    let mut total_frames = 0usize;
+    let mut total_raw_pixels = 0u64;
+    let mut min_x = u32::MAX;
+    let mut min_y = u32::MAX;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut first_frame_dims = (canvas_w, canvas_h);
+
+    for frame_res in decoder.into_frames() {
+        if total_frames >= hard_max_frames {
+            bail!(
+                "GIF frame count exceeds hard source limit ({} frames)",
+                hard_max_frames
+            );
+        }
+        let frame = frame_res?;
+        let buf = frame.buffer();
+        let (w, h) = buf.dimensions();
+        if w == 0 || h == 0 || w > limits.max_width || h > limits.max_height {
+            bail!(
+                "GIF frame dimensions {}x{} exceed limit {}x{}",
+                w,
+                h,
+                limits.max_width,
+                limits.max_height
+            );
+        }
+        if total_frames == 0 {
+            first_frame_dims = (w, h);
+        }
+        total_raw_pixels = total_raw_pixels.saturating_add((w as u64).saturating_mul(h as u64));
+        if total_raw_pixels > hard_max_pixels {
+            bail!(
+                "GIF total source pixels ({}) exceed hard limit ({})",
+                total_raw_pixels,
+                hard_max_pixels
+            );
+        }
+
+        update_opaque_bbox(
+            buf.as_raw(),
+            w,
+            &mut min_x,
+            &mut min_y,
+            &mut max_x,
+            &mut max_y,
+        );
+        total_frames += 1;
+
+        if !adaptive_mode {
+            if total_frames > limits.max_frames
+                || total_raw_pixels > limits.max_total_decoded_pixels
+            {
+                adaptive_mode = true;
+                frames.clear();
+                frames.shrink_to_fit();
+            } else {
+                frames.push(frame);
             }
         }
-        out.push((rgba, delay));
+    }
+
+    if total_frames == 0 {
+        bail!("GIF has no frames");
+    }
+
+    let (fw, fh) = first_frame_dims;
+    if min_x > max_x || min_y > max_y {
+        min_x = 0;
+        min_y = 0;
+        max_x = fw.saturating_sub(1);
+        max_y = fh.saturating_sub(1);
+    }
+
+    let crop_w = (max_x - min_x + 1).max(1);
+    let crop_h = (max_y - min_y + 1).max(1);
+    let crop_px = (crop_w as u64).saturating_mul(crop_h as u64);
+    let frame_bytes = (crop_w as usize) * (crop_h as usize) * 4;
+
+    if !adaptive_mode {
+        let mut out = Vec::with_capacity(frames.len());
+        for frame in frames {
+            let (num, den) = frame.delay().numer_denom_ms();
+            let delay = num.checked_div(den).map_or(90, |ms| ms.clamp(35, 600));
+            let buf = frame.buffer();
+            let (bw, bh) = buf.dimensions();
+            let rgba = crop_frame_to_rgba(buf.as_raw(), bw, bh, min_x, min_y, crop_w, crop_h);
+            out.push((rgba, delay));
+        }
+        let total_rgba_bytes = out.len().saturating_mul(frame_bytes);
+        let visual_center_x = rgba_visual_center_x(crop_w, crop_h, &out);
+        return Ok(DecodedGif {
+            width: crop_w,
+            height: crop_h,
+            frames: out,
+            total_rgba_bytes,
+            visual_center_x,
+        });
+    }
+
+    let max_by_pixels = (limits.max_total_decoded_pixels / crop_px.max(1)) as usize;
+    let max_kept = limits.max_frames.min(max_by_pixels);
+    if max_kept == 0 {
+        bail!(
+            "GIF cropped frame {}x{} exceeds output pixel budget ({})",
+            crop_w,
+            crop_h,
+            limits.max_total_decoded_pixels
+        );
+    }
+    let stride = total_frames.div_ceil(max_kept).max(1);
+    let expected_kept = total_frames.div_ceil(stride);
+
+    let decoder2 = GifDecoder::new(Cursor::new(bytes))?;
+    let mut out: Vec<(Vec<u8>, u32)> = Vec::with_capacity(expected_kept);
+    for (idx, frame_res) in decoder2.into_frames().enumerate() {
+        let frame = frame_res?;
+        let (num, den) = frame.delay().numer_denom_ms();
+        if stride == 1 {
+            let delay = num.checked_div(den).map_or(90, |ms| ms.clamp(35, 600));
+            let buf = frame.buffer();
+            let (bw, bh) = buf.dimensions();
+            let rgba = crop_frame_to_rgba(buf.as_raw(), bw, bh, min_x, min_y, crop_w, crop_h);
+            out.push((rgba, delay));
+        } else {
+            let raw_delay = num.checked_div(den).map_or(90, |ms| ms.clamp(20, 600));
+            if idx % stride == 0 {
+                let buf = frame.buffer();
+                let (bw, bh) = buf.dimensions();
+                let rgba = crop_frame_to_rgba(buf.as_raw(), bw, bh, min_x, min_y, crop_w, crop_h);
+                out.push((rgba, raw_delay));
+            } else if let Some(last) = out.last_mut() {
+                last.1 = last.1.saturating_add(raw_delay);
+            }
+        }
+    }
+
+    if stride > 1 {
+        for (_, delay) in &mut out {
+            *delay = (*delay).clamp(35, 2000);
+        }
+    }
+
+    if out.is_empty()
+        || out.len() > limits.max_frames
+        || (out.len() as u64).saturating_mul(crop_px) > limits.max_total_decoded_pixels
+    {
+        bail!(
+            "Adaptive GIF decimation exceeded output limits ({} frames, {}x{})",
+            out.len(),
+            crop_w,
+            crop_h
+        );
     }
 
     let total_rgba_bytes = out.len().saturating_mul(frame_bytes);
@@ -1982,7 +2344,7 @@ mod tests {
         fs::write(anim_dir.join("150_0.gif"), &gif_bytes).unwrap();
 
         let mut cfg = GifPoolConfig::default_for_dir(anim_dir);
-        cfg.base_urls.clear();
+        cfg.clear_remote_urls();
         cfg.worker_count = 1;
         let mut pool = AnimatedGifPool::new(cfg, None);
 
@@ -2115,7 +2477,7 @@ mod tests {
         let entered_tx = Arc::new(Mutex::new(entered_tx));
 
         let mut cfg = GifPoolConfig::default_for_dir(anim_dir.clone());
-        cfg.base_urls.clear();
+        cfg.clear_remote_urls();
         cfg.worker_count = 2;
 
         let mut pool = AnimatedGifPool::new_with_worker_spawn(cfg, None, move |shared, cfg, done| {
@@ -2164,7 +2526,7 @@ mod tests {
 
         // Idle pool shutdown_detached exits promptly and leaves 0 active workers.
         let mut idle_cfg = GifPoolConfig::default_for_dir(anim_dir);
-        idle_cfg.base_urls.clear();
+        idle_cfg.clear_remote_urls();
         idle_cfg.worker_count = 2;
         let mut idle_pool = AnimatedGifPool::new(idle_cfg, None);
         let t2 = Instant::now();
@@ -2176,7 +2538,7 @@ mod tests {
         let mut bank = TextureBank::default();
         bank.shutdown_fast();
         let mut bank_cfg = GifPoolConfig::default_for_dir(tmp.path().join("bank_anim"));
-        bank_cfg.base_urls.clear();
+        bank_cfg.clear_remote_urls();
         bank_cfg.worker_count = 1;
         bank.pool = Some(AnimatedGifPool::new(bank_cfg, None));
         bank.shutdown_fast();
@@ -2197,7 +2559,7 @@ mod tests {
 
         // Part A: TextureBank::clear advances pack_epoch and synchronizes AnimatedGifPool.
         let mut bank_cfg = GifPoolConfig::default_for_dir(anim_dir.clone());
-        bank_cfg.base_urls.clear();
+        bank_cfg.clear_remote_urls();
         bank_cfg.worker_count = 1;
         let mut bank = TextureBank {
             pool: Some(AnimatedGifPool::new(bank_cfg, None)),
@@ -2255,7 +2617,7 @@ mod tests {
         let stx = Arc::new(Mutex::new(started_tx));
 
         let mut cfg = GifPoolConfig::default_for_dir(anim_dir);
-        cfg.base_urls.clear();
+        cfg.clear_remote_urls();
         cfg.worker_count = 3;
 
         let mut pool = AnimatedGifPool::new_with_worker_spawn(cfg, None, move |shared, cfg, done| {
@@ -2404,5 +2766,167 @@ mod tests {
             assert_eq!(actual.total_rgba_bytes, expected.total_rgba_bytes);
             assert_eq!(actual.frames, expected.frames);
         }
+    }
+
+    #[test]
+    fn adaptive_gif_decimation_handles_long_3d_loops_and_enforces_hard_caps() {
+        let output_limits = GifDecodeLimits {
+            max_file_bytes: 512 * 1024,
+            max_width: 64,
+            max_height: 64,
+            max_frames: 6,
+            max_total_decoded_pixels: 720,
+        };
+        let src_limits = GifAdaptiveSourceLimits {
+            max_source_frames: 24,
+            max_source_pixels: 24 * 64 * 64,
+        };
+
+        // 1. Fast path (within output_limits): matches strict decode exactly.
+        let small_gif = encode_rgba_frames_as_gif(
+            (0..3u8)
+                .map(|i| (RgbaImage::from_pixel(8, 8, Rgba([i * 60, 80, 120, 255])), 80))
+                .collect(),
+        );
+        let strict = decode_trimmed_gif_frames_capped(&small_gif, &output_limits).unwrap();
+        let adaptive_small =
+            decode_trimmed_gif_frames_adaptive(&small_gif, &output_limits, Some(&src_limits))
+                .unwrap();
+        assert_eq!(adaptive_small.frames, strict.frames);
+
+        // 2. Exceeds max_frames (15 frames > 6 at 30ms each = 450ms total):
+        //    stride k = ceil(15/6) = 3 -> 5 frames, total duration preserved (5 * 90ms = 450ms).
+        let long_gif = encode_rgba_frames_as_gif(
+            (0..15u8)
+                .map(|i| (RgbaImage::from_pixel(8, 8, Rgba([i * 15, 200, 50, 255])), 30))
+                .collect(),
+        );
+        assert!(decode_trimmed_gif_frames_capped(&long_gif, &output_limits).is_err());
+        let dec_long =
+            decode_trimmed_gif_frames_adaptive(&long_gif, &output_limits, Some(&src_limits))
+                .unwrap();
+        assert_eq!((dec_long.width, dec_long.height), (8, 8));
+        assert_eq!(dec_long.frames.len(), 5);
+        assert!(dec_long.frames.len() <= output_limits.max_frames);
+        let total_ms: u32 = dec_long.frames.iter().map(|(_, d)| *d).sum();
+        assert_eq!(total_ms, 450);
+
+        // 3. Raw canvas exceeds pixel cap (16x16 x 5 = 1280 > 720), but cropped bbox (4x4 x 5 = 80)
+        //    fits comfortably -> stride = 1 keeps ALL 5 cropped frames with zero frame loss!
+        let padded_frames: Vec<(RgbaImage, u32)> = (0..5u8)
+            .map(|i| {
+                let mut img = RgbaImage::from_pixel(16, 16, Rgba([0, 0, 0, 0]));
+                for y in 6..10 {
+                    for x in 6..10 {
+                        img.put_pixel(x, y, Rgba([200, i * 40, 100, 255]));
+                    }
+                }
+                (img, 50)
+            })
+            .collect();
+        let padded_gif = encode_rgba_frames_as_gif(padded_frames);
+        assert!(decode_trimmed_gif_frames_capped(&padded_gif, &output_limits).is_err());
+        let dec_padded =
+            decode_trimmed_gif_frames_adaptive(&padded_gif, &output_limits, Some(&src_limits))
+                .unwrap();
+        assert_eq!((dec_padded.width, dec_padded.height), (4, 4));
+        assert_eq!(dec_padded.frames.len(), 5);
+
+        // 4. Cropped pixels still exceed budget (12x12 = 144 px/f, 12 frames = 1728 > 720):
+        //    max_by_pixels = 720 / 144 = 5 -> stride = ceil(12/5) = 3 -> 4 frames (576 <= 720).
+        let big_opaque_gif = encode_rgba_frames_as_gif(
+            (0..12u8)
+                .map(|i| (RgbaImage::from_pixel(12, 12, Rgba([100, i * 20, 240, 255])), 40))
+                .collect(),
+        );
+        let dec_big =
+            decode_trimmed_gif_frames_adaptive(&big_opaque_gif, &output_limits, Some(&src_limits))
+                .unwrap();
+        assert_eq!((dec_big.width, dec_big.height), (12, 12));
+        assert_eq!(dec_big.frames.len(), 4);
+        assert!((dec_big.frames.len() as u64) * 144 <= output_limits.max_total_decoded_pixels);
+        let big_total_ms: u32 = dec_big.frames.iter().map(|(_, d)| *d).sum();
+        assert_eq!(big_total_ms, 480);
+
+        // 5. Hard DoS source caps still reject abusive inputs (> max_source_frames).
+        let bomb_gif = encode_rgba_frames_as_gif(
+            (0..26u8)
+                .map(|_| (RgbaImage::from_pixel(4, 4, Rgba([1, 2, 3, 255])), 40))
+                .collect(),
+        );
+        assert!(
+            decode_trimmed_gif_frames_adaptive(&bomb_gif, &output_limits, Some(&src_limits))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn texture_bank_sprite_style_switch_and_clear_animated_cache_isolate_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            config_file: tmp.path().join("cfg").join("config.toml"),
+            data_dir: tmp.path().join("data"),
+            db_file: tmp.path().join("data").join("save.db"),
+            packs_dir: tmp.path().join("data").join("packs"),
+            runtime_dir: tmp.path().join("data").join("runtime"),
+        };
+        let dir_3d = pet::animated_gif_cache_dir_for_style(&paths, SpriteStyle::ThreeD);
+        let dir_2d = pet::animated_gif_cache_dir_for_style(&paths, SpriteStyle::TwoD);
+        assert_ne!(dir_3d, dir_2d);
+        fs::create_dir_all(&dir_3d).unwrap();
+        fs::create_dir_all(&dir_2d).unwrap();
+
+        let gif_3d = encode_rgba_frames_as_gif(vec![(
+            RgbaImage::from_pixel(6, 6, Rgba([220, 40, 40, 255])),
+            80,
+        )]);
+        let gif_2d = encode_rgba_frames_as_gif(vec![(
+            RgbaImage::from_pixel(6, 6, Rgba([40, 60, 220, 255])),
+            80,
+        )]);
+        fs::write(dir_3d.join("25_0.gif"), &gif_3d).unwrap();
+        fs::write(dir_2d.join("25_0.gif"), &gif_2d).unwrap();
+
+        let mut bank = TextureBank::default();
+        assert_eq!(bank.sprite_style(), SpriteStyle::ThreeD);
+        assert!(!bank.set_sprite_style(SpriteStyle::ThreeD));
+        assert_eq!(bank.pack_epoch, 1);
+
+        // Request under default 3D mode -> reads red 3D GIF from sprites/animated_3d/
+        assert!(bank.ensure_pool(&paths).request((25, false)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut res_3d = Vec::new();
+        while res_3d.is_empty() && Instant::now() < deadline {
+            res_3d = bank.pool.as_ref().unwrap().drain_results(4);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(res_3d.len(), 1);
+        assert_eq!(res_3d[0].gif.frames[0].0[0], 220);
+
+        // Switch to 2D -> bumps epoch, drops 3D pool, reads blue 2D GIF from sprites/animated/
+        assert!(bank.set_sprite_style(SpriteStyle::TwoD));
+        assert_eq!(bank.sprite_style(), SpriteStyle::TwoD);
+        assert_eq!(bank.pack_epoch, 2);
+        assert!(bank.pool.is_none());
+
+        assert!(bank.ensure_pool(&paths).request((25, false)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut res_2d = Vec::new();
+        while res_2d.is_empty() && Instant::now() < deadline {
+            res_2d = bank.pool.as_ref().unwrap().drain_results(4);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(res_2d.len(), 1);
+        assert_eq!(res_2d[0].gif.frames[0].0[2], 220);
+
+        // Clear GIF cache deletes both 3D & 2D cached files and tears down pool cleanly.
+        let removed = bank.clear_animated_cache(&paths);
+        assert_eq!(removed, 2);
+        assert!(bank.pool.is_none());
+        assert_eq!(bank.pack_epoch, 3);
+        assert!(!dir_3d.join("25_0.gif").exists());
+        assert!(!dir_2d.join("25_0.gif").exists());
+        assert_eq!(bank.clear_animated_cache(&paths), 0);
     }
 }
