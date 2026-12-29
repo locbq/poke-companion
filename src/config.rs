@@ -175,8 +175,8 @@ pub struct ConnectionsConfig {
     /// Connect to Gemini CLI sessions.
     #[serde(default = "default_true")]
     pub gemini: bool,
-    /// Safe foreground-app presence fallback for encrypted desktop apps (zero OS permissions or API keys).
-    #[serde(default = "default_true")]
+    /// Optional foreground-app presence fallback for encrypted desktop apps (off by default).
+    #[serde(default)]
     pub desktop_presence_fallback: bool,
     /// Automatically relaunch the floating desktop pet quietly if closed when a hooked AI session starts.
     #[serde(default = "default_true")]
@@ -192,7 +192,7 @@ impl Default for ConnectionsConfig {
             claude_code: true,
             claude_desktop: true,
             gemini: true,
-            desktop_presence_fallback: true,
+            desktop_presence_fallback: false,
             auto_launch_on_ai_session: true,
         }
     }
@@ -550,6 +550,10 @@ pet_size = "small"
         assert!(raw_2d.contains(r#"sprite_style = "2d""#));
         let reloaded_2d = AppConfig::load_or_create(&paths).unwrap();
         assert_eq!(reloaded_2d.hud.sprite_style, SpriteStyle::TwoD);
+        assert!(
+            !AppConfig::default().connections.desktop_presence_fallback,
+            "idle foreground desktop presence fallback must default to false (opt-in)"
+        );
 
         let leftover_tmps: Vec<_> = fs::read_dir(&paths.config_dir)
             .unwrap()

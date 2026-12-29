@@ -1438,7 +1438,16 @@ pub fn render_hover_card(
                             };
                             draw_status_dot(ui, mood_col, true);
                             ui.label(RichText::new(rctx.mood.label()).size(11.5).color(mood_col));
-                            if let Some(app_id) = rctx.active_app {
+                            let mood_provider = rctx
+                                .active_task
+                                .filter(|t| {
+                                    t.phase.is_running()
+                                        && !t.is_pinned
+                                        && !matches!(t.provider.as_str(), "pinned" | "cli")
+                                })
+                                .map(|t| t.provider.as_str())
+                                .or(rctx.active_app);
+                            if let Some(app_id) = mood_provider {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(format!("({})", app_display_name(app_id)))
@@ -1456,6 +1465,7 @@ pub fn render_hover_card(
                             ui.horizontal(|ui| {
                                 let tag_col = match task.phase {
                                     TaskPhase::HitSnag => Color32::from_rgb(255, 140, 98),
+                                    TaskPhase::Waiting => Color32::from_rgb(255, 206, 98),
                                     TaskPhase::Finished | TaskPhase::Committed => {
                                         Color32::from_rgb(104, 224, 146)
                                     }
@@ -1472,14 +1482,64 @@ pub fn render_hover_card(
                                         .strong()
                                         .color(tag_col),
                                 );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&task.label)
-                                            .size(10.5)
-                                            .color(Color32::from_rgb(220, 232, 250)),
-                                    )
-                                    .truncate(),
-                                );
+                                if task.other_running_count > 0 {
+                                    let badge_txt =
+                                        format!("+{} active", task.other_running_count);
+                                    let badge_w = ui.fonts(|f| {
+                                        f.layout_no_wrap(
+                                            badge_txt.clone(),
+                                            FontId::proportional(9.5),
+                                            Color32::WHITE,
+                                        )
+                                        .size()
+                                        .x
+                                    }) + 16.0;
+                                    let label_w = (ui.available_width() - badge_w).max(40.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(label_w, 16.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&task.label)
+                                                        .size(10.5)
+                                                        .color(Color32::from_rgb(220, 232, 250)),
+                                                )
+                                                .truncate(),
+                                            );
+                                        },
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            egui::Frame::NONE
+                                                .fill(Color32::from_rgba_unmultiplied(
+                                                    40, 88, 112, 210,
+                                                ))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(badge_txt)
+                                                            .size(9.5)
+                                                            .strong()
+                                                            .color(Color32::from_rgb(
+                                                                138, 236, 250,
+                                                            )),
+                                                    );
+                                                });
+                                        },
+                                    );
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&task.label)
+                                                .size(10.5)
+                                                .color(Color32::from_rgb(220, 232, 250)),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
                             });
                         }
 

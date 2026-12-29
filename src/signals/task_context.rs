@@ -14,6 +14,7 @@ pub enum TaskPhase {
     Starting,
     Doing,
     HitSnag,
+    Waiting,
     Finished,
     Committed,
 }
@@ -24,9 +25,16 @@ impl TaskPhase {
             Self::Starting => "Starting",
             Self::Doing => "Working",
             Self::HitSnag => "Hit a snag",
+            Self::Waiting => "Waiting",
             Self::Finished => "Done",
             Self::Committed => "Committed",
         }
+    }
+
+    /// Returns `true` while an AI turn is actively in progress (drives `Coding...` mood and
+    /// hover card priority over paused/completed sessions).
+    pub fn is_running(self) -> bool {
+        matches!(self, Self::Starting | Self::Doing | Self::HitSnag)
     }
 }
 
@@ -196,6 +204,8 @@ pub struct ActiveTaskDisplay {
     pub phase: TaskPhase,
     pub provider: String,
     pub is_pinned: bool,
+    /// Number of additional concurrently running sessions besides the displayed one.
+    pub other_running_count: usize,
 }
 
 /// Cached Git branch/repo metadata resolved without spawning subprocesses.
@@ -221,12 +231,43 @@ struct SessionTaskState {
     last_updated_at: Instant,
 }
 
+impl SessionTaskState {
+    fn is_actively_running(&self, now: Instant) -> bool {
+        self.phase.is_running()
+            && now.saturating_duration_since(self.last_updated_at) <= RUNNING_SESSION_TTL
+    }
+
+    fn has_display_label(&self) -> bool {
+        self.prompt_ticket.is_some()
+            || self.branch_ticket.is_some()
+            || self.topic.is_some()
+            || self.last_action.is_some()
+            || self.repo_name.is_some()
+    }
+
+    fn display_label(&self, ticket: Option<&str>) -> Option<String> {
+        match (ticket, self.topic.as_deref(), self.last_action.as_ref()) {
+            (Some(tk), Some(tp), _) => Some(format!("{tk}: {}", truncate_words(tp, 24))),
+            (Some(tk), None, Some(act)) => Some(format!("{tk} - {}", act.short_phrase())),
+            (Some(tk), None, None) => Some(tk.to_string()),
+            (None, Some(tp), _) => Some(truncate_words(tp, 34)),
+            (None, None, Some(act)) => Some(capitalize_first(&act.short_phrase())),
+            (None, None, None) => self.repo_name.clone(),
+        }
+    }
+}
+
 /// Minimum cooldown between mid-task `Doing` speech bubbles for the same session.
 pub const DOING_STEP_COOLDOWN: Duration = Duration::from_secs(10);
 /// Minimum grace window after a `Starting` bubble before a `Doing` bubble can replace it.
 pub const STARTING_TO_DOING_GRACE: Duration = Duration::from_secs(4);
 /// Window in which 2+ distinct sessions count as concurrent (`multi_session = true`).
 pub const MULTI_SESSION_WINDOW: Duration = Duration::from_secs(180);
+/// Maximum silence before an in-progress (`Starting`/`Doing`/`HitSnag`) session is considered
+/// idle/expired so aborted or closed chats never stick in `Coding...` / `Working` forever.
+pub const RUNNING_SESSION_TTL: Duration = Duration::from_secs(180);
+/// Retention window for recently completed/waiting sessions shown when no session is running.
+pub const RECENT_SESSION_TTL: Duration = Duration::from_secs(900);
 /// Maximum concurrent tracked sessions before LRU eviction.
 const MAX_TRACKED_SESSIONS: usize = 24;
 /// Cache TTL for `.git/HEAD` reads per directory.
@@ -308,6 +349,116 @@ impl SessionTaskTracker {
         }
     }
 
+    /// Silently seeds per-session state from a recently modified transcript file at startup
+    /// (`observed_at` reflects the file's real mtime) without emitting speech or resetting
+    /// live activity timestamps on newer sessions.
+    pub fn observe_seeded(&mut self, upd: &TaskUpdate, observed_at: Instant) {
+        let key = session_map_key(&upd.provider, upd.session_key.as_deref());
+        // Never overwrite a session that already received a fresher live update.
+        if let Some(existing) = self.sessions.get(&key)
+            && existing.last_updated_at >= observed_at
+        {
+            return;
+        }
+
+        let (resolved_repo, resolved_branch_ticket) = if let Some(ref cwd) = upd.cwd_hint {
+            self.resolve_git_cached(cwd, observed_at)
+        } else {
+            (None, None)
+        };
+
+        let entry = self
+            .sessions
+            .entry(key.clone())
+            .or_insert_with(|| SessionTaskState {
+                provider: upd.provider.clone(),
+                prompt_ticket: None,
+                branch_ticket: None,
+                topic: None,
+                repo_name: None,
+                last_action: None,
+                last_spoken_doing_key: None,
+                last_doing_spoken_at: None,
+                last_starting_spoken_at: None,
+                phase: upd.phase,
+                last_updated_at: observed_at,
+            });
+
+        entry.provider = upd.provider.clone();
+        entry.phase = upd.phase;
+        entry.last_updated_at = observed_at;
+        if resolved_repo.is_some() {
+            entry.repo_name = resolved_repo;
+        }
+        if resolved_branch_ticket.is_some() {
+            entry.branch_ticket = resolved_branch_ticket;
+        }
+        if let Some(ref tk) = upd.ticket {
+            entry.prompt_ticket = Some(tk.clone());
+        }
+        if let Some(ref tp) = upd.topic {
+            entry.topic = Some(tp.clone());
+        }
+        if let Some(ref act) = upd.action {
+            entry.last_action = Some(act.clone());
+        }
+        let mut has_display_ctx = entry.has_display_label();
+
+        if upd.session_key.is_some() {
+            self.reconcile_unscoped_starting(&upd.provider, &key, observed_at);
+            if let Some(updated) = self.sessions.get(&key) {
+                has_display_ctx = has_display_ctx || updated.has_display_label();
+            }
+        }
+
+        if has_display_ctx
+            && self
+                .last_active_key
+                .as_ref()
+                .and_then(|k| self.sessions.get(k))
+                .is_none_or(|prev| observed_at > prev.last_updated_at)
+        {
+            self.last_active_key = Some(key);
+        }
+        self.evict_excess_sessions();
+    }
+
+    /// Reconciles an unscoped `provider:<p>` `Starting` entry (such as Codex `history.jsonl`
+    /// without `session_id`) into a newly active scoped session so the unscoped entry never
+    /// stays orphaned in `Starting` after the real session finishes.
+    fn reconcile_unscoped_starting(&mut self, provider: &str, scoped_key: &str, now: Instant) {
+        let unscoped_key = format!("provider:{provider}");
+        if unscoped_key == scoped_key {
+            return;
+        }
+        let should_consume = self.sessions.get(&unscoped_key).is_some_and(|u| {
+            u.phase == TaskPhase::Starting
+                && now.saturating_duration_since(u.last_updated_at) <= RUNNING_SESSION_TTL
+        });
+        if !should_consume {
+            return;
+        }
+        if let Some(unscoped) = self.sessions.remove(&unscoped_key)
+            && let Some(target) = self.sessions.get_mut(scoped_key)
+        {
+            if target.prompt_ticket.is_none() && unscoped.prompt_ticket.is_some() {
+                target.prompt_ticket = unscoped.prompt_ticket;
+            }
+            if target.topic.is_none() && unscoped.topic.is_some() {
+                target.topic = unscoped.topic;
+            }
+            if target.branch_ticket.is_none() && unscoped.branch_ticket.is_some() {
+                target.branch_ticket = unscoped.branch_ticket;
+            }
+            if target.repo_name.is_none() && unscoped.repo_name.is_some() {
+                target.repo_name = unscoped.repo_name;
+            }
+        }
+        if self.last_active_key.as_deref() == Some(unscoped_key.as_str()) {
+            self.last_active_key = Some(scoped_key.to_string());
+        }
+    }
+
     /// Applies an incoming `TaskUpdate` into per-session state and returns the resolved
     /// `TaskContext` alongside whether this update should emit a speech bubble right now.
     pub fn observe(&mut self, upd: &TaskUpdate, now: Instant) -> (TaskContext, bool) {
@@ -380,6 +531,7 @@ impl SessionTaskTracker {
                 }
                 speak
             }
+            TaskPhase::Waiting => false,
             TaskPhase::HitSnag | TaskPhase::Finished | TaskPhase::Committed => true,
             TaskPhase::Doing => {
                 let step_key = upd
@@ -402,14 +554,29 @@ impl SessionTaskTracker {
             }
         };
 
-        // Snapshot session fields before releasing mutable borrow
-        let snap_prompt_ticket = state.prompt_ticket.clone();
-        let snap_branch_ticket = state.branch_ticket.clone();
-        let snap_topic = state.topic.clone();
-        let snap_repo = state.repo_name.clone();
-        let snap_action = upd.action.clone().or_else(|| state.last_action.clone());
+        let mut has_display_ctx = state.has_display_label();
 
-        self.last_active_key = Some(key);
+        if upd.session_key.is_some() {
+            self.reconcile_unscoped_starting(&upd.provider, &key, now);
+        }
+
+        // Snapshot session fields after optional unscoped reconciliation
+        let (snap_prompt_ticket, snap_branch_ticket, snap_topic, snap_repo, snap_action) = {
+            let s = &self.sessions[&key];
+            has_display_ctx = has_display_ctx || s.has_display_label();
+            (
+                s.prompt_ticket.clone(),
+                s.branch_ticket.clone(),
+                s.topic.clone(),
+                s.repo_name.clone(),
+                upd.action.clone().or_else(|| s.last_action.clone()),
+            )
+        };
+
+        // Never let a blank desktop burst wipe out a real tracked session from `last_active_key`.
+        if has_display_ctx || self.last_active_key.is_none() {
+            self.last_active_key = Some(key);
+        }
         self.evict_excess_sessions();
 
         let multi_session = self.active_session_count(now) >= 2;
@@ -498,27 +665,73 @@ impl SessionTaskTracker {
     pub fn active_session_count(&self, now: Instant) -> usize {
         self.sessions
             .values()
-            .filter(|s| now.duration_since(s.last_updated_at) <= MULTI_SESSION_WINDOW)
+            .filter(|s| now.saturating_duration_since(s.last_updated_at) <= MULTI_SESSION_WINDOW)
             .count()
     }
 
+    /// Returns the number of distinct sessions currently in an active running phase
+    /// (`Starting`, `Doing`, `HitSnag`) within `RUNNING_SESSION_TTL`.
+    pub fn running_session_count(&self, now: Instant) -> usize {
+        self.sessions
+            .values()
+            .filter(|s| s.is_actively_running(now))
+            .count()
+    }
+
+    /// Returns `true` when at least one tracked AI session is actively running within
+    /// `RUNNING_SESSION_TTL`.
+    pub fn has_running_session(&self, now: Instant) -> bool {
+        self.sessions.values().any(|s| s.is_actively_running(now))
+    }
+
+    /// Returns the earliest future instant at which an actively running session will expire
+    /// (used by the event-driven GUI repaint scheduler so `Coding...` drops cleanly at 3 min).
+    pub fn next_running_expiry(&self, now: Instant) -> Option<Instant> {
+        self.sessions
+            .values()
+            .filter(|s| s.is_actively_running(now))
+            .map(|s| s.last_updated_at + RUNNING_SESSION_TTL)
+            .min()
+    }
+
     /// Produces a compact active task line for the Hover Stats Card.
+    ///
+    /// Priority:
+    /// 1. Most recently active **running** session (`Starting`/`Doing`/`HitSnag` within
+    ///    `RUNNING_SESSION_TTL`), carrying `other_running_count` when 2+ sessions run concurrently.
+    /// 2. Most recently updated **non-running** session (`Waiting`/`Finished`/`Committed` within
+    ///    `RECENT_SESSION_TTL`) when nothing is actively running. Stale running sessions past
+    ///    `RUNNING_SESSION_TTL` are excluded so aborted/closed chats never stick as `Working`.
     pub fn active_display(&self, now: Instant) -> Option<ActiveTaskDisplay> {
-        let recent_session = self
-            .last_active_key
-            .as_ref()
-            .and_then(|k| self.sessions.get(k))
-            .filter(|s| now.duration_since(s.last_updated_at) <= Duration::from_secs(900))
-            .or_else(|| {
-                self.sessions
-                    .values()
-                    .filter(|s| now.duration_since(s.last_updated_at) <= Duration::from_secs(900))
-                    .max_by_key(|s| s.last_updated_at)
-            });
+        let running_count = self.running_session_count(now);
+
+        let running_with_label = self
+            .sessions
+            .values()
+            .filter(|s| s.is_actively_running(now) && s.has_display_label())
+            .max_by_key(|s| s.last_updated_at);
+
+        let any_running = running_with_label.or_else(|| {
+            self.sessions
+                .values()
+                .filter(|s| s.is_actively_running(now))
+                .max_by_key(|s| s.last_updated_at)
+        });
+
+        let recent_non_running = self
+            .sessions
+            .values()
+            .filter(|s| {
+                !s.phase.is_running()
+                    && now.saturating_duration_since(s.last_updated_at) <= RECENT_SESSION_TTL
+                    && s.has_display_label()
+            })
+            .max_by_key(|s| s.last_updated_at);
 
         if let Some(ref pin) = self.pinned_task {
-            let phase = recent_session.map(|s| s.phase).unwrap_or(TaskPhase::Doing);
-            let provider = recent_session
+            let preferred = any_running.or(recent_non_running);
+            let phase = preferred.map(|s| s.phase).unwrap_or(TaskPhase::Doing);
+            let provider = preferred
                 .map(|s| s.provider.clone())
                 .unwrap_or_else(|| "pinned".to_string());
             return Some(ActiveTaskDisplay {
@@ -527,19 +740,20 @@ impl SessionTaskTracker {
                 phase,
                 provider,
                 is_pinned: true,
+                other_running_count: running_count.saturating_sub(1),
             });
         }
 
-        let st = recent_session?;
-        let ticket = st.prompt_ticket.clone().or_else(|| st.branch_ticket.clone());
-        let label = match (ticket.as_deref(), st.topic.as_deref(), st.last_action.as_ref()) {
-            (Some(tk), Some(tp), _) => format!("{tk}: {}", truncate_words(tp, 24)),
-            (Some(tk), None, Some(act)) => format!("{tk} - {}", act.short_phrase()),
-            (Some(tk), None, None) => tk.to_string(),
-            (None, Some(tp), _) => truncate_words(tp, 34),
-            (None, None, Some(act)) => capitalize_first(&act.short_phrase()),
-            (None, None, None) => st.repo_name.clone()?,
+        let (st, other_running_count) = if let Some(run_st) = running_with_label {
+            (run_st, running_count.saturating_sub(1))
+        } else if let Some(non_run_st) = recent_non_running {
+            (non_run_st, running_count)
+        } else {
+            return None;
         };
+
+        let ticket = st.prompt_ticket.clone().or_else(|| st.branch_ticket.clone());
+        let label = st.display_label(ticket.as_deref())?;
 
         Some(ActiveTaskDisplay {
             ticket,
@@ -547,6 +761,7 @@ impl SessionTaskTracker {
             phase: st.phase,
             provider: st.provider.clone(),
             is_pinned: false,
+            other_running_count,
         })
     }
 
@@ -2738,5 +2953,175 @@ mod tests {
         assert_eq!(git_act.category, ToolCategory::Git);
         assert_eq!(git_act.target.as_deref(), Some("git status"));
         assert_eq!(git_cwd, None);
+    }
+
+    #[test]
+    fn active_display_prioritizes_running_sessions_counts_concurrent_and_expires_stale_runs() {
+        let t0 = Instant::now();
+        let mut tracker = SessionTaskTracker::default();
+
+        // Session A starts and enters Doing at t0
+        tracker.observe(
+            &TaskUpdate {
+                provider: "antigravity".to_string(),
+                session_key: Some("agy:sess-a".to_string()),
+                phase: TaskPhase::Starting,
+                ticket: None,
+                topic: Some("build agent audit".to_string()),
+                action: None,
+                snag: None,
+                commit_subject: None,
+                cwd_hint: None,
+            },
+            t0,
+        );
+        // Session B starts at t0 + 5s -> both A and B running -> shows B with "+1 active"!
+        tracker.observe(
+            &TaskUpdate {
+                provider: "antigravity".to_string(),
+                session_key: Some("agy:sess-b".to_string()),
+                phase: TaskPhase::Starting,
+                ticket: None,
+                topic: Some("run local ci to check".to_string()),
+                action: None,
+                snag: None,
+                commit_subject: None,
+                cwd_hint: None,
+            },
+            t0 + Duration::from_secs(5),
+        );
+        let d_both = tracker.active_display(t0 + Duration::from_secs(6)).unwrap();
+        assert_eq!(d_both.label, "run local ci to check");
+        assert_eq!(d_both.phase, TaskPhase::Starting);
+        assert_eq!(d_both.other_running_count, 1);
+        assert!(tracker.has_running_session(t0 + Duration::from_secs(6)));
+
+        // Session B finishes at t0 + 10s -> Session A is STILL running so hover card switches back to A!
+        tracker.observe(
+            &TaskUpdate {
+                provider: "antigravity".to_string(),
+                session_key: Some("agy:sess-b".to_string()),
+                phase: TaskPhase::Finished,
+                ticket: None,
+                topic: None,
+                action: None,
+                snag: None,
+                commit_subject: None,
+                cwd_hint: None,
+            },
+            t0 + Duration::from_secs(10),
+        );
+        let d_after_b_done = tracker.active_display(t0 + Duration::from_secs(12)).unwrap();
+        assert_eq!(d_after_b_done.label, "build agent audit");
+        assert_eq!(d_after_b_done.phase, TaskPhase::Starting);
+        assert_eq!(d_after_b_done.other_running_count, 0);
+
+        // Session A enters Waiting (ask_question) -> no running sessions left!
+        tracker.observe(
+            &TaskUpdate {
+                provider: "antigravity".to_string(),
+                session_key: Some("agy:sess-a".to_string()),
+                phase: TaskPhase::Waiting,
+                ticket: None,
+                topic: None,
+                action: None,
+                snag: None,
+                commit_subject: None,
+                cwd_hint: None,
+            },
+            t0 + Duration::from_secs(15),
+        );
+        assert!(!tracker.has_running_session(t0 + Duration::from_secs(16)));
+        let d_wait = tracker.active_display(t0 + Duration::from_secs(16)).unwrap();
+        assert_eq!(d_wait.phase, TaskPhase::Waiting);
+        assert_eq!(d_wait.label, "build agent audit");
+
+        // Session C starts at t0 + 20s and goes silent past RUNNING_SESSION_TTL (180s) ->
+        // expires out of running so hover falls back to latest non-running session (never stuck Working!).
+        tracker.observe(
+            &TaskUpdate {
+                provider: "claude_code".to_string(),
+                session_key: Some("claude:sess-c".to_string()),
+                phase: TaskPhase::Starting,
+                ticket: None,
+                topic: Some("abandoned chat".to_string()),
+                action: None,
+                snag: None,
+                commit_subject: None,
+                cwd_hint: None,
+            },
+            t0 + Duration::from_secs(20),
+        );
+        assert_eq!(
+            tracker.next_running_expiry(t0 + Duration::from_secs(25)),
+            Some(t0 + Duration::from_secs(20) + RUNNING_SESSION_TTL)
+        );
+        let after_ttl = t0 + Duration::from_secs(20) + RUNNING_SESSION_TTL + Duration::from_secs(1);
+        assert!(!tracker.has_running_session(after_ttl));
+        let d_expired = tracker.active_display(after_ttl).unwrap();
+        assert_ne!(d_expired.label, "abandoned chat");
+        assert!(!d_expired.phase.is_running());
+
+        // Blank TaskUpdate must not wipe out active_display
+        tracker.observe(
+            &TaskUpdate {
+                provider: "claude_desktop".to_string(),
+                session_key: None,
+                phase: TaskPhase::Finished,
+                ticket: None,
+                topic: None,
+                action: None,
+                snag: None,
+                commit_subject: None,
+                cwd_hint: None,
+            },
+            after_ttl + Duration::from_secs(1),
+        );
+        assert!(tracker.active_display(after_ttl + Duration::from_secs(2)).is_some());
+    }
+
+    #[test]
+    fn unscoped_codex_history_starting_is_reconciled_into_scoped_session() {
+        let t0 = Instant::now();
+        let mut tracker = SessionTaskTracker::default();
+
+        // Unscoped prompt from Codex history.jsonl (session_key == None)
+        tracker.observe(
+            &TaskUpdate {
+                provider: "codex".to_string(),
+                session_key: None,
+                phase: TaskPhase::Starting,
+                ticket: Some("COD-77".to_string()),
+                topic: Some("refactor parser".to_string()),
+                action: None,
+                snag: None,
+                commit_subject: None,
+                cwd_hint: None,
+            },
+            t0,
+        );
+        assert!(tracker.has_running_session(t0 + Duration::from_secs(1)));
+
+        // Scoped rollout session finishes -> inherits COD-77 & clears unscoped Starting orphan!
+        let (ctx, _) = tracker.observe(
+            &TaskUpdate {
+                provider: "codex".to_string(),
+                session_key: Some("codex:rollout-1".to_string()),
+                phase: TaskPhase::Finished,
+                ticket: None,
+                topic: None,
+                action: None,
+                snag: None,
+                commit_subject: None,
+                cwd_hint: None,
+            },
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(ctx.ticket.as_deref(), Some("COD-77"));
+        assert_eq!(ctx.topic.as_deref(), Some("refactor parser"));
+        assert!(
+            !tracker.has_running_session(t0 + Duration::from_secs(6)),
+            "unscoped history.jsonl Starting entry must be consumed so Codex is not stuck running"
+        );
     }
 }

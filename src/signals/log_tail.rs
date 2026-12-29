@@ -1,8 +1,8 @@
 use crate::game::TaskSignalKind;
 use crate::signals::adapters::{parse_log_line_details, parse_log_line_from_map};
 use crate::signals::task_context::{
-    TaskPhase, TaskUpdate, ToolAction, classify_snag, classify_tool_call, extract_ticket,
-    extract_topic, unwrap_user_prompt,
+    RUNNING_SESSION_TTL, TaskPhase, TaskUpdate, ToolAction, classify_snag, classify_tool_call,
+    extract_ticket, extract_topic, unwrap_user_prompt,
 };
 use crate::signals::{SignalEvent, SignalSource};
 use serde_json::Value;
@@ -18,6 +18,11 @@ pub const MAX_ACTIVE_FILES: usize = 16;
 pub const MAX_PARTIAL_LINE_BYTES: usize = 256 * 1024;
 /// Maximum bytes read from a single JSONL file per poll tick.
 const MAX_READ_BYTES_PER_POLL: usize = 512 * 1024;
+/// Bounded tail window scanned once at startup for recently modified JSONL files to backfill
+/// the active session's topic and current phase without replaying EXP.
+const MAX_BACKFILL_TAIL_BYTES: u64 = 256 * 1024;
+/// Bounded head window peeked at startup only if a long active JSONL's tail lacked `Starting`.
+const MAX_BACKFILL_HEAD_BYTES: usize = 64 * 1024;
 /// Maximum whole-file Gemini `.json` size loaded into memory (8 MiB).
 pub const MAX_GEMINI_JSON_BYTES: u64 = 8 * 1024 * 1024;
 /// Entry count threshold above which `SessionCooldownFilter` prunes expired keys.
@@ -111,6 +116,14 @@ struct GeminiJsonBaseline {
     errors: usize,
 }
 
+/// Read-only task snapshot backfilled from a recently modified transcript file at seed time
+/// (never awards EXP or emits speech; `age` preserves the file's real modification time).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeededTask {
+    pub update: TaskUpdate,
+    pub age: Duration,
+}
+
 #[derive(Debug, Clone)]
 struct GeminiJsonSnapshot {
     baseline: GeminiJsonBaseline,
@@ -118,6 +131,7 @@ struct GeminiJsonSnapshot {
     latest_user_prompt: Option<String>,
     latest_tool_action: Option<(ToolAction, Option<PathBuf>)>,
     latest_error_text: Option<String>,
+    latest_phase: Option<TaskPhase>,
 }
 
 /// Shared incremental file-tail state machine used by both CLI adapters and the GUI connector daemon.
@@ -137,6 +151,7 @@ pub struct ProviderLogTracker {
     seeded: bool,
     tracked: HashMap<PathBuf, TrackedFile>,
     watched_dirs: HashMap<PathBuf, Option<SystemTime>>,
+    pending_seeds: Vec<SeededTask>,
     reconcile_backoff: Duration,
     last_reconcile: Instant,
     pub metrics: LogTailMetrics,
@@ -157,6 +172,7 @@ impl ProviderLogTracker {
             seeded: false,
             tracked: HashMap::new(),
             watched_dirs: HashMap::new(),
+            pending_seeds: Vec::new(),
             reconcile_backoff: RECONCILE_MIN_BACKOFF,
             last_reconcile: now,
             metrics: LogTailMetrics::default(),
@@ -165,6 +181,11 @@ impl ProviderLogTracker {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Drains read-only task snapshots backfilled from recently modified transcripts at seed time.
+    pub fn take_seeded_tasks(&mut self) -> Vec<SeededTask> {
+        std::mem::take(&mut self.pending_seeds)
     }
 
     /// Enables or disables tracking for this provider.
@@ -178,6 +199,7 @@ impl ProviderLogTracker {
         self.seeded = false;
         self.tracked.clear();
         self.watched_dirs.clear();
+        self.pending_seeds.clear();
         self.reconcile_backoff = RECONCILE_MIN_BACKOFF;
     }
 
@@ -188,6 +210,7 @@ impl ProviderLogTracker {
             self.seeded = false;
             self.tracked.clear();
             self.watched_dirs.clear();
+            self.pending_seeds.clear();
             self.reconcile_backoff = RECONCILE_MIN_BACKOFF;
         }
     }
@@ -209,7 +232,7 @@ impl ProviderLogTracker {
         }
 
         if !self.seeded {
-            self.seed_all(now);
+            self.seed_all(now, custom_ticket_pattern);
             return (Vec::new(), Vec::new());
         }
 
@@ -237,7 +260,7 @@ impl ProviderLogTracker {
                         self.watched_dirs.insert(root.clone(), meta.modified().ok());
                         changed_dirs.push(root);
                     } else if meta.is_file() && is_target_log_file(&root, self.adapter_key) {
-                        self.register_discovered_file(root, &meta, false, now);
+                        self.register_discovered_file(root, &meta, false, now, custom_ticket_pattern);
                     }
                 }
             }
@@ -246,7 +269,7 @@ impl ProviderLogTracker {
         let mut discovered_any = false;
         for dir in changed_dirs {
             let depth = dir_depth_from_roots(&self.roots, &dir);
-            if self.scan_single_dir(&dir, depth, false, now) {
+            if self.scan_single_dir(&dir, depth, false, now, custom_ticket_pattern) {
                 discovered_any = true;
             }
         }
@@ -258,7 +281,7 @@ impl ProviderLogTracker {
             // Low-frequency bounded reconciliation with exponential backoff (10s -> 20s -> 40s -> 60s)
             self.last_reconcile = now;
             self.metrics.reconcile_walks += 1;
-            let found_new = self.reconcile_tree(now);
+            let found_new = self.reconcile_tree(now, custom_ticket_pattern);
             if found_new {
                 self.reconcile_backoff = RECONCILE_MIN_BACKOFF;
             } else {
@@ -317,9 +340,10 @@ impl ProviderLogTracker {
         (events, task_updates)
     }
 
-    fn seed_all(&mut self, now: Instant) {
+    fn seed_all(&mut self, now: Instant, custom_ticket_pattern: Option<&str>) {
         self.tracked.clear();
         self.watched_dirs.clear();
+        self.pending_seeds.clear();
 
         let mut candidates: Vec<(SystemTime, PathBuf, fs::Metadata)> = Vec::new();
         for root in self.roots.clone() {
@@ -341,7 +365,7 @@ impl ProviderLogTracker {
         candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
         candidates.truncate(MAX_ACTIVE_FILES);
         for (_, path, meta) in candidates {
-            self.register_discovered_file(path, &meta, true, now);
+            self.register_discovered_file(path, &meta, true, now, custom_ticket_pattern);
         }
 
         self.seeded = true;
@@ -371,7 +395,7 @@ impl ProviderLogTracker {
                 continue;
             };
             if meta.is_dir() {
-                if is_symlink {
+                if is_symlink || is_ignored_provider_dir(&path, self.adapter_key) {
                     continue;
                 }
                 self.walk_for_candidates(&path, depth + 1, candidates);
@@ -382,7 +406,14 @@ impl ProviderLogTracker {
         }
     }
 
-    fn scan_single_dir(&mut self, dir: &Path, depth: usize, seed_at_eof: bool, now: Instant) -> bool {
+    fn scan_single_dir(
+        &mut self,
+        dir: &Path,
+        depth: usize,
+        seed_at_eof: bool,
+        now: Instant,
+        custom_ticket_pattern: Option<&str>,
+    ) -> bool {
         if depth > 4 {
             return false;
         }
@@ -399,13 +430,14 @@ impl ProviderLogTracker {
                 continue;
             };
             if meta.is_dir() {
-                if is_symlink || depth >= 4 {
+                if is_symlink || depth >= 4 || is_ignored_provider_dir(&path, self.adapter_key) {
                     continue;
                 }
                 if !self.watched_dirs.contains_key(&path) {
                     let dmtime = meta.modified().ok();
                     self.watched_dirs.insert(path.clone(), dmtime);
-                    if self.scan_single_dir(&path, depth + 1, seed_at_eof, now) {
+                    if self.scan_single_dir(&path, depth + 1, seed_at_eof, now, custom_ticket_pattern)
+                    {
                         found_new = true;
                     }
                 }
@@ -414,14 +446,20 @@ impl ProviderLogTracker {
                 let fresh = meta
                     .modified()
                     .is_ok_and(|t| is_fresh_file(t, now_sys));
-                self.register_discovered_file(path, &meta, seed_at_eof || !fresh, now);
+                self.register_discovered_file(
+                    path,
+                    &meta,
+                    seed_at_eof || !fresh,
+                    now,
+                    custom_ticket_pattern,
+                );
                 found_new = true;
             }
         }
         found_new
     }
 
-    fn reconcile_tree(&mut self, now: Instant) -> bool {
+    fn reconcile_tree(&mut self, now: Instant, custom_ticket_pattern: Option<&str>) -> bool {
         let mut candidates: Vec<(SystemTime, PathBuf, fs::Metadata)> = Vec::new();
         for root in self.roots.clone() {
             self.metrics.file_stats += 1;
@@ -446,7 +484,7 @@ impl ProviderLogTracker {
                 let fresh = meta
                     .modified()
                     .is_ok_and(|t| is_fresh_file(t, now_sys));
-                self.register_discovered_file(path, &meta, !fresh, now);
+                self.register_discovered_file(path, &meta, !fresh, now, custom_ticket_pattern);
                 found_new = true;
             }
         }
@@ -459,9 +497,18 @@ impl ProviderLogTracker {
         meta: &fs::Metadata,
         seed_at_eof: bool,
         now: Instant,
+        custom_ticket_pattern: Option<&str>,
     ) {
         let identity = FileIdentity::from_meta(&path, meta);
         let file_mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let recent_seed_age = if seed_at_eof {
+            SystemTime::now()
+                .duration_since(file_mtime)
+                .ok()
+                .filter(|&age| age <= RUNNING_SESSION_TTL)
+        } else {
+            None
+        };
         let mut canonical_session_id = initial_canonical_session_id(&path, self.adapter_key);
         let whole_json = is_whole_json_file(&path);
 
@@ -472,8 +519,19 @@ impl ProviderLogTracker {
                     let len = meta.len();
                     let snap = read_and_parse_gemini_json(&path, &mut self.metrics);
                     if let Some(s) = snap {
-                        if let Some(sid) = s.session_id {
-                            canonical_session_id = Some(sid);
+                        if let Some(ref sid) = s.session_id {
+                            canonical_session_id = Some(sid.clone());
+                        }
+                        if let Some(age) = recent_seed_age
+                            && let Some(seeded) = build_seeded_gemini_task(
+                                &self.provider_id,
+                                canonical_session_id.as_deref(),
+                                &s,
+                                age,
+                                custom_ticket_pattern,
+                            )
+                        {
+                            self.pending_seeds.push(seeded);
                         }
                         (0, None, mtime, len, Some(s.baseline), None)
                     } else {
@@ -502,6 +560,27 @@ impl ProviderLogTracker {
                 } else {
                     None
                 };
+                if let Some(age) = recent_seed_age
+                    && len > 0
+                    && !is_codex_history_path(&path)
+                {
+                    let (backfilled_sid, seeded_opt) = backfill_recent_jsonl_task(
+                        &self.provider_id,
+                        self.adapter_key,
+                        &path,
+                        len,
+                        canonical_session_id.as_deref(),
+                        age,
+                        custom_ticket_pattern,
+                        &mut self.metrics,
+                    );
+                    if let Some(sid) = backfilled_sid {
+                        canonical_session_id = Some(sid);
+                    }
+                    if let Some(seeded) = seeded_opt {
+                        self.pending_seeds.push(seeded);
+                    }
+                }
                 (len, prefix, None, 0, None, meta.modified().ok())
             } else {
                 (0, None, None, 0, None, None)
@@ -579,7 +658,9 @@ impl ProviderLogTracker {
         tf.whole_json_mtime = mtime;
         tf.whole_json_len = len;
         tf.last_activity = now;
-        tf.canonical_session_id = snap.session_id;
+        if let Some(sid) = snap.session_id {
+            tf.canonical_session_id = Some(sid);
+        }
 
         let Some(prev) = tf.whole_json_counts else {
             // Baseline established after a partial seed file became valid JSON.
@@ -1060,8 +1141,10 @@ impl DesktopActivityTracker {
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
+            let fname = entry.file_name();
+            let fname_str = fname.to_string_lossy();
             if meta.is_dir() {
-                if is_symlink || depth >= 2 {
+                if is_symlink || depth >= 2 || is_ignored_desktop_dir(&fname_str) {
                     continue;
                 }
                 let child = entry.path();
@@ -1069,7 +1152,8 @@ impl DesktopActivityTracker {
                     self.dir_mtimes.insert(child.clone(), meta.modified().ok());
                 }
                 self.walk_dir_mtime(&child, depth + 1, record_dirs, visited, best);
-            } else if let Ok(mtime) = meta.modified()
+            } else if !is_ignored_desktop_file(&fname_str)
+                && let Ok(mtime) = meta.modified()
                 && best.map(|b| mtime > b).unwrap_or(true)
             {
                 *best = Some(mtime);
@@ -1108,6 +1192,7 @@ fn parse_gemini_json_snapshot(raw: &str) -> Option<GeminiJsonSnapshot> {
         latest_user_prompt: None,
         latest_tool_action: None,
         latest_error_text: None,
+        latest_phase: None,
     };
     collect_gemini_value(&val, &mut snap);
     Some(snap)
@@ -1120,6 +1205,7 @@ fn collect_gemini_value(val: &Value, snap: &mut GeminiJsonSnapshot) {
             let role = map.get("role").and_then(Value::as_str);
             if matches!(ty, Some("user")) || matches!(role, Some("user")) {
                 snap.baseline.user_msgs += 1;
+                snap.latest_phase = Some(TaskPhase::Starting);
                 if let Some(txt) = map
                     .get("content")
                     .or_else(|| map.get("text"))
@@ -1129,13 +1215,16 @@ fn collect_gemini_value(val: &Value, snap: &mut GeminiJsonSnapshot) {
                     snap.latest_user_prompt = Some(txt.to_string());
                 }
             }
-            if matches!(ty, Some("gemini")) || matches!(role, Some("model")) {
+            let is_model_turn = matches!(ty, Some("gemini")) || matches!(role, Some("model"));
+            if is_model_turn {
                 snap.baseline.turns += 1;
             }
+            let mut saw_tool_in_obj = false;
             for key in ["toolCalls", "functionCall"] {
                 if let Some(val) = map.get(key) {
                     match val {
                         Value::Array(arr) if !arr.is_empty() => {
+                            saw_tool_in_obj = true;
                             snap.baseline.tools += arr.len();
                             if let Some(last) = arr.last() {
                                 let name =
@@ -1146,6 +1235,7 @@ fn collect_gemini_value(val: &Value, snap: &mut GeminiJsonSnapshot) {
                             }
                         }
                         Value::Object(_) => {
+                            saw_tool_in_obj = true;
                             snap.baseline.tools += 1;
                             let name = val.get("name").and_then(Value::as_str).unwrap_or("tool");
                             let args = val.get("args").or_else(|| val.get("arguments"));
@@ -1155,6 +1245,11 @@ fn collect_gemini_value(val: &Value, snap: &mut GeminiJsonSnapshot) {
                     }
                 }
             }
+            if saw_tool_in_obj {
+                snap.latest_phase = Some(TaskPhase::Doing);
+            } else if is_model_turn {
+                snap.latest_phase = Some(TaskPhase::Finished);
+            }
             if map.get("isError").and_then(Value::as_bool) == Some(true)
                 || map
                     .get("status")
@@ -1162,6 +1257,7 @@ fn collect_gemini_value(val: &Value, snap: &mut GeminiJsonSnapshot) {
                     .is_some_and(|s| s.eq_ignore_ascii_case("error"))
             {
                 snap.baseline.errors += 1;
+                snap.latest_phase = Some(TaskPhase::HitSnag);
                 snap.latest_error_text = map
                     .get("error")
                     .or_else(|| map.get("content"))
@@ -1342,12 +1438,399 @@ fn extract_codex_filename_uuid(path: &Path) -> Option<String> {
     is_uuid_str(candidate).then(|| candidate.to_string())
 }
 
-fn initial_canonical_session_id(path: &Path, adapter_key: &str) -> Option<String> {
-    if adapter_key == "codex" {
-        extract_codex_filename_uuid(path)
-    } else {
-        None
+fn extract_trailing_uuid(stem: &str) -> Option<String> {
+    if is_uuid_str(stem) {
+        return Some(stem.to_string());
     }
+    if stem.len() > 36 {
+        let split = stem.len() - 36;
+        if matches!(stem.as_bytes()[split - 1], b'-' | b'_') {
+            let candidate = &stem[split..];
+            if is_uuid_str(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the canonical Antigravity conversation ID from
+/// `~/.gemini/antigravity/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`
+/// (or `<conversation-id>/.system_generated/...`, or `<uuid>/transcript.jsonl`).
+fn extract_agy_session_id(path: &Path) -> Option<String> {
+    let comps: Vec<&str> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+
+    // 1. Canonical `~/.gemini/antigravity/brain/<conversation-id>/...`
+    if let Some(brain_idx) = comps.iter().rposition(|&c| c == "brain")
+        && let Some(&conv) = comps.get(brain_idx + 1)
+        && !conv.is_empty()
+        && !matches!(conv, ".system_generated" | "logs" | "transcript.jsonl")
+    {
+        return Some(conv.to_string());
+    }
+
+    // 2. `<conversation-id>/.system_generated/logs/transcript.jsonl`
+    if let Some(sys_idx) = comps.iter().rposition(|&c| c == ".system_generated")
+        && sys_idx > 0
+    {
+        let conv = comps[sys_idx - 1];
+        if !conv.is_empty() && !matches!(conv, "brain" | "logs") {
+            return Some(conv.to_string());
+        }
+    }
+
+    // 3. Any UUID ancestor directory (e.g. `<tmp>/<uuid>/transcript.jsonl`)
+    if let Some(&uuid_dir) = comps
+        .iter()
+        .rev()
+        .skip(1)
+        .find(|&&c| is_uuid_str(c))
+    {
+        return Some(uuid_dir.to_string());
+    }
+
+    None
+}
+
+fn initial_canonical_session_id(path: &Path, adapter_key: &str) -> Option<String> {
+    match adapter_key {
+        "codex" => extract_codex_filename_uuid(path),
+        "agy" => extract_agy_session_id(path),
+        "claude" => {
+            let stem = path.file_stem()?.to_str()?;
+            is_uuid_str(stem).then(|| stem.to_string())
+        }
+        "gemini" => {
+            let stem = path.file_stem()?.to_str()?;
+            extract_trailing_uuid(stem)
+        }
+        _ => None,
+    }
+}
+
+fn is_codex_history_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "history.jsonl")
+}
+
+fn is_ignored_provider_dir(path: &Path, adapter_key: &str) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    match adapter_key {
+        // Claude Code stores subagent transcripts under `<session-uuid>/subagents/agent-*.jsonl`
+        // carrying the parent's `sessionId`; skipping them prevents subagent turns from marking
+        // the parent session Finished prematurely or hijacking the hover card.
+        "claude" => name.eq_ignore_ascii_case("subagents"),
+        // Gemini CLI stores non-chat checkpoints under `~/.gemini/tmp/<hash>/checkpoints/`.
+        "gemini" => name.eq_ignore_ascii_case("checkpoints"),
+        _ => false,
+    }
+}
+
+fn path_has_dir_component(path: &Path, target: &str) -> bool {
+    path.parent().is_some_and(|p| {
+        p.components().any(|c| match c {
+            std::path::Component::Normal(s) => s.to_str().is_some_and(|n| n.eq_ignore_ascii_case(target)),
+            _ => false,
+        })
+    })
+}
+
+/// Returns `true` for Electron / OS cache, telemetry, preference, lock, and background keepalive
+/// directories inside Claude Desktop & ChatGPT Desktop application data folders.
+pub fn is_ignored_desktop_dir(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "cache"
+            | "caches"
+            | "code cache"
+            | "gpucache"
+            | "dawncache"
+            | "dawngraphitecache"
+            | "dawnwebgpucache"
+            | "shadercache"
+            | "crashpad"
+            | "crashreporter"
+            | "sentry"
+            | "network"
+            | "service worker"
+            | "shared dictionary"
+            | "blob_storage"
+            | "dictionaries"
+            | "extensions"
+            | "backups"
+            | "updates"
+            | "updater"
+            | "shipit"
+            | "claude-code-vm"
+            | "vm_bundles"
+            | "fontconfig"
+            | "tmp"
+            | "temp"
+    )
+}
+
+/// Returns `true` for noisy Electron / OS files (cookies, prefs, window state, focus logs,
+/// MCP keepalives, auto-updater logs, lock/temp files) that mutate even when idle.
+pub fn is_ignored_desktop_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "cookies"
+            | "cookies-journal"
+            | "preferences"
+            | "local state"
+            | "window-state.json"
+            | "config.json"
+            | "claude_desktop_config.json"
+            | "transportsecurity"
+            | "dips"
+            | "dips-wal"
+            | "dips-shm"
+            | "trust tokens"
+            | "trust tokens-journal"
+            | "network persistent state"
+            | "reporting and nel"
+            | "reporting and nel-journal"
+            | "singletonlock"
+            | "singletoncookie"
+            | "singletonsocket"
+            | "lock"
+            | "log"
+            | "log.old"
+            | "main.log"
+            | "renderer.log"
+            | "window.log"
+            | "browser.log"
+            | "gpu.log"
+            | ".ds_store"
+            | "thumbs.db"
+    ) {
+        return true;
+    }
+    if lower.starts_with("mcp")
+        || lower.starts_with("updater")
+        || lower.starts_with("auto-update")
+        || lower.starts_with("squirrel")
+        || lower.starts_with("shipit")
+        || lower.starts_with("crash")
+        || lower.starts_with("singleton")
+    {
+        return true;
+    }
+    matches!(
+        Path::new(&lower).extension().and_then(|e| e.to_str()),
+        Some("tmp" | "bak" | "lock" | "lck" | "pid" | "dmp" | "crash")
+    )
+}
+
+fn build_seeded_gemini_task(
+    provider_id: &str,
+    canonical_session_id: Option<&str>,
+    snap: &GeminiJsonSnapshot,
+    age: Duration,
+    custom_ticket_pattern: Option<&str>,
+) -> Option<SeededTask> {
+    let phase = snap.latest_phase?;
+    let (ticket, topic) = match snap.latest_user_prompt.as_deref() {
+        Some(raw_p) => {
+            let unwrapped = unwrap_user_prompt(raw_p);
+            let tk = extract_ticket(&unwrapped, custom_ticket_pattern);
+            let tp = extract_topic(&unwrapped, tk.as_deref());
+            (tk, tp)
+        }
+        None => (None, None),
+    };
+    let (action, cwd_hint) = match &snap.latest_tool_action {
+        Some((a, c)) => (Some(a.clone()), c.clone()),
+        None => (None, None),
+    };
+    if ticket.is_none() && topic.is_none() && action.is_none() && cwd_hint.is_none() {
+        return None;
+    }
+    Some(SeededTask {
+        update: TaskUpdate {
+            provider: provider_id.to_string(),
+            session_key: canonical_session_key(provider_id, canonical_session_id),
+            phase,
+            ticket,
+            topic,
+            action,
+            snag: None,
+            commit_subject: None,
+            cwd_hint,
+        },
+        age,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backfill_recent_jsonl_task(
+    provider_id: &str,
+    adapter_key: &'static str,
+    path: &Path,
+    file_len: u64,
+    initial_sid: Option<&str>,
+    age: Duration,
+    custom_ticket_pattern: Option<&str>,
+    metrics: &mut LogTailMetrics,
+) -> (Option<String>, Option<SeededTask>) {
+    let Ok(mut file) = File::open(path) else {
+        return (None, None);
+    };
+
+    let tail_start = file_len.saturating_sub(MAX_BACKFILL_TAIL_BYTES);
+    if file.seek(SeekFrom::Start(tail_start)).is_err() {
+        return (None, None);
+    }
+    let tail_len = (file_len - tail_start) as usize;
+    let mut tail_buf = vec![0u8; tail_len];
+    metrics.file_reads += 1;
+    let Ok(n) = file.read(&mut tail_buf) else {
+        return (None, None);
+    };
+    tail_buf.truncate(n);
+    metrics.bytes_read += n as u64;
+
+    let tail_slice = if tail_start > 0 {
+        match tail_buf.iter().position(|&b| b == b'\n') {
+            Some(nl) => &tail_buf[nl + 1..],
+            None => &[][..],
+        }
+    } else {
+        &tail_buf[..]
+    };
+
+    struct BackfillState {
+        sid: Option<String>,
+        ticket: Option<String>,
+        topic: Option<String>,
+        action: Option<ToolAction>,
+        cwd_hint: Option<PathBuf>,
+        phase: Option<TaskPhase>,
+    }
+
+    let mut st = BackfillState {
+        sid: initial_sid.map(str::to_string),
+        ticket: None,
+        topic: None,
+        action: None,
+        cwd_hint: None,
+        phase: None,
+    };
+
+    let apply_slice = |state: &mut BackfillState, bytes: &[u8], update_phase: bool| {
+        let text = String::from_utf8_lossy(bytes);
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            let (_, extracted_session) = extract_json_event_and_session_from_map(&map);
+            if initial_sid.is_none()
+                && let Some(s) = extracted_session
+                && (update_phase || state.sid.is_none())
+            {
+                state.sid = Some(s);
+            }
+            let sk = canonical_session_key(provider_id, state.sid.as_deref());
+            let parsed =
+                parse_log_line_from_map(adapter_key, provider_id, sk, &map, custom_ticket_pattern);
+            let Some(upd) = parsed.task_update else {
+                continue;
+            };
+            if upd.cwd_hint.is_some() && (update_phase || state.cwd_hint.is_none()) {
+                state.cwd_hint = upd.cwd_hint;
+            }
+            match upd.phase {
+                TaskPhase::Starting => {
+                    if let Some(tk) = upd.ticket {
+                        state.ticket = Some(tk);
+                    } else if upd.topic.is_some() {
+                        state.ticket = None;
+                    }
+                    if let Some(tp) = upd.topic {
+                        state.topic = Some(tp);
+                    }
+                    if update_phase {
+                        state.action = None;
+                        state.phase = Some(TaskPhase::Starting);
+                    }
+                }
+                TaskPhase::Doing => {
+                    if update_phase {
+                        if let Some(act) = upd.action {
+                            state.action = Some(act);
+                        }
+                        state.phase = Some(TaskPhase::Doing);
+                    }
+                }
+                other => {
+                    if update_phase {
+                        state.phase = Some(other);
+                    }
+                }
+            }
+        }
+    };
+
+    apply_slice(&mut st, tail_slice, true);
+
+    // If a long active session's user prompt scrolled past the 256 KiB tail window, peek the
+    // first 64 KiB for the initial prompt/ticket/session_id without altering the tail's phase.
+    if st.ticket.is_none()
+        && st.topic.is_none()
+        && tail_start > 0
+        && file.seek(SeekFrom::Start(0)).is_ok()
+    {
+        let head_len = (tail_start as usize).min(MAX_BACKFILL_HEAD_BYTES);
+        let mut head_buf = vec![0u8; head_len];
+        metrics.file_reads += 1;
+        if let Ok(hn) = file.read(&mut head_buf) {
+            head_buf.truncate(hn);
+            metrics.bytes_read += hn as u64;
+            let head_slice = match head_buf.iter().rposition(|&b| b == b'\n') {
+                Some(nl) => &head_buf[..nl],
+                None => &head_buf[..],
+            };
+            apply_slice(&mut st, head_slice, false);
+        }
+    }
+
+    let Some(final_phase) = st.phase else {
+        return (st.sid, None);
+    };
+    if st.ticket.is_none() && st.topic.is_none() && st.action.is_none() && st.cwd_hint.is_none() {
+        return (st.sid, None);
+    }
+
+    let seeded = SeededTask {
+        update: TaskUpdate {
+            provider: provider_id.to_string(),
+            session_key: canonical_session_key(provider_id, st.sid.as_deref()),
+            phase: final_phase,
+            ticket: st.ticket,
+            topic: st.topic,
+            action: st.action,
+            snag: None,
+            commit_subject: None,
+            cwd_hint: st.cwd_hint,
+        },
+        age,
+    };
+    (st.sid, Some(seeded))
 }
 
 fn canonical_session_key(provider_id: &str, canonical_session_id: Option<&str>) -> Option<String> {
@@ -1374,9 +1857,30 @@ pub fn is_target_log_file(path: &Path, adapter_key: &str) -> bool {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     match adapter_key {
-        "claude" | "codex" => ext == "jsonl",
+        "claude" => ext == "jsonl" && !path_has_dir_component(path, "subagents"),
+        "codex" => ext == "jsonl",
         "agy" => name == "transcript.jsonl",
-        "gemini" => ext == "json" || ext == "jsonl",
+        "gemini" => {
+            if ext == "jsonl" {
+                return true;
+            }
+            if ext != "json" || path_has_dir_component(path, "checkpoints") {
+                return false;
+            }
+            let lower = name.to_ascii_lowercase();
+            !matches!(
+                lower.as_str(),
+                "logs.json"
+                    | "settings.json"
+                    | "config.json"
+                    | "state.json"
+                    | "package.json"
+                    | "tsconfig.json"
+                    | "manifest.json"
+            ) && !lower.starts_with("telemetry")
+                && !lower.starts_with("mcp")
+                && !lower.ends_with(".checkpoint.json")
+        }
         _ => false,
     }
 }
@@ -2086,5 +2590,226 @@ mod tests {
         assert!(tracker.poll(t0 + Duration::from_secs(2)).is_empty());
         assert_eq!(tracker.metrics.file_reads, 0);
         assert_eq!(tracker.metrics.bytes_read, 0);
+    }
+
+    #[test]
+    fn antigravity_two_sessions_isolate_keys_and_hover_card_prefers_running_session() {
+        use crate::signals::task_context::SessionTaskTracker;
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+        let brain = tmp.path().join("brain");
+        let uuid1 = "11111111-1111-4111-8111-111111111111";
+        let uuid2 = "22222222-2222-4222-8222-222222222222";
+        let log1 = brain
+            .join(uuid1)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        let log2 = brain
+            .join(uuid2)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        fs::create_dir_all(log1.parent().unwrap()).unwrap();
+        fs::create_dir_all(log2.parent().unwrap()).unwrap();
+        fs::write(&log1, "").unwrap();
+        fs::write(&log2, "").unwrap();
+
+        let t0 = Instant::now();
+        let mut tracker =
+            ProviderLogTracker::new("antigravity", "agy", vec![brain.clone()], t0);
+        tracker.set_enabled(true);
+        let _ = tracker.poll_with_tasks(t0, None);
+
+        // Session 1 starts "run local ci to check", runs a tool, then finishes.
+        {
+            let mut f1 = fs::OpenOptions::new().append(true).open(&log1).unwrap();
+            writeln!(
+                f1,
+                r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nrun local ci to check\n</USER_REQUEST>"}}"#
+            )
+            .unwrap();
+            writeln!(
+                f1,
+                r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Local CI passed!"}}"#
+            )
+            .unwrap();
+        }
+        // Session 2 starts "fix agent hover state" and runs an active tool call.
+        {
+            let mut f2 = fs::OpenOptions::new().append(true).open(&log2).unwrap();
+            writeln!(
+                f2,
+                r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>\nfix agent hover state\n</USER_REQUEST>"}}"#
+            )
+            .unwrap();
+            writeln!(
+                f2,
+                r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","tool_calls":[{{"name":"edit_file","args":{{"Path":"/repo/src/signals/log_tail.rs"}}}}]}}"#
+            )
+            .unwrap();
+        }
+
+        let t1 = t0 + Duration::from_secs(2);
+        let (evs, upds) = tracker.poll_with_tasks(t1, None);
+        let expected_k1 = format!("agy:{}", hash_hex(uuid1));
+        let expected_k2 = format!("agy:{}", hash_hex(uuid2));
+        assert_ne!(expected_k1, expected_k2);
+
+        let mut task_tracker = SessionTaskTracker::default();
+        for u in &upds {
+            task_tracker.observe(u, t1);
+        }
+        for ev in &evs {
+            if let Some(ref u) = ev.task_update {
+                task_tracker.observe(u, t1);
+            }
+        }
+        assert!(evs.iter().any(|e| e.session_key.as_deref() == Some(expected_k1.as_str())));
+        assert!(evs.iter().any(|e| e.session_key.as_deref() == Some(expected_k2.as_str())));
+
+        // Even if Session 1 finishes AFTER Session 2's tool step, Session 2 (still running!) MUST win on hover card!
+        {
+            let mut f1 = fs::OpenOptions::new().append(true).open(&log1).unwrap();
+            writeln!(
+                f1,
+                r#"{{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"All green!"}}"#
+            )
+            .unwrap();
+        }
+        let t2 = t1 + Duration::from_secs(5);
+        let (evs2, upds2) = tracker.poll_with_tasks(t2, None);
+        for u in &upds2 {
+            task_tracker.observe(u, t2);
+        }
+        for ev in &evs2 {
+            if let Some(ref u) = ev.task_update {
+                task_tracker.observe(u, t2);
+            }
+        }
+
+        let display = task_tracker
+            .active_display(t2)
+            .expect("running session 2 must be displayed");
+        assert_eq!(display.phase, TaskPhase::Doing);
+        assert!(
+            display.label.contains("fix agent hover state"),
+            "hover card must display running session 2, not finished session 1: {:?}",
+            display
+        );
+        assert_eq!(display.other_running_count, 0);
+    }
+
+    #[test]
+    fn mid_session_startup_backfill_recovers_topic_and_phase_with_zero_exp_replay() {
+        let tmp = TempDir::new().unwrap();
+        let brain = tmp.path().join("brain");
+        let uuid = "33333333-3333-4333-8333-333333333333";
+        let log = brain
+            .join(uuid)
+            .join(".system_generated")
+            .join("logs")
+            .join("transcript.jsonl");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+
+        // Write a >256 KiB active transcript whose initial USER_INPUT is at the head and latest
+        // PLANNER_RESPONSE(tool_calls) is at the tail (already running when PokeCompanion launches).
+        let mut body = String::from(
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nFix PROJ-888 hover card race\\n</USER_REQUEST>\"}\n",
+        );
+        let filler = format!(
+            "{{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"content\":\"{}\"}}\n",
+            "x".repeat(4096)
+        );
+        for _ in 0..70 {
+            body.push_str(&filler);
+        }
+        body.push_str(
+            "{\"step_index\":72,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"\\\"cargo test\\\"\"}}]}\n",
+        );
+        assert!(body.len() as u64 > MAX_BACKFILL_TAIL_BYTES);
+        fs::write(&log, &body).unwrap();
+
+        let t0 = Instant::now();
+        let mut tracker = ProviderLogTracker::new("antigravity", "agy", vec![brain], t0);
+        tracker.set_enabled(true);
+
+        // Seed tick MUST emit zero EXP SignalEvents and zero live TaskUpdates, while producing 1 SeededTask!
+        let (evs, upds) = tracker.poll_with_tasks(t0, None);
+        assert!(evs.is_empty(), "startup backfill must never replay EXP");
+        assert!(upds.is_empty(), "startup backfill must not emit live speech TaskUpdates");
+
+        let seeds = tracker.take_seeded_tasks();
+        assert_eq!(seeds.len(), 1);
+        let s = &seeds[0].update;
+        assert_eq!(s.phase, TaskPhase::Doing);
+        assert_eq!(s.ticket.as_deref(), Some("PROJ-888"));
+        assert_eq!(s.topic.as_deref(), Some("Fix hover card race"));
+        assert_eq!(
+            s.session_key.as_deref(),
+            Some(format!("agy:{}", hash_hex(uuid)).as_str())
+        );
+    }
+
+    #[test]
+    fn claude_subagents_and_gemini_non_chat_jsons_are_filtered_and_uuid_stems_extracted() {
+        let tmp = TempDir::new().unwrap();
+        let claude_uuid = "44444444-4444-4444-8444-444444444444";
+        let parent_log = tmp
+            .path()
+            .join("proj")
+            .join(format!("{claude_uuid}.jsonl"));
+        let subagent_log = tmp
+            .path()
+            .join("proj")
+            .join(claude_uuid)
+            .join("subagents")
+            .join("agent-sub1.jsonl");
+        assert!(is_target_log_file(&parent_log, "claude"));
+        assert!(!is_target_log_file(&subagent_log, "claude"));
+        assert_eq!(
+            initial_canonical_session_id(&parent_log, "claude").as_deref(),
+            Some(claude_uuid)
+        );
+
+        // Gemini filters out non-chat JSON metadata/checkpoints while keeping real chat sessions
+        assert!(is_target_log_file(
+            Path::new("/tmp/proj/chats/session-2026-12-29.json"),
+            "gemini"
+        ));
+        assert!(!is_target_log_file(Path::new("/tmp/proj/logs.json"), "gemini"));
+        assert!(!is_target_log_file(
+            Path::new("/tmp/proj/settings.json"),
+            "gemini"
+        ));
+        assert!(!is_target_log_file(
+            Path::new("/tmp/proj/checkpoints/snap.json"),
+            "gemini"
+        ));
+        assert!(!is_target_log_file(
+            Path::new("/tmp/proj/telemetry_cache.json"),
+            "gemini"
+        ));
+
+        // Electron desktop noise filtering
+        for dir in ["Cache", "GPUCache", "Code Cache", "Network", "Crashpad", "Sentry", "claude-code-vm"] {
+            assert!(is_ignored_desktop_dir(dir), "should ignore dir {dir}");
+        }
+        assert!(!is_ignored_desktop_dir("IndexedDB"));
+        for f in [
+            "Cookies",
+            "Preferences",
+            "window-state.json",
+            "main.log",
+            "renderer.log",
+            "mcp-server-git.log",
+            "updater.log",
+            "foo.tmp",
+            "SingletonLock",
+        ] {
+            assert!(is_ignored_desktop_file(f), "should ignore file {f}");
+        }
+        assert!(!is_ignored_desktop_file("conversation_01.ldb"));
     }
 }

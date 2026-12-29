@@ -1836,7 +1836,7 @@ fn render_connections_tab(
                         if ui
                             .checkbox(
                                 &mut fb,
-                                "Enable Active-App Presence Fallback for Claude Desktop & ChatGPT Desktop",
+                                "Award EXP for idle foreground presence in Claude Desktop & ChatGPT Desktop (optional fallback)",
                             )
                             .changed()
                         {

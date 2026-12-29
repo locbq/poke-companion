@@ -4,7 +4,7 @@ use crate::signals::hooks::integration_status;
 use crate::signals::log_tail::{
     DesktopActivityTracker, LogTailMetrics, ProviderLogTracker, SessionCooldownFilter,
 };
-use crate::signals::task_context::{TaskPhase, TaskUpdate};
+use crate::signals::task_context::TaskUpdate;
 use crate::signals::{SignalEvent, SignalSource};
 use std::collections::HashMap;
 use std::fs;
@@ -32,6 +32,9 @@ pub struct ConnectorStatus {
 pub enum ConnectorUpdate {
     Signal(SignalEvent),
     TaskActivity(TaskUpdate),
+    /// Silent read-only task backfill from a recently modified transcript at startup
+    /// (second field is the file's real modification age; never triggers EXP or speech).
+    SeedTaskActivity(TaskUpdate, Duration),
     ActiveApp(Option<&'static str>),
     Statuses(Vec<ConnectorStatus>),
 }
@@ -199,7 +202,7 @@ pub fn inspect_connectors(cfg: &ConnectionsConfig) -> Vec<ConnectorStatus> {
             "chatgpt_desktop",
             "ChatGPT Desktop",
             "macOS & Windows Desktop App",
-            "Local app activity + foreground presence",
+            "Focused local app activity (+ optional presence fallback)",
             None,
         ),
         (
@@ -213,7 +216,7 @@ pub fn inspect_connectors(cfg: &ConnectionsConfig) -> Vec<ConnectorStatus> {
             "claude_desktop",
             "Claude Desktop",
             "macOS & Windows Desktop App",
-            "Local log activity + foreground presence",
+            "Focused local app activity (+ optional presence fallback)",
             None,
         ),
         (
@@ -503,6 +506,9 @@ pub fn detect_foreground_ai_app() -> Option<&'static str> {
 pub const FOREGROUND_POLL_INTERVAL: Duration = Duration::from_secs(6);
 pub const STATUS_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 pub const MAX_FOREGROUND_TICK_SECS: u64 = 10;
+/// Grace window after an encrypted desktop app leaves the foreground during which a filtered
+/// local conversation write burst can still award EXP (e.g. switching windows right after Enter).
+pub const DESKTOP_FOCUS_GRACE: Duration = Duration::from_secs(60);
 
 /// Privacy-safe aggregate counters for connector daemon steady-state verification.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -518,6 +524,7 @@ pub struct ConnectorDaemonMetrics {
 struct DesktopBurstState {
     tracker: DesktopActivityTracker,
     last_award: Option<Instant>,
+    last_focused_at: Option<Instant>,
     foreground_secs: u64,
 }
 
@@ -534,6 +541,8 @@ pub struct ConnectorDaemonState {
     custom_ticket_pattern: Option<String>,
     pub hook_reads: usize,
     pub child_processes: usize,
+    #[cfg(test)]
+    test_fg_override: Option<Option<&'static str>>,
 }
 
 impl ConnectorDaemonState {
@@ -557,6 +566,7 @@ impl ConnectorDaemonState {
                     DesktopBurstState {
                         tracker: DesktopActivityTracker::new(roots, now),
                         last_award: None,
+                        last_focused_at: None,
                         foreground_secs: 0,
                     },
                 )
@@ -575,6 +585,8 @@ impl ConnectorDaemonState {
             custom_ticket_pattern: None,
             hook_reads: 0,
             child_processes: 0,
+            #[cfg(test)]
+            test_fg_override: None,
         }
     }
 
@@ -657,6 +669,9 @@ impl ConnectorDaemonState {
             }
             let (events, task_updates) =
                 tr.poll_with_tasks(now, self.custom_ticket_pattern.as_deref());
+            for seeded in tr.take_seeded_tasks() {
+                updates.push(ConnectorUpdate::SeedTaskActivity(seeded.update, seeded.age));
+            }
             for upd in task_updates {
                 updates.push(ConnectorUpdate::TaskActivity(upd));
             }
@@ -670,19 +685,33 @@ impl ConnectorDaemonState {
             }
         }
 
-        // 2. Foreground AI app live presence (gated strictly to desktop-app connectors, never CLI-only)
+        // 2. Foreground AI app live presence (gated strictly to desktop-app connectors, never CLI-only).
+        //    Always poll when Claude Desktop / ChatGPT Desktop is enabled so file bursts require
+        //    foreground (or recent-foreground) focus, and on zero-subprocess desktop builds whenever
+        //    any desktop app connector is enabled so the Hub "Active Now" badge stays live.
         let any_fg_desktop_enabled = has_desktop_foreground_connector_enabled(cfg);
+        let any_encrypted_desktop_enabled = cfg.claude_desktop || cfg.chatgpt_desktop;
+        let should_poll_fg = any_encrypted_desktop_enabled
+            || (cfg.desktop_presence_fallback && any_fg_desktop_enabled)
+            || (cfg!(any(
+                all(target_os = "macos", feature = "desktop"),
+                target_os = "windows"
+            )) && any_fg_desktop_enabled);
 
-        let fg_app = if cfg.desktop_presence_fallback && any_fg_desktop_enabled {
+        let fg_app = if should_poll_fg {
             if self
                 .last_fg_poll
                 .is_none_or(|prev| now.duration_since(prev) >= FOREGROUND_POLL_INTERVAL)
             {
                 self.last_fg_poll = Some(now);
-                let detected = self
-                    .fg_cache
-                    .detect(&mut self.child_processes)
-                    .filter(|id| is_connector_enabled(cfg, id));
+                #[cfg(test)]
+                let raw_detected = match self.test_fg_override {
+                    Some(overridden) => overridden,
+                    None => self.fg_cache.detect(&mut self.child_processes),
+                };
+                #[cfg(not(test))]
+                let raw_detected = self.fg_cache.detect(&mut self.child_processes);
+                let detected = raw_detected.filter(|id| is_connector_enabled(cfg, id));
                 if detected != self.last_active_app {
                     self.last_active_app = detected;
                     updates.push(ConnectorUpdate::ActiveApp(detected));
@@ -697,25 +726,33 @@ impl ConnectorDaemonState {
             None
         };
 
-        // 3. Encrypted desktop app activity (bounded dir-mtime + backoff, zero work when disabled)
+        // 3. Encrypted desktop app activity (bounded dir-mtime + Electron noise filter + focus gate)
         let clamped_elapsed = elapsed_secs.min(MAX_FOREGROUND_TICK_SECS);
         for (&id, st) in &mut self.desktop_tracks {
             let enabled = is_connector_enabled(cfg, id);
             st.tracker.set_enabled(enabled);
             if !enabled {
                 st.foreground_secs = 0;
+                st.last_focused_at = None;
                 continue;
             }
             let file_burst = st.tracker.poll_burst(now);
 
             let is_front = fg_app == Some(id);
             if is_front {
+                st.last_focused_at = Some(now);
                 st.foreground_secs = st.foreground_secs.saturating_add(clamped_elapsed);
             } else {
                 st.foreground_secs = 0;
             }
 
+            let recently_focused = is_front
+                || st
+                    .last_focused_at
+                    .is_some_and(|t| now.saturating_duration_since(t) <= DESKTOP_FOCUS_GRACE);
+
             let emit_from_file = file_burst
+                && recently_focused
                 && st
                     .last_award
                     .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(45));
@@ -741,17 +778,8 @@ impl ConnectorDaemonState {
                     source: SignalSource::Desktop,
                     event_key: None,
                     session_key: None,
-                    task_update: Some(TaskUpdate {
-                        provider: id.to_string(),
-                        session_key: None,
-                        phase: TaskPhase::Finished,
-                        ticket: None,
-                        topic: None,
-                        action: None,
-                        snag: None,
-                        commit_subject: None,
-                        cwd_hint: None,
-                    }),
+                    // Never attach a blank TaskUpdate that would overwrite a real transcript task.
+                    task_update: None,
                 }));
             }
         }
@@ -1075,28 +1103,59 @@ mod tests {
             auto_launch_on_ai_session: false,
         };
 
-        // Seed tick at t0
+        // Seed tick at t0 (not focused yet)
+        daemon.test_fg_override = Some(None);
         let _ = daemon.poll_tick(t0, &cfg, false, 0);
 
-        // Trigger a real desktop file burst right after startup (t0 + 1s).
-        // Because `last_award` is `None`, the very first burst is eligible immediately!
+        // Background write while Claude Desktop is NOT focused MUST NOT award phantom EXP!
         std::thread::sleep(Duration::from_millis(20));
-        fs::write(desktop_dir.join("main.log"), "turn 1\n").unwrap();
-        let t1 = t0 + Duration::from_secs(1);
-        let u1 = daemon.poll_tick(t1, &cfg, false, 1);
+        fs::write(desktop_dir.join("chat_bg.dat"), "background sync\n").unwrap();
+        let u_bg = daemon.poll_tick(t0 + Duration::from_secs(1), &cfg, false, 1);
+        assert!(
+            !u_bg
+                .iter()
+                .any(|u| matches!(u, ConnectorUpdate::Signal(_))),
+            "unfocused desktop file write must never emit phantom EXP"
+        );
+
+        // Focus Claude Desktop, then write noisy Electron files (main.log, Cookies, Cache, mcp) -> MUST be ignored!
+        daemon.test_fg_override = Some(Some("claude_desktop"));
+        let _ = daemon.poll_tick(t0 + Duration::from_secs(7), &cfg, false, 6);
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(desktop_dir.join("main.log"), "window focus\n").unwrap();
+        fs::write(desktop_dir.join("Cookies"), "cookie\n").unwrap();
+        fs::write(desktop_dir.join("mcp-server-fs.log"), "keepalive\n").unwrap();
+        fs::create_dir_all(desktop_dir.join("Cache")).unwrap();
+        fs::write(desktop_dir.join("Cache").join("data_0"), "cache\n").unwrap();
+        let u_noise = daemon.poll_tick(t0 + Duration::from_secs(9), &cfg, false, 2);
+        assert!(
+            !u_noise
+                .iter()
+                .any(|u| matches!(u, ConnectorUpdate::Signal(_))),
+            "noisy Electron cache/cookie/main.log/mcp writes must not award EXP"
+        );
+
+        // Trigger a real focused desktop file burst right after (t1).
+        // Because `last_award` is `None`, the very first burst is eligible immediately and carries `task_update: None`!
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(desktop_dir.join("conversation_1.dat"), "turn 1\n").unwrap();
+        let t1 = t0 + Duration::from_secs(11);
+        let u1 = daemon.poll_tick(t1, &cfg, false, 2);
         assert!(
             u1.iter().any(|u| matches!(
                 u,
                 ConnectorUpdate::Signal(ev)
-                    if ev.provider == "claude_desktop" && ev.kind == TaskSignalKind::AiTurn
+                    if ev.provider == "claude_desktop"
+                        && ev.kind == TaskSignalKind::AiTurn
+                        && ev.task_update.is_none()
             )),
-            "first desktop burst must emit immediately when last_award is None"
+            "first focused desktop burst must emit immediately with task_update: None when last_award is None"
         );
         assert_eq!(daemon.desktop_tracks["claude_desktop"].last_award, Some(t1));
 
         // Second burst inside 45s cooldown must be suppressed.
         std::thread::sleep(Duration::from_millis(20));
-        fs::write(desktop_dir.join("main2.log"), "turn 2\n").unwrap();
+        fs::write(desktop_dir.join("conversation_2.dat"), "turn 2\n").unwrap();
         let t2 = t1 + Duration::from_secs(20);
         let u2 = daemon.poll_tick(t2, &cfg, false, 20);
         assert!(
@@ -1105,9 +1164,10 @@ mod tests {
             "desktop burst inside 45s cooldown must be suppressed"
         );
 
-        // Third burst after 45s cooldown must emit again.
+        // Third burst after 45s cooldown (within 60s focus grace after switching away!) must emit again.
+        daemon.test_fg_override = Some(None);
         std::thread::sleep(Duration::from_millis(20));
-        fs::write(desktop_dir.join("main3.log"), "turn 3\n").unwrap();
+        fs::write(desktop_dir.join("conversation_3.dat"), "turn 3\n").unwrap();
         let t3 = t1 + Duration::from_secs(46);
         let u3 = daemon.poll_tick(t3, &cfg, false, 26);
         assert!(
@@ -1116,9 +1176,20 @@ mod tests {
                 ConnectorUpdate::Signal(ev)
                     if ev.provider == "claude_desktop" && ev.kind == TaskSignalKind::AiTurn
             )),
-            "desktop burst after 45s cooldown must emit"
+            "desktop burst after 45s cooldown within 60s focus grace must emit"
         );
         assert_eq!(daemon.desktop_tracks["claude_desktop"].last_award, Some(t3));
+
+        // Fourth burst after 60s focus grace has expired while unfocused MUST be suppressed!
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(desktop_dir.join("conversation_4.dat"), "turn 4\n").unwrap();
+        let t4 = t3 + Duration::from_secs(70);
+        let u4 = daemon.poll_tick(t4, &cfg, false, 10);
+        assert!(
+            !u4.iter()
+                .any(|u| matches!(u, ConnectorUpdate::Signal(_))),
+            "desktop burst after 60s focus grace expires must be suppressed"
+        );
     }
 
     #[test]

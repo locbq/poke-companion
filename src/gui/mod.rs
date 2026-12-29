@@ -168,6 +168,7 @@ pub struct RepaintScheduleInput {
     pub toast_expires_at: Option<Instant>,
     pub celebrating_until: Option<Instant>,
     pub cli_thinking_until: Option<Instant>,
+    pub running_session_expires_at: Option<Instant>,
     pub napping_at: Option<Instant>,
     pub wild_next_second_ms: Option<u64>,
     pub catch_settled_until: Option<Instant>,
@@ -330,7 +331,7 @@ fn clear_expired_deadlines(
 
 fn compute_mood(
     now: Instant,
-    active_app: Option<&str>,
+    has_running_session: bool,
     celebrating_until: Option<Instant>,
     cli_thinking_until: Option<Instant>,
     last_activity_at: Instant,
@@ -338,7 +339,7 @@ fn compute_mood(
     if celebrating_until.is_some_and(|u| now < u) {
         return CompanionMood::Celebrating;
     }
-    if active_app.is_some() || cli_thinking_until.is_some_and(|u| now < u) {
+    if has_running_session || cli_thinking_until.is_some_and(|u| now < u) {
         return CompanionMood::Thinking;
     }
     if now.saturating_duration_since(last_activity_at) >= Duration::from_secs(NAPPING_IDLE_SECS) {
@@ -417,6 +418,7 @@ pub fn compute_next_repaint_delay(input: &RepaintScheduleInput) -> Duration {
         input.toast_expires_at,
         input.celebrating_until,
         input.cli_thinking_until,
+        input.running_session_expires_at,
         input.napping_at,
         input.catch_settled_until,
         input.pos_save_at,
@@ -691,7 +693,7 @@ impl PokeGuiApp {
     fn current_mood(&self, now: Instant) -> CompanionMood {
         compute_mood(
             now,
-            self.active_app,
+            self.task_tracker.has_running_session(now),
             self.celebrating_until,
             self.cli_thinking_until,
             self.last_activity_at,
@@ -761,14 +763,14 @@ impl PokeGuiApp {
         }
     }
 
-    /// Handles a standalone ephemeral `TaskUpdate` (`Starting`, `Doing`, `HitSnag`) from logs.
+    /// Handles a standalone ephemeral `TaskUpdate` (`Starting`, `Doing`, `HitSnag`, `Waiting`) from logs.
     fn handle_task_activity(&mut self, upd: TaskUpdate) {
         let now = Instant::now();
         self.last_activity_at = now;
-        if matches!(upd.phase, TaskPhase::Starting | TaskPhase::Doing) {
-            self.cli_thinking_until = Some(now + Duration::from_secs(6));
-        }
         let (ctx, should_speak) = self.task_tracker.observe(&upd, now);
+        if !upd.phase.is_running() && !self.task_tracker.has_running_session(now) {
+            self.cli_thinking_until = None;
+        }
         if !self.config.hud.pet_speech
             || !self.config.hud.task_aware_speech
             || self.snapshot.active_partner.is_none()
@@ -786,7 +788,7 @@ impl PokeGuiApp {
             TaskPhase::HitSnag => {
                 self.emit_task_speech(TaskSpeechEvent::HitSnag { ctx: &ctx });
             }
-            TaskPhase::Finished | TaskPhase::Committed => {}
+            TaskPhase::Waiting | TaskPhase::Finished | TaskPhase::Committed => {}
         }
     }
 
@@ -939,12 +941,27 @@ impl PokeGuiApp {
                 ConnectorUpdate::TaskActivity(upd) => {
                     self.handle_task_activity(upd);
                 }
+                ConnectorUpdate::SeedTaskActivity(upd, age) => {
+                    let now = Instant::now();
+                    let observed_at = now.checked_sub(age).unwrap_or(now);
+                    self.task_tracker.observe_seeded(&upd, observed_at);
+                    if upd.phase.is_running()
+                        && age <= crate::signals::task_context::RUNNING_SESSION_TTL
+                    {
+                        self.last_activity_at = self.last_activity_at.max(observed_at);
+                    }
+                }
                 ConnectorUpdate::Signal(sig) => {
                     let now = Instant::now();
                     self.last_activity_at = now;
                     let (task_ctx, doing_should_speak) = match sig.task_update.as_ref() {
                         Some(upd) => {
                             let (c, speak) = self.task_tracker.observe(upd, now);
+                            if !upd.phase.is_running()
+                                && !self.task_tracker.has_running_session(now)
+                            {
+                                self.cli_thinking_until = None;
+                            }
                             (Some(c), speak)
                         }
                         None => (
@@ -1859,9 +1876,14 @@ impl eframe::App for PokeGuiApp {
                                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
                         {
                             self.last_working_speech_at = Some(now_frame);
-                            let prov = self.active_app.unwrap_or("ai");
+                            let prov = self
+                                .task_tracker
+                                .active_display(now_frame)
+                                .map(|d| d.provider)
+                                .or_else(|| self.active_app.map(str::to_string))
+                                .unwrap_or_else(|| "ai".to_string());
                             let ctx = self.task_tracker.context_for_provider(
-                                prov,
+                                &prov,
                                 None,
                                 TaskPhase::Doing,
                                 now_frame,
@@ -1896,6 +1918,7 @@ impl eframe::App for PokeGuiApp {
                     phase: TaskPhase::Doing,
                     provider: "cli".to_string(),
                     is_pinned: false,
+                    other_running_count: 0,
                 })
         });
 
@@ -2170,6 +2193,7 @@ impl eframe::App for PokeGuiApp {
                 }),
             celebrating_until: self.celebrating_until,
             cli_thinking_until: self.cli_thinking_until,
+            running_session_expires_at: self.task_tracker.next_running_expiry(now),
             napping_at,
             wild_next_second_ms,
             catch_settled_until: self
@@ -2322,6 +2346,7 @@ mod tests {
             toast_expires_at: None,
             celebrating_until: None,
             cli_thinking_until: None,
+            running_session_expires_at: None,
             napping_at: None,
             wild_next_second_ms: None,
             catch_settled_until: None,
@@ -2346,11 +2371,12 @@ mod tests {
             assert_eq!(compute_next_repaint_delay(&base), expected_idle);
 
             // Past and exact-now values for each deadline field must NOT clamp to 16ms.
-            let setters: [fn(&mut RepaintScheduleInput, Option<Instant>); 7] = [
+            let setters: [fn(&mut RepaintScheduleInput, Option<Instant>); 8] = [
                 |s, t| s.hover_active_until = t,
                 |s, t| s.toast_expires_at = t,
                 |s, t| s.celebrating_until = t,
                 |s, t| s.cli_thinking_until = t,
+                |s, t| s.running_session_expires_at = t,
                 |s, t| s.napping_at = t,
                 |s, t| s.catch_settled_until = t,
                 |s, t| s.pos_save_at = t,
@@ -2379,6 +2405,7 @@ mod tests {
             all_expired.toast_expires_at = Some(now);
             all_expired.celebrating_until = Some(past);
             all_expired.cli_thinking_until = Some(past);
+            all_expired.running_session_expires_at = Some(past);
             all_expired.napping_at = Some(past);
             all_expired.catch_settled_until = Some(past);
             all_expired.pos_save_at = Some(now);
@@ -2393,7 +2420,7 @@ mod tests {
 
         // At 120s (previous mismatch threshold), pet is still Idle and napping_at is 180s away.
         let at_120s = last_activity + Duration::from_secs(120);
-        let mood_120s = compute_mood(at_120s, None, None, None, last_activity);
+        let mood_120s = compute_mood(at_120s, false, None, None, last_activity);
         assert_eq!(mood_120s, CompanionMood::Idle);
         let nap_120s = compute_napping_at(mood_120s, last_activity);
         assert_eq!(nap_120s, Some(last_activity + Duration::from_secs(300)));
@@ -2407,7 +2434,7 @@ mod tests {
 
         // Just before 300s, scheduler wakes precisely for the nap transition.
         let at_299_9s = last_activity + Duration::from_millis(299_900);
-        let mood_299_9s = compute_mood(at_299_9s, None, None, None, last_activity);
+        let mood_299_9s = compute_mood(at_299_9s, false, None, None, last_activity);
         assert_eq!(mood_299_9s, CompanionMood::Idle);
         let mut sched_299_9s = idle_schedule(at_299_9s, true);
         sched_299_9s.mood = mood_299_9s;
@@ -2419,7 +2446,7 @@ mod tests {
 
         // At 300s, mood transitions to Napping, napping_at is None, and repaint returns idle delay.
         let at_300s = last_activity + Duration::from_secs(NAPPING_IDLE_SECS);
-        let mood_300s = compute_mood(at_300s, None, None, None, last_activity);
+        let mood_300s = compute_mood(at_300s, false, None, None, last_activity);
         assert_eq!(mood_300s, CompanionMood::Napping);
         let nap_300s = compute_napping_at(mood_300s, last_activity);
         assert_eq!(nap_300s, None);
@@ -2437,6 +2464,27 @@ mod tests {
         assert_eq!(
             compute_next_repaint_delay(&sched_300s_hidden),
             DB_POLL_HIDDEN_INTERVAL
+        );
+
+        // Session-driven Coding... mood: running session -> Thinking; idle (no running session) -> Idle
+        let at_10s = last_activity + Duration::from_secs(10);
+        assert_eq!(
+            compute_mood(at_10s, false, None, None, last_activity),
+            CompanionMood::Idle
+        );
+        assert_eq!(
+            compute_mood(at_10s, true, None, None, last_activity),
+            CompanionMood::Thinking
+        );
+        assert_eq!(
+            compute_mood(
+                at_10s,
+                true,
+                Some(at_10s + Duration::from_secs(3)),
+                None,
+                last_activity
+            ),
+            CompanionMood::Celebrating
         );
     }
 

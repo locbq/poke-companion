@@ -61,8 +61,14 @@ pub fn spawn_native_log_watcher_with_tasks(
     thread::spawn(move || {
         let mut tracker = ProviderLogTracker::new(provider, adapter_key, roots, Instant::now());
         tracker.set_enabled(true);
-        // Initial seed at EOF / baseline counts so historical sessions don't replay.
+        // Initial seed at EOF / baseline counts so historical sessions don't replay EXP,
+        // while silently backfilling any recently active session's topic/phase.
         let _ = tracker.poll_with_tasks(Instant::now(), custom_ticket_pattern.as_deref());
+        if let Some(ref ttx) = task_tx {
+            for seeded in tracker.take_seeded_tasks() {
+                let _ = ttx.send(seeded.update);
+            }
+        }
         let mut cooldown =
             SessionCooldownFilter::new(Duration::from_secs(12), Duration::from_secs(20));
 
@@ -297,6 +303,22 @@ fn parse_claude_json(
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or("tool");
+        if tool_name.eq_ignore_ascii_case("AskUserQuestion") {
+            return LogLineParsed {
+                signal: None,
+                task_update: Some(TaskUpdate {
+                    provider: provider_id.to_string(),
+                    session_key,
+                    phase: TaskPhase::Waiting,
+                    ticket: None,
+                    topic: None,
+                    action: None,
+                    snag: None,
+                    commit_subject: None,
+                    cwd_hint: top_cwd,
+                }),
+            };
+        }
         let (action, tool_cwd) = classify_tool_call(tool_name, tool_item.get("input"), None);
         return LogLineParsed {
             signal: Some((TaskSignalKind::ToolBurst, "Claude tool execution".to_string())),
@@ -316,6 +338,22 @@ fn parse_claude_json(
 
     if msg_type == "tool_use" {
         let tool_name = map.get("name").and_then(Value::as_str).unwrap_or("tool");
+        if tool_name.eq_ignore_ascii_case("AskUserQuestion") {
+            return LogLineParsed {
+                signal: None,
+                task_update: Some(TaskUpdate {
+                    provider: provider_id.to_string(),
+                    session_key,
+                    phase: TaskPhase::Waiting,
+                    ticket: None,
+                    topic: None,
+                    action: None,
+                    snag: None,
+                    commit_subject: None,
+                    cwd_hint: top_cwd,
+                }),
+            };
+        }
         let (action, tool_cwd) = classify_tool_call(tool_name, map.get("input"), None);
         return LogLineParsed {
             signal: Some((TaskSignalKind::ToolBurst, "Claude tool execution".to_string())),
@@ -342,7 +380,8 @@ fn parse_claude_json(
                     .and_then(|m| m.get("stop_reason"))
                     .and_then(Value::as_str)
             });
-        if stop_reason.is_some() {
+        // Ignore split assistant chunks whose `stop_reason` is `"tool_use"` — the turn is still running.
+        if stop_reason.is_some_and(|r| !r.eq_ignore_ascii_case("tool_use")) {
             return LogLineParsed {
                 signal: Some((TaskSignalKind::AiTurn, "Claude task completed".to_string())),
                 task_update: Some(TaskUpdate {
@@ -492,8 +531,50 @@ fn parse_codex_json(
         return LogLineParsed::default();
     }
 
-    // 4. Task / turn completion (`task_complete`, `agent_message`)
+    // 4. Cancelled / aborted Codex turn -> clear running state without awarding EXP
+    if effective_type == "turn_aborted" {
+        return LogLineParsed {
+            signal: None,
+            task_update: Some(TaskUpdate {
+                provider: provider_id.to_string(),
+                session_key,
+                phase: TaskPhase::Finished,
+                ticket: None,
+                topic: None,
+                action: None,
+                snag: None,
+                commit_subject: None,
+                cwd_hint: top_cwd,
+            }),
+        };
+    }
+
+    // 5. Task / turn completion (`task_complete`, `agent_message`).
+    // Ignore mid-turn `agent_message` commentary/progress updates so running sessions are not
+    // prematurely marked Done before `task_complete`.
     if matches!(effective_type, "task_complete" | "agent_message") {
+        if effective_type == "agent_message" {
+            let msg_phase = effective_obj
+                .get("phase")
+                .and_then(Value::as_str)
+                .or_else(|| map.get("phase").and_then(Value::as_str));
+            if matches!(msg_phase, Some("commentary" | "progress")) {
+                return LogLineParsed {
+                    signal: None,
+                    task_update: Some(TaskUpdate {
+                        provider: provider_id.to_string(),
+                        session_key,
+                        phase: TaskPhase::Doing,
+                        ticket: None,
+                        topic: None,
+                        action: None,
+                        snag: None,
+                        commit_subject: None,
+                        cwd_hint: top_cwd,
+                    }),
+                };
+            }
+        }
         return LogLineParsed {
             signal: Some((TaskSignalKind::AiTurn, "Codex task completed".to_string())),
             task_update: Some(TaskUpdate {
@@ -540,9 +621,19 @@ fn parse_agy_json(
     let rec_type = map.get("type").and_then(Value::as_str).unwrap_or("");
     let source = map.get("source").and_then(Value::as_str).unwrap_or("");
 
-    // 1. User prompt (`USER_INPUT` / `USER_EXPLICIT`)
-    if rec_type == "USER_INPUT" || source == "USER_EXPLICIT" {
+    // 1. User prompt (`USER_EXPLICIT` or unscoped `USER_INPUT`, ignoring internal system wakeups)
+    let is_user_prompt = source.eq_ignore_ascii_case("USER_EXPLICIT")
+        || source.eq_ignore_ascii_case("USER")
+        || (rec_type == "USER_INPUT" && source.is_empty());
+    if is_user_prompt {
         if let Some(content) = map.get("content").and_then(Value::as_str) {
+            let trimmed_c = content.trim_start();
+            if trimmed_c.starts_with("<NOTIFICATION>")
+                || trimmed_c.starts_with("<SYSTEM>")
+                || trimmed_c.starts_with("<BACKGROUND")
+            {
+                return LogLineParsed::default();
+            }
             let unwrapped = unwrap_user_prompt(content);
             let ticket = extract_ticket(&unwrapped, custom_ticket_pattern);
             let topic = extract_topic(&unwrapped, ticket.as_deref());
@@ -566,15 +657,35 @@ fn parse_agy_json(
         return LogLineParsed::default();
     }
 
-    // 2. Planner tool calls (`tool_calls: [...]`)
+    // 2. Planner tool calls (`tool_calls: [...]`), skipping UI meta-tools (`update_focus` / `update_steps`)
+    //    and mapping interactive user-wait tools (`ask_question` / blocked `notify_user`) to `Waiting`.
     if let Some(Value::Array(calls)) = map.get("tool_calls")
-        && let Some(last_call) = calls.last()
+        && let Some(last_call) = calls.iter().rev().find(|call| {
+            let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+            !is_agy_meta_tool(name)
+        })
     {
         let tool_name = last_call
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or("tool");
         let args = last_call.get("args").or_else(|| last_call.get("arguments"));
+        if is_agy_waiting_tool(tool_name, args) {
+            return LogLineParsed {
+                signal: None,
+                task_update: Some(TaskUpdate {
+                    provider: provider_id.to_string(),
+                    session_key,
+                    phase: TaskPhase::Waiting,
+                    ticket: None,
+                    topic: None,
+                    action: None,
+                    snag: None,
+                    commit_subject: None,
+                    cwd_hint: None,
+                }),
+            };
+        }
         let summary_hint = args
             .and_then(Value::as_object)
             .and_then(|a| a.get("toolSummary"))
@@ -654,6 +765,31 @@ fn parse_agy_json(
     }
 
     LogLineParsed::default()
+}
+
+fn is_agy_meta_tool(name: &str) -> bool {
+    let bare = name.strip_prefix("default_api:").unwrap_or(name);
+    bare.eq_ignore_ascii_case("update_focus") || bare.eq_ignore_ascii_case("update_steps")
+}
+
+fn is_agy_waiting_tool(name: &str, args: Option<&Value>) -> bool {
+    let bare = name.strip_prefix("default_api:").unwrap_or(name);
+    if bare.eq_ignore_ascii_case("ask_question") {
+        return true;
+    }
+    if bare.eq_ignore_ascii_case("notify_user")
+        && let Some(obj) = args.and_then(Value::as_object)
+        && let Some(blocked) = obj
+            .get("BlockedOnUser")
+            .or_else(|| obj.get("blocked_on_user"))
+    {
+        return match blocked {
+            Value::Bool(b) => *b,
+            Value::String(s) => s.trim().trim_matches('"').eq_ignore_ascii_case("true"),
+            _ => false,
+        };
+    }
+    false
 }
 
 fn parse_gemini_jsonl(
@@ -1263,5 +1399,116 @@ mod tests {
         let f = fs::File::create(&oversized).unwrap();
         f.set_len(MAX_GEMINI_JSON_BYTES + 1).unwrap();
         assert_eq!(count_gemini_json_events(&oversized), (0, 0));
+    }
+
+    #[test]
+    fn parser_hardening_meta_tools_waiting_system_wakeups_split_tool_use_and_codex_commentary() {
+        // 1. Antigravity ignores meta-tools (`update_focus` / `update_steps`) and picks real tool
+        let agy_meta_and_real = parse_log_line_details(
+            "agy",
+            "antigravity",
+            Some("agy:s1".into()),
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo test\""}},{"name":"update_focus","args":{"focus":"\"Testing\""}}]}"#,
+            None,
+        );
+        assert_eq!(
+            agy_meta_and_real.signal.map(|(k, _)| k),
+            Some(TaskSignalKind::ToolBurst)
+        );
+        assert_eq!(
+            agy_meta_and_real
+                .task_update
+                .unwrap()
+                .action
+                .unwrap()
+                .target
+                .as_deref(),
+            Some("cargo test")
+        );
+
+        // Antigravity meta-tool only with no content -> ignored (no bogus ToolBurst)
+        let agy_meta_only = parse_log_line_details(
+            "agy",
+            "antigravity",
+            Some("agy:s1".into()),
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"update_focus","args":{"focus":"\"Idle\""}}]}"#,
+            None,
+        );
+        assert!(agy_meta_only.signal.is_none());
+        assert!(agy_meta_only.task_update.is_none());
+
+        // Antigravity `ask_question` and blocked `notify_user` -> non-EXP `TaskPhase::Waiting`
+        let agy_ask = parse_log_line_details(
+            "agy",
+            "antigravity",
+            Some("agy:s1".into()),
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"questions":"[]"}}]}"#,
+            None,
+        );
+        assert!(agy_ask.signal.is_none());
+        assert_eq!(agy_ask.task_update.unwrap().phase, TaskPhase::Waiting);
+
+        let agy_notify = parse_log_line_details(
+            "agy",
+            "antigravity",
+            Some("agy:s1".into()),
+            r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"notify_user","args":{"BlockedOnUser":"true"}}]}"#,
+            None,
+        );
+        assert!(agy_notify.signal.is_none());
+        assert_eq!(agy_notify.task_update.unwrap().phase, TaskPhase::Waiting);
+
+        // Antigravity system notification USER_INPUT must NOT overwrite user topic
+        let agy_sys = parse_log_line_details(
+            "agy",
+            "antigravity",
+            Some("agy:s1".into()),
+            r#"{"type":"USER_INPUT","source":"SYSTEM","content":"<NOTIFICATION>background task done</NOTIFICATION>"}"#,
+            None,
+        );
+        assert!(agy_sys.task_update.is_none());
+
+        // 2. Claude Code: split assistant chunk with stop_reason="tool_use" must NOT mark Finished
+        let claude_split = parse_log_line_details(
+            "claude",
+            "claude_code",
+            Some("claude:s1".into()),
+            r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"text","text":"Let me check..."}]}}"#,
+            None,
+        );
+        assert!(claude_split.signal.is_none());
+        assert!(claude_split.task_update.is_none());
+
+        // Claude Code: AskUserQuestion -> non-EXP `TaskPhase::Waiting`
+        let claude_ask = parse_log_line_details(
+            "claude",
+            "claude_code",
+            Some("claude:s1".into()),
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"AskUserQuestion","input":{}}]}}"#,
+            None,
+        );
+        assert!(claude_ask.signal.is_none());
+        assert_eq!(claude_ask.task_update.unwrap().phase, TaskPhase::Waiting);
+
+        // 3. Codex: mid-turn commentary agent_message stays Doing (zero AiTurn EXP); turn_aborted clears running
+        let codex_commentary = parse_log_line_details(
+            "codex",
+            "codex",
+            Some("codex:s1".into()),
+            r#"{"type":"event_msg","payload":{"type":"agent_message","phase":"commentary","message":"Checking tests..."}}"#,
+            None,
+        );
+        assert!(codex_commentary.signal.is_none());
+        assert_eq!(codex_commentary.task_update.unwrap().phase, TaskPhase::Doing);
+
+        let codex_abort = parse_log_line_details(
+            "codex",
+            "codex",
+            Some("codex:s1".into()),
+            r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#,
+            None,
+        );
+        assert!(codex_abort.signal.is_none());
+        assert_eq!(codex_abort.task_update.unwrap().phase, TaskPhase::Finished);
     }
 }
