@@ -2421,23 +2421,27 @@ mod tests {
         assert!(!tracker.poll_burst(t0 + Duration::from_secs(2)));
         assert!(!tracker.dir_mtimes.contains_key(&sub_dir));
 
-        // Delete newest file -> must NOT award burst, and last_newest updates downward
+        // Delete newest file -> must NOT award burst, and last_newest updates downward.
+        // Advance the synthetic clock by RECONCILE_MAX_BACKOFF between filesystem mutations so the
+        // test does not depend on sub-15.6ms directory mtime ticks (Windows NTFS clock granularity)
+        // even after exponential backoff on non-burst polls.
+        let step = RECONCILE_MAX_BACKOFF;
         fs::remove_file(&f_new).unwrap();
         assert!(
-            !tracker.poll_burst(t0 + Duration::from_secs(4)),
+            !tracker.poll_burst(t0 + Duration::from_secs(2) + step),
             "file deletion must not trigger AiTurn burst"
         );
         assert_eq!(tracker.last_newest, Some(base_t));
 
         // Delete remaining file -> no burst, last_newest becomes None
         fs::remove_file(&f_old).unwrap();
-        assert!(!tracker.poll_burst(t0 + Duration::from_secs(6)));
+        assert!(!tracker.poll_burst(t0 + Duration::from_secs(2) + step * 2));
         assert_eq!(tracker.last_newest, None);
 
         // Fresh write after deletions triggers burst
         let f_fresh = logs_dir.join("fresh.log");
         fs::write(&f_fresh, "fresh").unwrap();
-        assert!(tracker.poll_burst(t0 + Duration::from_secs(8)));
+        assert!(tracker.poll_burst(t0 + Duration::from_secs(2) + step * 3));
     }
 
     #[test]
