@@ -3451,7 +3451,7 @@ mod tests {
         assert_eq!(rgba.len(), w * h * 4);
 
         // RGB must be pure black everywhere so bilinear filtering never causes color fringing.
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             assert_eq!(&px[0..3], &[0, 0, 0]);
         }
 

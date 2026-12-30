@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Git pre-push hook enforcing exact local CI parity before pushing.
+# Enable once per clone with: git config core.hooksPath .githooks
+# Emergency bypass (use sparingly): POKE_SKIP_PRE_PUSH=1 git push
+
+set -euo pipefail
+
+if [[ "${POKE_SKIP_PRE_PUSH:-0}" == "1" ]]; then
+  echo "[pre-push] POKE_SKIP_PRE_PUSH=1 set; skipping local CI check." >&2
+  exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+exec "$REPO_ROOT/scripts/check_ci.sh"

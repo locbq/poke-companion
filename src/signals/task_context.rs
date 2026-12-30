@@ -746,10 +746,9 @@ impl SessionTaskTracker {
 
         let (st, other_running_count) = if let Some(run_st) = running_with_label {
             (run_st, running_count.saturating_sub(1))
-        } else if let Some(non_run_st) = recent_non_running {
-            (non_run_st, running_count)
         } else {
-            return None;
+            let non_run_st = recent_non_running?;
+            (non_run_st, running_count)
         };
 
         let ticket = st.prompt_ticket.clone().or_else(|| st.branch_ticket.clone());

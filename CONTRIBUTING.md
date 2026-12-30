@@ -14,13 +14,17 @@ Thanks for your interest in contributing to **Poke Companion**! Contributions fr
 git clone https://github.com/locbq/poke-companion.git
 cd poke-companion
 
-# Fast CLI/core iteration without desktop GUI dependencies (no GTK/eframe/tray-icon)
-cargo clippy --no-default-features --all-targets -- -D warnings
-cargo test --no-default-features --all-targets
+# Enable the pre-push hook so local pushes always match GitHub CI
+git config core.hooksPath .githooks
 
-# Run strict linter and full unit/integration test suite (with default `desktop` GUI)
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
+# Run the exact CI suite locally (CLI-only + desktop strict clippy, tests, and release/install tests)
+./scripts/check_ci.sh
+
+# Or run individual checks during iteration:
+cargo clippy --locked --no-default-features --all-targets -- -D warnings
+cargo test --locked --no-default-features --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
 
 # Launch the native GUI
 cargo run --bin poke-gui

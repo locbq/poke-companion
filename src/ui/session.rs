@@ -818,6 +818,8 @@ where
     Ok((exit_code.unwrap_or(0), stats))
 }
 
+// On non-Unix platforms stdin reads directly without POSIX poll(2), so only `Ready` is constructed.
+#[cfg_attr(not(unix), allow(dead_code))]
 enum StdinWaitOutcome {
     Ready,
     Timeout,

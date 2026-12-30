@@ -1943,14 +1943,14 @@ pub fn render_hover_card(
                                                                             72, 36, 114,
                                                                         ))
                                                                         .stroke(Stroke::new(
-                                                                            1.0,
+                                                                            1.0_f32,
                                                                             Color32::from_rgb(
                                                                                 246, 206, 84,
                                                                             ),
                                                                         ));
                                                                 } else if is_boosted {
                                                                     btn = btn.stroke(Stroke::new(
-                                                                        1.0,
+                                                                        1.0_f32,
                                                                         Color32::from_rgb(
                                                                             76, 188, 134,
                                                                         ),

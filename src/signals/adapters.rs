@@ -1291,17 +1291,17 @@ mod tests {
         assert!(!is_cli_available_with_env("Cargo.toml", None, None, false));
         assert!(!is_cli_available_with_env("Cargo.toml", None, None, true));
 
-        let tmp = TempDir::new().unwrap();
-        let bin_dir = tmp.path().join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-        let path_var = std::env::join_paths([&bin_dir]).unwrap();
-
-        let non_exec = bin_dir.join("non_exec_tool");
-        fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
-
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+
+            let tmp = TempDir::new().unwrap();
+            let bin_dir = tmp.path().join("bin");
+            fs::create_dir_all(&bin_dir).unwrap();
+            let path_var = std::env::join_paths([&bin_dir]).unwrap();
+
+            let non_exec = bin_dir.join("non_exec_tool");
+            fs::write(&non_exec, b"#!/bin/sh\n").unwrap();
             fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();
             assert!(!is_cli_available_with_env(
                 "non_exec_tool",
