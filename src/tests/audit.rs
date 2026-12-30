@@ -62,7 +62,9 @@ fn redirected_cache_directories_are_never_traversed() {
             _ => "25_0.gif",
         });
         fs::write(&entry, "mine").unwrap();
-        let link = paths.data_dir.join(dir);
+        // Windows mklink treats forward slashes in a nested path as switches.
+        let mut link = paths.data_dir.clone();
+        link.extend(dir.split('/'));
         if link.exists() {
             fs::remove_dir(&link).unwrap();
         }
