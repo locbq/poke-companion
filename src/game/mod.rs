@@ -18,7 +18,7 @@ use encounter::{
     roll_wild_encounter, wild_remaining_secs,
 };
 use evolution::{PendingEvolution, check_level_evolution};
-use rand::Rng;
+use rand::RngExt;
 use rusqlite::params;
 use shop::{
     ItemCategory, SHOP_CATALOG, ball_starting_friendship, find_shop_item, format_coins,
@@ -170,8 +170,8 @@ impl GameEngine {
             bail!("{} is not an eligible starter Pokemon", species.name);
         }
 
-        let mut rng = rand::thread_rng();
-        let is_shiny = rng.gen_range(0..shiny_odds_denom.max(1)) == 0;
+        let mut rng = rand::rng();
+        let is_shiny = rng.random_range(0..shiny_odds_denom.max(1)) == 0;
         let level = 5u8;
         let exp = exp_for_level(level);
         let now = now_iso();
@@ -290,7 +290,7 @@ impl GameEngine {
         let now_ms = crate::pet::now_ms();
         let pacing: PacingPreset = config.gameplay.pacing;
         let today = Local::now().date_naive();
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
 
         store.transact_if_changed(|tx| {
             let Some(partner) = load_active_partner_tx(tx)? else {
@@ -503,7 +503,7 @@ impl GameEngine {
                 // Every 5 commits drops Great Ball or a Specialty/Apricorn Ball; every 10 drops
                 // an Evolution Stone/Trade Item; every 100 awards a rare Master Ball!
                 if commits % 5 == 0 {
-                    let ball_drop = if rng.gen_bool(0.5) {
+                    let ball_drop = if rng.random_bool(0.5) {
                         "great_ball"
                     } else {
                         roll_specialty_ball_drop(&mut rng)
@@ -812,7 +812,7 @@ impl GameEngine {
         ball_key: &str,
         expected_encounter_id: Option<i64>,
     ) -> Result<CatchOutcome> {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
 
         store.transact_if_changed(|tx| {
             let Some(wild) = load_wild_encounter_tx(tx)? else {

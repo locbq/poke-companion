@@ -123,7 +123,7 @@ impl HubState {
 const HUB_PANEL_FILL: Color32 = Color32::from_rgb(16, 20, 31);
 
 fn ensure_hub_visuals(ctx: &egui::Context) -> bool {
-    if ctx.style().visuals.panel_fill != HUB_PANEL_FILL {
+    if ctx.global_style().visuals.panel_fill != HUB_PANEL_FILL {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = HUB_PANEL_FILL;
         visuals.window_fill = Color32::from_rgb(20, 26, 40);
@@ -285,7 +285,9 @@ pub fn render_trainer_hub_viewport(
     root_ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("poke_trainer_hub"),
         builder,
-        |ctx, _class| {
+        |vp_ui, _class| {
+            let ctx = vp_ui.ctx().clone();
+            let ctx = &ctx;
             if ctx.input(|i| i.viewport().close_requested()) {
                 *open_flag = false;
                 return;
@@ -298,13 +300,13 @@ pub fn render_trainer_hub_viewport(
 
             let _ = ensure_hub_visuals(ctx);
 
-            egui::TopBottomPanel::top("hub_top_bar")
+            egui::Panel::top("hub_top_bar")
                 .frame(
                     egui::Frame::NONE
                         .fill(Color32::from_rgb(22, 28, 44))
                         .inner_margin(egui::Margin::symmetric(14, 10)),
                 )
-                .show(ctx, |ui| {
+                .show(vp_ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new("★ POKE COMPANION")
@@ -367,13 +369,13 @@ pub fn render_trainer_hub_viewport(
                 });
 
             if let Some(ref banner) = hub.status_banner {
-                egui::TopBottomPanel::bottom("hub_status_bar")
+                egui::Panel::bottom("hub_status_bar")
                     .frame(
                         egui::Frame::NONE
                             .fill(Color32::from_rgb(26, 34, 52))
                             .inner_margin(egui::Margin::symmetric(14, 6)),
                     )
-                    .show(ctx, |ui| {
+                    .show(vp_ui, |ui| {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(banner)
@@ -391,7 +393,7 @@ pub fn render_trainer_hub_viewport(
                         .fill(HUB_PANEL_FILL)
                         .inner_margin(egui::Margin::same(14)),
                 )
-                .show(ctx, |ui| match hub.active_tab {
+                .show(vp_ui, |ui| match hub.active_tab {
                     HubTab::Starter => render_starter_tab(
                         ctx,
                         ui,
@@ -1054,7 +1056,7 @@ fn render_box_tab(
                                     if let Some(ball_key) = ball_icon_key {
                                         let ball_tex = textures.get_ball(ctx, sprites, ball_key);
                                         let ball_sz = fit_sprite_size(&ball_tex, 16.0, 16.0);
-                                        let text_w = ui.fonts(|f| {
+                                        let text_w = ui.ctx().fonts_mut(|f| {
                                             f.layout_no_wrap(
                                                 subtitle.clone(),
                                                 egui::FontId::proportional(11.5),
@@ -2346,7 +2348,7 @@ mod tests {
     use super::*;
 
     fn test_sprite_texture(ctx: &egui::Context) -> egui::TextureHandle {
-        let image = egui::ColorImage::new([16, 16], Color32::from_rgb(255, 214, 74));
+        let image = egui::ColorImage::filled([16, 16], Color32::from_rgb(255, 214, 74));
         ctx.load_texture("test_species_sprite", image, egui::TextureOptions::NEAREST)
     }
 
@@ -2375,8 +2377,8 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let output = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     let resp = draw_virtual_species_card(
                         ui,
                         96.0,
@@ -2396,6 +2398,7 @@ mod tests {
                     clicked = resp.clicked();
                 });
             });
+            output.textures_delta.clear();
             (output, card_rect, clicked)
         };
 
@@ -2470,8 +2473,8 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     outer_spacing_before = ui.spacing().item_spacing.y;
                     let scroll_out = show_virtual_species_rows(
                         ui,
@@ -2495,6 +2498,7 @@ mod tests {
                     inner_rect = scroll_out.inner_rect;
                 });
             });
+            out.textures_delta.clear();
             (
                 outer_spacing_before,
                 outer_spacing_after,
@@ -2539,6 +2543,8 @@ mod tests {
             egui::Event::MouseWheel {
                 unit: egui::MouseWheelUnit::Point,
                 delta: Vec2::new(0.0, -5000.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
                 modifiers: egui::Modifiers::NONE,
             },
         ]);
@@ -2637,8 +2643,8 @@ mod tests {
             screen_rect: Some(screen),
             ..Default::default()
         };
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut out = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let (cols_n, cell_w) =
                     responsive_grid_metrics(ui.available_width(), 102.0, gap, 2, 5);
                 let num_rows = total_pokemon.div_ceil(cols_n);
@@ -2683,6 +2689,7 @@ mod tests {
                 );
             });
         });
+        out.textures_delta.clear();
 
         assert!(cards_drawn > 0, "visible PC Box cards must be rendered");
         assert!(
@@ -2694,9 +2701,9 @@ mod tests {
     #[test]
     fn hub_visuals_applied_once_per_context() {
         let ctx = egui::Context::default();
-        assert_ne!(ctx.style().visuals.panel_fill, HUB_PANEL_FILL);
+        assert_ne!(ctx.global_style().visuals.panel_fill, HUB_PANEL_FILL);
         assert!(ensure_hub_visuals(&ctx));
-        assert_eq!(ctx.style().visuals.panel_fill, HUB_PANEL_FILL);
+        assert_eq!(ctx.global_style().visuals.panel_fill, HUB_PANEL_FILL);
         assert!(!ensure_hub_visuals(&ctx));
     }
 

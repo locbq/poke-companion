@@ -17,7 +17,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{ClearType, CrosstermBackend};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -136,9 +136,12 @@ impl TerminalGuard {
                 Ok(())
             },
             || {
-                let backend = CrosstermBackend::new(io::stdout());
-                let mut terminal = Terminal::new(backend)?;
-                terminal.clear()?;
+                let mut backend = CrosstermBackend::new(io::stdout());
+                // Clear the newly entered alternate screen directly without calling
+                // `Terminal::clear()`, which in ratatui 0.30+ issues a blocking DSR cursor-position
+                // query (`\x1b[6n`) that times out in non-answering PTYs.
+                ratatui::backend::Backend::clear_region(&mut backend, ClearType::All)?;
+                let terminal = Terminal::new(backend)?;
                 Ok(Self { terminal })
             },
             rollback_terminal_init,

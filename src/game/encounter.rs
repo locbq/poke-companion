@@ -5,7 +5,7 @@ use crate::db::now_iso;
 use crate::game::evolution::PendingEvolution;
 use crate::game::shop::ball_catch_multiplier;
 use chrono::{DateTime, Local, Timelike, Utc};
-use rand::Rng;
+use rand::{Rng, RngExt};
 
 /// Standard unattended wild encounter lifetime (8 minutes).
 pub const WILD_TIMEOUT_NORMAL_SECS: i64 = 8 * 60;
@@ -114,9 +114,9 @@ fn pick_weighted<'a>(pool: &[&'a Species], rng: &mut impl Rng) -> Option<&'a Spe
     }
     let total: f64 = pool.iter().map(|s| stage_spawn_weight(s)).sum();
     if total <= 0.0 {
-        return Some(pool[rng.gen_range(0..pool.len())]);
+        return Some(pool[rng.random_range(0..pool.len())]);
     }
-    let mut target = rng.gen_range(0.0..total);
+    let mut target = rng.random_range(0.0..total);
     for &sp in pool {
         let w = stage_spawn_weight(sp);
         if target < w {
@@ -146,7 +146,7 @@ pub fn roll_wild_encounter(
         .collect();
     let can_roll_legendary = allow_legendary && !legendaries.is_empty();
 
-    let roll: u8 = rng.gen_range(0..100);
+    let roll: u8 = rng.random_range(0..100);
     let tier = if can_roll_legendary {
         match roll {
             0..=2 => RarityTier::Legendary,   // 3%
@@ -165,7 +165,7 @@ pub fn roll_wild_encounter(
     };
 
     let species = if tier == RarityTier::Legendary {
-        legendaries[rng.gen_range(0..legendaries.len())]
+        legendaries[rng.random_range(0..legendaries.len())]
     } else {
         let base_pool: Vec<&Species> = pokedex
             .wild_pool(false)
@@ -190,9 +190,9 @@ pub fn roll_wild_encounter(
 
     let min_lvl = partner_level.saturating_sub(3).max(2);
     let max_lvl = (partner_level + 2).min(95).max(min_lvl);
-    let level = rng.gen_range(min_lvl..=max_lvl);
+    let level = rng.random_range(min_lvl..=max_lvl);
     let denom = shiny_odds_denom.max(1);
-    let is_shiny = rng.gen_range(0..denom) == 0;
+    let is_shiny = rng.random_range(0..denom) == 0;
 
     Some(WildEncounter {
         encounter_id: 0,
@@ -713,9 +713,9 @@ pub fn evaluate_catch_attempt_with_context(
     } else {
         let base_prob = ((ctx.species.catch_rate as f64 + 18.0) / 273.0).powf(0.65);
         let prob = (base_prob * bonus.multiplier * 0.78).clamp(0.14, 0.96);
-        rng.gen_range(0.0..1.0) < prob
+        rng.random_range(0.0..1.0) < prob
     };
-    let shakes = if caught { 3 } else { rng.gen_range(1..=2) };
+    let shakes = if caught { 3 } else { rng.random_range(1..=2) };
 
     CatchOutcome {
         caught,
@@ -745,9 +745,9 @@ pub fn evaluate_catch_attempt(
         // Friendly, exciting probability curve derived from canonical catch_rate (3..=255)
         let base_prob = ((catch_rate as f64 + 18.0) / 273.0).powf(0.65);
         let prob = (base_prob * mult * 0.78).clamp(0.14, 0.96);
-        rng.gen_range(0.0..1.0) < prob
+        rng.random_range(0.0..1.0) < prob
     };
-    let shakes = if caught { 3 } else { rng.gen_range(1..=2) };
+    let shakes = if caught { 3 } else { rng.random_range(1..=2) };
 
     CatchOutcome {
         caught,

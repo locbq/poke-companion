@@ -35,7 +35,7 @@ jobs:
 
     steps:
       - name: Checkout full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -69,7 +69,7 @@ jobs:
           cat release-manifest.json
 
       - name: Upload prepared manifests for build jobs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-manifests
           retention-days: 1
@@ -86,12 +86,12 @@ jobs:
 
     steps:
       - name: Checkout exact prepared source SHA
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.source_sha }}
 
       - name: Apply prepared Cargo.toml, Cargo.lock, and release manifest
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-manifests
           path: .
@@ -192,7 +192,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload macOS release packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pkg-macos
           compression-level: 0
@@ -204,7 +204,7 @@ jobs:
 
       - name: Upload macOS build timings (private)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: timings-macos
           retention-days: 14
@@ -218,12 +218,12 @@ jobs:
 
     steps:
       - name: Checkout exact prepared source SHA
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.source_sha }}
 
       - name: Apply prepared Cargo.toml, Cargo.lock, and release manifest
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-manifests
           path: .
@@ -336,7 +336,7 @@ jobs:
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: Upload Windows release package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: pkg-windows-x64
           compression-level: 0
@@ -344,7 +344,7 @@ jobs:
 
       - name: Upload Windows build timings (private)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: timings-windows-x64
           retention-days: 14
@@ -359,20 +359,20 @@ jobs:
 
     steps:
       - name: Checkout exact prepared source SHA with full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.source_sha }}
           fetch-depth: 0
 
       - name: Download release package artifacts only
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: pkg-*
           path: artifacts
           merge-multiple: true
 
       - name: Download prepared Cargo.toml, Cargo.lock, and release manifest
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-manifests
           path: .

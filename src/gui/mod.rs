@@ -1725,7 +1725,9 @@ impl eframe::App for PokeGuiApp {
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
         self.clear_expired_deadlines(Instant::now());
         self.poll_background_events(ctx);
 
@@ -1987,7 +1989,7 @@ impl eframe::App for PokeGuiApp {
         };
 
         // 1. Render Floating Pet (Root Viewport)
-        let pet_frame = render_floating_pet(ctx, &rctx, &mut self.textures);
+        let pet_frame = render_floating_pet(ui, &rctx, &mut self.textures);
         let pet_hovered = pet_frame.hovered;
         let pin_hover = pet_frame.pin_hover;
         let mut pending_actions = pet_frame.actions;

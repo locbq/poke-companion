@@ -305,7 +305,7 @@ fn texture_bank_loads_and_sizes_official_type_badges() {
         let tex = bank
             .get_type_badge(&ctx, ty)
             .unwrap_or_else(|| panic!("Missing GPU texture for {}", ty.label()));
-        assert_eq!(tex.size(), [200, 40]);
+        assert_eq!(tex.resolution(), [200, 40]);
 
         // Cached repeat lookup returns the exact same texture ID.
         let cached = bank.get_type_badge(&ctx, ty).unwrap();
@@ -1224,8 +1224,8 @@ fn egui_default_fonts_support_all_gui_unicode_symbols() {
     }
     assert!(!used_non_ascii.is_empty());
 
-    let _ = ctx.run(eframe::egui::RawInput::default(), |ctx| {
-        ctx.fonts(|fonts| {
+    let mut out = ctx.run_ui(eframe::egui::RawInput::default(), |ui| {
+        ui.ctx().fonts_mut(|fonts| {
             let fid = eframe::egui::FontId::proportional(14.0);
             let missing_uv = fonts
                 .layout_no_wrap("\u{FFFD}".to_string(), fid.clone(), eframe::egui::Color32::WHITE)
@@ -1251,6 +1251,7 @@ fn egui_default_fonts_support_all_gui_unicode_symbols() {
             );
         });
     });
+    out.textures_delta.clear();
 }
 
 #[cfg(feature = "desktop")]

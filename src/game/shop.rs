@@ -1,6 +1,6 @@
 use crate::data::Pokedex;
 use crate::data::species::EvolutionTrigger;
-use rand::Rng;
+use rand::{Rng, RngExt};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -539,7 +539,7 @@ pub const SPECIALTY_BALL_DROP_KEYS: &[&str] = &[
 ];
 
 pub fn roll_specialty_ball_drop<R: Rng + ?Sized>(rng: &mut R) -> &'static str {
-    SPECIALTY_BALL_DROP_KEYS[rng.gen_range(0..SPECIALTY_BALL_DROP_KEYS.len())]
+    SPECIALTY_BALL_DROP_KEYS[rng.random_range(0..SPECIALTY_BALL_DROP_KEYS.len())]
 }
 
 /// Core evolution drop pool (7 Evolution Stones + Link Cable).
@@ -626,14 +626,14 @@ pub fn roll_evolution_drop<R: Rng + ?Sized>(pokedex: &Pokedex, rng: &mut R) -> &
     let (core, trade) = eligible_evolution_drop_pools(pokedex);
     match (!core.is_empty(), !trade.is_empty()) {
         (true, true) => {
-            if rng.gen_bool(0.5) {
-                core[rng.gen_range(0..core.len())]
+            if rng.random_bool(0.5) {
+                core[rng.random_range(0..core.len())]
             } else {
-                trade[rng.gen_range(0..trade.len())]
+                trade[rng.random_range(0..trade.len())]
             }
         }
-        (true, false) => core[rng.gen_range(0..core.len())],
-        (false, true) => trade[rng.gen_range(0..trade.len())],
-        (false, false) => EVOLUTION_DROP_KEYS[rng.gen_range(0..EVOLUTION_DROP_KEYS.len())],
+        (true, false) => core[rng.random_range(0..core.len())],
+        (false, true) => trade[rng.random_range(0..trade.len())],
+        (false, false) => EVOLUTION_DROP_KEYS[rng.random_range(0..EVOLUTION_DROP_KEYS.len())],
     }
 }

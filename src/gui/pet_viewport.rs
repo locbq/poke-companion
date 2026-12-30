@@ -342,7 +342,7 @@ pub fn render_speech_bubble(
 
     let font_id = FontId::proportional(12.0);
     let max_text_w = 260.0_f32;
-    let text_sz = root_ctx.fonts(|fonts| {
+    let text_sz = root_ctx.fonts_mut(|fonts| {
         let job = speech_bubble_layout_job(toast_txt, font_id.clone(), Color32::WHITE, max_text_w);
         fonts.layout_job(job).size()
     });
@@ -402,7 +402,9 @@ pub fn render_speech_bubble(
     root_ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("poke_pet_speech"),
         builder,
-        |ctx, _class| {
+        |vp_ui, _class| {
+            let ctx = vp_ui.ctx().clone();
+            let ctx = &ctx;
             ensure_overlay_transparency("Pet Speech");
             if needs_geom_sync {
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(bubble_pos));
@@ -411,7 +413,7 @@ pub fn render_speech_bubble(
             }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(ctx, |ui| {
+                .show(vp_ui, |ui| {
                     let full = ui.max_rect();
                     let painter = ui.painter();
 
@@ -486,7 +488,7 @@ pub fn render_speech_bubble(
                     // Centered wrapped text inside the comic bubble (up to 4 lines, ellipsized cleanly)
                     let text_rect = box_rect.shrink2(Vec2::new(pad_x - 2.0, pad_y - 2.0));
                     let wrap_w = max_text_w.min(text_rect.width().max(40.0));
-                    let galley = ui.fonts(|fonts| {
+                    let galley = ui.ctx().fonts_mut(|fonts| {
                         let job = speech_bubble_layout_job(
                             &txt_owned,
                             font_id.clone(),
@@ -581,10 +583,12 @@ pub struct PetRenderCtx<'a> {
 
 /// Renders the transparent borderless Floating Desktop Pet inside the root viewport.
 pub fn render_floating_pet(
-    ctx: &egui::Context,
+    root_ui: &mut egui::Ui,
     rctx: &PetRenderCtx<'_>,
     textures: &mut TextureBank,
 ) -> PetFrameResult {
+    let ctx = root_ui.ctx().clone();
+    let ctx = &ctx;
     let mut actions = Vec::new();
     let mut is_hovered = false;
     let mut pin_hover = false;
@@ -605,7 +609,7 @@ pub fn render_floating_pet(
 
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
-        .show(ctx, |ui| {
+        .show(root_ui, |ui| {
             let full = ui.max_rect();
             let painter = ui.painter().clone();
 
@@ -908,7 +912,7 @@ pub fn render_floating_pet(
                     format!("! Wild {wname}")
                 };
                 let pill_font = FontId::proportional(10.5);
-                let text_w = ui.fonts(|f| {
+                let text_w = ui.ctx().fonts_mut(|f| {
                     f.layout_no_wrap(label.clone(), pill_font.clone(), Color32::WHITE)
                         .size()
                         .x
@@ -1051,7 +1055,9 @@ pub fn render_context_menu_viewport(
     root_ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("poke_context_menu"),
         builder,
-        |ctx, _class| {
+        |vp_ui, _class| {
+            let ctx = vp_ui.ctx().clone();
+            let ctx = &ctx;
             ensure_overlay_transparency("Poke Menu");
             // Only send OuterPosition/InnerSize when target geometry actually changed
             if needs_geom_sync {
@@ -1066,7 +1072,7 @@ pub fn render_context_menu_viewport(
 
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(ctx, |ui| {
+                .show(vp_ui, |ui| {
                     if ui.rect_contains_pointer(ui.max_rect())
                         || ctx.input(|i| i.pointer.hover_pos().is_some())
                     {
@@ -1087,7 +1093,7 @@ pub fn render_context_menu_viewport(
                     );
 
                     let inner = card_rect.shrink(8.0);
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("ctx_menu_scroll")
                             .show(ui, |ui| {
@@ -1447,7 +1453,9 @@ pub fn render_hover_card(
     root_ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("poke_hover_card"),
         builder,
-        |ctx, _class| {
+        |vp_ui, _class| {
+            let ctx = vp_ui.ctx().clone();
+            let ctx = &ctx;
             ensure_overlay_transparency("Partner Stats");
             // Only send OuterPosition/InnerSize when target geometry actually changed (>1 px)
             if needs_geom_sync {
@@ -1457,7 +1465,7 @@ pub fn render_hover_card(
             }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
-                .show(ctx, |ui| {
+                .show(vp_ui, |ui| {
                     let full = ui.max_rect();
                     if ui.rect_contains_pointer(full) {
                         card_hovered = true;
@@ -1478,7 +1486,7 @@ pub fn render_hover_card(
                     );
 
                     let inner = card_rect.shrink(12.0);
-                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                         // Header row: Name + Shiny + Level + Hub button
                         ui.horizontal(|ui| {
                             let name_txt = format!(
@@ -1570,7 +1578,7 @@ pub fn render_hover_card(
                                 if task.other_running_count > 0 {
                                     let badge_txt =
                                         format!("+{} active", task.other_running_count);
-                                    let badge_w = ui.fonts(|f| {
+                                    let badge_w = ui.ctx().fonts_mut(|f| {
                                         f.layout_no_wrap(
                                             badge_txt.clone(),
                                             FontId::proportional(9.5),
@@ -2048,7 +2056,7 @@ pub const TYPE_BADGE_ASPECT: f32 = 5.0;
 pub fn type_badge_size(tex: Option<&egui::TextureHandle>, height: f32) -> Vec2 {
     let aspect = tex
         .map(|t| {
-            let sz = t.size_vec2();
+            let sz = t.resolution_vec2();
             if sz.y > 0.0 { sz.x / sz.y } else { TYPE_BADGE_ASPECT }
         })
         .unwrap_or(TYPE_BADGE_ASPECT);

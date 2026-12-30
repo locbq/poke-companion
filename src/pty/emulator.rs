@@ -1,7 +1,8 @@
-use ratatui::buffer::Buffer;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::Widget;
+use std::num::NonZeroU16;
 use unicode_width::UnicodeWidthStr;
 
 pub struct TerminalEmulator {
@@ -15,7 +16,11 @@ impl TerminalEmulator {
         let r = rows.max(2);
         let c = cols.max(10);
         Self {
-            parser: vt100::Parser::new(r, c, 2000),
+            parser: vt100::Parser::new(
+                NonZeroU16::new(r).expect("rows clamped to >= 2"),
+                NonZeroU16::new(c).expect("cols clamped to >= 10"),
+                2000,
+            ),
             rows: r,
             cols: c,
         }
@@ -31,7 +36,10 @@ impl TerminalEmulator {
         if r != self.rows || c != self.cols {
             self.rows = r;
             self.cols = c;
-            self.parser.set_size(r, c);
+            self.parser.set_size(
+                NonZeroU16::new(r).expect("rows clamped to >= 2"),
+                NonZeroU16::new(c).expect("cols clamped to >= 10"),
+            );
         }
     }
 
@@ -40,7 +48,7 @@ impl TerminalEmulator {
     }
 
     pub fn set_scrollback(&mut self, offset: usize) {
-        self.parser.set_scrollback(offset);
+        self.parser.screen_mut().set_scrollback(offset);
     }
 
     pub fn scrollback(&self) -> usize {
@@ -66,8 +74,8 @@ impl<'a> TerminalPaneWidget<'a> {
 impl Widget for TerminalPaneWidget<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let (s_rows, s_cols) = self.screen.size();
-        let max_rows = area.height.min(s_rows);
-        let max_cols = area.width.min(s_cols);
+        let max_rows = area.height.min(s_rows.get());
+        let max_cols = area.width.min(s_cols.get());
         let (cur_r, cur_c) = self.screen.cursor_position();
         let show_soft_cursor =
             !self.focused && !self.screen.hide_cursor() && self.screen.scrollback() == 0;
@@ -79,7 +87,7 @@ impl Widget for TerminalPaneWidget<'_> {
                 };
                 if cell.is_wide_continuation() {
                     if let Some(dst) = buf.cell_mut((area.x + col, area.y + row)) {
-                        dst.set_symbol("").set_skip(true);
+                        dst.set_symbol("").set_diff_option(CellDiffOption::Skip);
                     }
                     continue;
                 }
@@ -108,21 +116,27 @@ impl Widget for TerminalPaneWidget<'_> {
 
                 if let Some(dst) = buf.cell_mut((area.x + col, area.y + row)) {
                     if cell.is_wide() && col + 1 >= max_cols {
-                        dst.set_symbol(" ").set_style(style).set_skip(false);
+                        dst.set_symbol(" ")
+                            .set_style(style)
+                            .set_diff_option(CellDiffOption::None);
                     } else if cell.has_contents() {
                         let text = cell.contents();
                         let sym = if text.is_empty()
                             || (!text.is_ascii()
                                 && col + 1 >= max_cols
-                                && UnicodeWidthStr::width(text.as_str()) > 1)
+                                && UnicodeWidthStr::width(text) > 1)
                         {
                             " "
                         } else {
-                            text.as_str()
+                            text
                         };
-                        dst.set_symbol(sym).set_style(style).set_skip(false);
+                        dst.set_symbol(sym)
+                            .set_style(style)
+                            .set_diff_option(CellDiffOption::None);
                     } else {
-                        dst.set_symbol(" ").set_style(style).set_skip(false);
+                        dst.set_symbol(" ")
+                            .set_style(style)
+                            .set_diff_option(CellDiffOption::None);
                     }
                 }
             }
@@ -156,29 +170,29 @@ mod tests {
 
         // In-bounds wide cell at col 0..2 renders '漢' at col 0 and marks col 1 skipped + empty.
         assert_eq!(buf[(0, 0)].symbol(), "漢");
-        assert!(!buf[(0, 0)].skip);
+        assert_eq!(buf[(0, 0)].diff_option, CellDiffOption::None);
         assert_eq!(buf[(1, 0)].symbol(), "");
-        assert!(buf[(1, 0)].skip);
+        assert_eq!(buf[(1, 0)].diff_option, CellDiffOption::Skip);
 
         // Wide cell at col 9 (`col + 1 >= max_cols`) must degrade to " " with cell style
         // so it never overflows into the HUD border at col 10!
         assert_eq!(buf[(9, 0)].symbol(), " ");
-        assert!(!buf[(9, 0)].skip);
+        assert_eq!(buf[(9, 0)].diff_option, CellDiffOption::None);
         assert_eq!(buf[(9, 0)].bg, Color::Indexed(1));
         assert_eq!(buf[(10, 0)].symbol(), "│");
-        assert!(!buf[(10, 0)].skip);
+        assert_eq!(buf[(10, 0)].diff_option, CellDiffOption::None);
     }
 
     #[test]
     fn p11_empty_cells_render_space_fast_path_and_clear_stale_skip_flags() {
         let emu = TerminalEmulator::new(2, 10);
         let mut buf = Buffer::empty(Rect::new(0, 0, 10, 2));
-        // Simulate a reused buffer cell that previously had `skip = true`
-        buf[(3, 0)].set_symbol("").set_skip(true);
+        // Simulate a reused buffer cell that previously had `CellDiffOption::Skip`
+        buf[(3, 0)].set_symbol("").set_diff_option(CellDiffOption::Skip);
 
         TerminalPaneWidget::new(emu.screen(), true).render(Rect::new(0, 0, 10, 2), &mut buf);
 
         assert_eq!(buf[(3, 0)].symbol(), " ");
-        assert!(!buf[(3, 0)].skip);
+        assert_eq!(buf[(3, 0)].diff_option, CellDiffOption::None);
     }
 }

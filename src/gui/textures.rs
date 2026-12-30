@@ -728,10 +728,11 @@ impl Drop for WorkerInFlightGuard {
 
 fn gif_worker_loop(shared: SharedPool, config: Arc<GifPoolConfig>, done: Arc<AtomicBool>) {
     let connect_timeout = config.request_timeout.min(DEFAULT_GIF_CONNECT_TIMEOUT);
-    let agent = ureq::AgentBuilder::new()
-        .timeout(config.request_timeout)
-        .timeout_connect(connect_timeout)
+    let agent_config = ureq::Agent::config_builder()
+        .timeout_global(Some(config.request_timeout))
+        .timeout_connect(Some(connect_timeout))
         .build();
+    let agent = ureq::Agent::new_with_config(agent_config);
     gif_worker_loop_with_loader(shared, config, done, |key, cfg, is_cancelled| {
         load_or_fetch_validated_gif(key, cfg, &agent, is_cancelled)
     });
@@ -954,7 +955,7 @@ where
         }
         let resp = match agent
             .get(url)
-            .set("User-Agent", "poke-cli-wrapper/0.3")
+            .header("User-Agent", "poke-cli-wrapper/0.3")
             .call()
         {
             Ok(r) => r,
@@ -965,7 +966,7 @@ where
         };
 
         let mut buf = Vec::new();
-        if let Err(e) = resp.into_reader().take(max_read).read_to_end(&mut buf) {
+        if let Err(e) = resp.into_body().into_reader().take(max_read).read_to_end(&mut buf) {
             last_err = anyhow::anyhow!("HTTP body read failed: {e}");
             continue;
         }
@@ -1925,7 +1926,7 @@ impl PetSizePreset {
 
 /// Computes an aspect-preserving size inside `max_box` that keeps pixel art clean and un-squished.
 pub fn fit_sprite_size(tex: &TextureHandle, max_w: f32, max_h: f32) -> egui::Vec2 {
-    let sz = tex.size_vec2();
+    let sz = tex.resolution_vec2();
     if sz.x <= 0.0 || sz.y <= 0.0 {
         return egui::vec2(max_w, max_h);
     }
@@ -1972,7 +1973,7 @@ pub fn pet_native_sprite_size(
     pet_size: &str,
     is_3d: bool,
 ) -> egui::Vec2 {
-    pet_native_sprite_size_for_dims(tex.size_vec2(), pet_size, is_3d)
+    pet_native_sprite_size_for_dims(tex.resolution_vec2(), pet_size, is_3d)
 }
 
 fn sprite_to_color_image(asset: &SpriteAsset, tint_silhouette: Option<[u8; 4]>) -> ColorImage {

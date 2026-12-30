@@ -11,7 +11,7 @@ use crate::pet::speech::{
 use crate::signals::CompanionMood;
 use crate::signals::task_context::{PinnedTask, TaskContext};
 use anyhow::{Context, Result, anyhow, bail};
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -821,7 +821,7 @@ fn open_lock_file(path: &Path) -> Result<File> {
 
 fn random_hex_token(bytes_len: usize) -> String {
     let mut bytes = vec![0u8; bytes_len];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     let mut out = String::with_capacity(bytes_len * 2);
     for b in bytes {
         use std::fmt::Write as _;

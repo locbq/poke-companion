@@ -119,7 +119,9 @@ impl EvolutionCeremony {
         root_ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("poke_evo_ceremony"),
             builder,
-            |ctx, _class| {
+            |vp_ui, _class| {
+                let ctx = vp_ui.ctx().clone();
+                let ctx = &ctx;
                 ensure_overlay_transparency("Evolution Ceremony");
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
                 let t = self.elapsed();
@@ -141,7 +143,7 @@ impl EvolutionCeremony {
 
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
-                    .show(ctx, |ui| {
+                    .show(vp_ui, |ui| {
                         let rect = ui.max_rect().shrink(4.0);
                         let painter = ui.painter().clone();
 

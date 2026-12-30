@@ -1,7 +1,6 @@
 use crate::data::species::PokemonType;
 use crate::game::shop::format_price;
 use crate::signals::task_context::{TaskContext, truncate_words};
-use rand::Rng;
 
 /// Visual accent tone for comic speech bubbles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -477,7 +476,7 @@ pub fn pick_speech(
 
 /// Picks a randomized speech line for `event` using thread-local RNG.
 pub fn random_speech(event: SpeechEvent<'_>, partner_types: &[PokemonType]) -> String {
-    let seed: u64 = rand::thread_rng().r#gen();
+    let seed: u64 = rand::random();
     pick_speech(event, partner_types, seed)
 }
 
@@ -620,6 +619,6 @@ pub fn random_task_speech(
     event: TaskSpeechEvent<'_>,
     partner_types: &[PokemonType],
 ) -> (String, SpeechTone) {
-    let seed: u64 = rand::thread_rng().r#gen();
+    let seed: u64 = rand::random();
     pick_task_speech(event, partner_types, seed)
 }

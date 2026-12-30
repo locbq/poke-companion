@@ -64,7 +64,7 @@ impl Store {
         ) {
             Ok(stmt) => stmt,
             Err(rusqlite::Error::SqliteFailure(err, msg))
-                if err.extended_code == rusqlite::ffi::SQLITE_ERROR
+                if err.extended_code.get() == rusqlite::ffi::SQLITE_ERROR
                     && msg
                         .as_deref()
                         .is_some_and(|m| m.contains("no such table")) =>

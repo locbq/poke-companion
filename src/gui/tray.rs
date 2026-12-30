@@ -33,7 +33,7 @@ mod imp {
             let (tx, rx) = mpsc::channel();
             let menu_tx = tx.clone();
             let menu_wake = wakeup.clone();
-            MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+            MenuEvent::set_event_handler(Some(Arc::new(move |ev: MenuEvent| {
                 let action = match ev.id.0.as_str() {
                     ID_OPEN_HUB => Some(TrayAction::OpenHub),
                     ID_TOGGLE_PET => Some(TrayAction::TogglePet),
@@ -47,7 +47,7 @@ mod imp {
                         wake();
                     }
                 }
-            }));
+            })));
 
             let icon_tx = tx;
             let icon_wake = wakeup;
