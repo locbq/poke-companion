@@ -1,8 +1,8 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use poke_core::cli::{Cli, Command, HooksAction, PacksAction, StartupAction};
 use poke_core::config::{AppConfig, AppPaths};
 use poke_core::data::Pokedex;
-use poke_core::data::packs::{ALL_GENERATIONS, GENERATIONS, normalize_enabled_generations};
+use poke_core::data::packs::{ALL_GENERATIONS, GENERATIONS};
 use poke_core::db::Store;
 use poke_core::game::encounter::{format_countdown, wild_remaining_secs};
 use poke_core::game::shop::format_price;
@@ -68,7 +68,7 @@ fn run() -> Result<i32> {
         }
         #[cfg(not(feature = "desktop"))]
         {
-            bail!(
+            anyhow::bail!(
                 "This `poke` binary was built without the `desktop` GUI feature. Install `poke-gui` or rebuild with `--features desktop`."
             );
         }
@@ -156,8 +156,12 @@ fn run() -> Result<i32> {
         Some(Command::Integrations { action }) | Some(Command::Hooks { action }) => {
             match action {
                 HooksAction::Status => print_hooks_status()?,
-                HooksAction::Install { provider } => install_integrations(provider.as_deref())?,
-                HooksAction::Uninstall { provider } => uninstall_integrations(provider.as_deref())?,
+                HooksAction::Install { provider } => {
+                    println!("{}", install_integrations(provider.as_deref())?)
+                }
+                HooksAction::Uninstall { provider } => {
+                    println!("{}", uninstall_integrations(provider.as_deref())?)
+                }
             }
             return Ok(0);
         }
@@ -383,6 +387,17 @@ fn active_partner_types(
     Pokedex::types_for_species(species_id).unwrap_or_default()
 }
 
+fn hook_enabled(config: &AppConfig, provider: &str) -> bool {
+    let connections = &config.connections;
+    match poke_core::signals::hooks::normalize_integration_provider(provider) {
+        Some("agy") => connections.antigravity,
+        Some("claude") => connections.claude_code,
+        Some("gemini") => connections.gemini,
+        Some("codex") => connections.codex,
+        _ => true,
+    }
+}
+
 fn handle_hook_emit(
     provider: &str,
     event: &str,
@@ -392,8 +407,14 @@ fn handle_hook_emit(
 ) -> Result<()> {
     let paths = AppPaths::resolve()?;
     let config = AppConfig::load_or_create(&paths)?;
-    let stdin_payload = if event != "session-start" && payload.is_none() {
-        read_optional_hook_stdin()
+    if !hook_enabled(&config, provider) {
+        return Ok(());
+    }
+    let stdin_payload = if payload.is_none() {
+        match read_optional_hook_stdin() {
+            Ok(data) => data,
+            Err(_) => return Ok(()),
+        }
     } else {
         None
     };
@@ -420,7 +441,22 @@ fn handle_hook_emit_with_paths(
     payload: Option<&str>,
     stdin_payload: Option<&str>,
 ) -> Result<()> {
+    if !hook_enabled(config, provider)
+        || payload
+            .or(stdin_payload)
+            .is_some_and(|s| s.len() as u64 > MAX_HOOK_STDIN_BYTES)
+    {
+        return Ok(());
+    }
     if event == "session-start" {
+        if let Some(input) = payload.or(stdin_payload)
+            && !matches!(
+                serde_json::from_str::<serde_json::Value>(input),
+                Ok(serde_json::Value::Object(_))
+            )
+        {
+            return Ok(());
+        }
         if auto_launch
             && config.connections.auto_launch_on_ai_session
             && !auto_launch_disabled_by_env()
@@ -540,8 +576,13 @@ fn is_non_exp_hook_speech_event(event: &str, sig: &poke_core::signals::SignalEve
 }
 
 fn print_status(store: &mut Store, pokedex: &Pokedex, paths: &AppPaths) -> Result<()> {
-    let _ = GameEngine::expire_wild_encounter_if_needed(store, pokedex);
-    let summary = store.load_status_summary()?;
+    let mut summary = store.load_status_summary()?;
+    if let Some(wild) = &summary.wild_encounter
+        && wild_remaining_secs(wild, pokedex).is_some_and(|left| left <= 0)
+    {
+        GameEngine::expire_wild_encounter_for(store, pokedex, Some(wild.encounter_id))?;
+        summary = store.load_status_summary()?;
+    }
     let p = &summary.profile;
     match &summary.active_partner {
         Some(partner) => {
@@ -568,9 +609,9 @@ fn print_status(store: &mut Store, pokedex: &Pokedex, paths: &AppPaths) -> Resul
         p.best_streak
     );
     println!(
-        "Pokedex : {}/{} caught ({} seen, ★{} shiny)  |  Box: {} Pokemon",
+        "Pokedex : {}/{} caught lifetime ({} seen, ★{} shiny)  |  Box: {} Pokemon",
         summary.caught_species_count,
-        pokedex.count(),
+        pokedex.lifetime_count(),
         summary.seen_species_count,
         summary.shiny_species_count,
         summary.box_count
@@ -638,33 +679,35 @@ fn print_activity_log(store: &Store, limit: usize) -> Result<()> {
     Ok(())
 }
 
-fn read_hook_payload_from_reader<R: Read>(reader: R) -> Option<String> {
+fn read_hook_payload_from_reader<R: Read>(reader: R) -> Result<Option<String>> {
     let mut bytes = Vec::new();
     reader
-        .take(MAX_HOOK_STDIN_BYTES)
-        .read_to_end(&mut bytes)
-        .ok()?;
+        .take(MAX_HOOK_STDIN_BYTES + 1)
+        .read_to_end(&mut bytes)?;
     if bytes.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let text = String::from_utf8_lossy(&bytes);
-    let trimmed = text.trim();
-    if trimmed.starts_with('{') {
-        Some(trimmed.to_string())
-    } else {
-        None
-    }
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_HOOK_STDIN_BYTES,
+        "Hook input too large"
+    );
+    let text = String::from_utf8(bytes)?;
+    anyhow::ensure!(
+        text.trim_start().starts_with('{'),
+        "Expected a hook JSON object"
+    );
+    Ok(Some(text))
 }
 
-fn read_optional_hook_stdin() -> Option<String> {
+fn read_optional_hook_stdin() -> Result<Option<String>> {
     if io::stdin().is_terminal() {
-        return None;
+        return Ok(None);
     }
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = tx.send(read_hook_payload_from_reader(io::stdin()));
     });
-    rx.recv_timeout(HOOK_STDIN_TIMEOUT).ok().flatten()
+    rx.recv_timeout(HOOK_STDIN_TIMEOUT)?
 }
 
 fn handle_task_command(
@@ -767,36 +810,17 @@ fn handle_packs_command(
             }
         }
         PacksAction::Enable { gen_num } => {
-            if !(1..=9).contains(gen_num) {
-                bail!("Generation must be between 1 and 9.");
-            }
-            if !config.gameplay.enabled_generations.contains(gen_num) {
-                config.gameplay.enabled_generations.push(*gen_num);
-                config.gameplay.enabled_generations =
-                    normalize_enabled_generations(&config.gameplay.enabled_generations);
-                config.save(paths)?;
-            }
+            config.set_generation(paths, *gen_num, true)?;
             println!("Generation {gen_num} enabled (offline)!");
         }
         PacksAction::Disable { gen_num } => {
-            if !(1..=9).contains(gen_num) {
-                bail!("Generation must be between 1 and 9.");
-            }
-            if config.gameplay.enabled_generations.len() <= 1
-                && config.gameplay.enabled_generations.contains(gen_num)
-            {
-                bail!("At least 1 generation must remain enabled.");
-            }
-            config
-                .gameplay
-                .enabled_generations
-                .retain(|&g| g != *gen_num);
-            config.save(paths)?;
+            config.set_generation(paths, *gen_num, false)?;
             println!("Generation {gen_num} disabled.");
         }
         PacksAction::EnableAll => {
-            config.gameplay.enabled_generations = ALL_GENERATIONS.to_vec();
-            config.save(paths)?;
+            config.update(paths, |cfg| {
+                cfg.gameplay.enabled_generations = ALL_GENERATIONS.to_vec()
+            })?;
             println!("All 9 generations (#0001-#1025) enabled offline!");
         }
     }
@@ -817,7 +841,9 @@ mod tests {
     fn hook_stdin_reads_over_64kib_json_without_truncation() {
         let padding = "a".repeat(80_000);
         let json = format!(r#"{{"tool_name":"Write","body":"{padding}","is_error":true}}"#);
-        let got = read_hook_payload_from_reader(json.as_bytes()).expect("payload read");
+        let got = read_hook_payload_from_reader(json.as_bytes())
+            .unwrap()
+            .expect("payload read");
         assert_eq!(got.len(), json.len());
         let parsed: serde_json::Value = serde_json::from_str(&got).expect("valid JSON");
         assert_eq!(parsed["is_error"], true);
@@ -835,17 +861,14 @@ mod tests {
         raw.extend_from_slice("🚀\"}".as_bytes());
         assert!(raw.len() > cap);
 
-        let got = read_hook_payload_from_reader(raw.as_slice())
-            .expect("multibyte boundary at 2 MiB must not fail UTF-8 decoding");
-        assert!(got.starts_with(prefix));
-        assert!(got.contains('\u{FFFD}'));
+        assert!(read_hook_payload_from_reader(raw.as_slice()).is_err());
     }
 
     #[test]
     fn hook_stdin_rejects_empty_or_non_json() {
-        assert!(read_hook_payload_from_reader(&b""[..]).is_none());
-        assert!(read_hook_payload_from_reader(&b"   \n\t "[..]).is_none());
-        assert!(read_hook_payload_from_reader(&b"not json"[..]).is_none());
+        assert!(read_hook_payload_from_reader(&b""[..]).unwrap().is_none());
+        assert!(read_hook_payload_from_reader(&b"   \n\t "[..]).is_err());
+        assert!(read_hook_payload_from_reader(&b"not json"[..]).is_err());
     }
 
     #[test]
@@ -893,6 +916,98 @@ mod tests {
             Some(TaskPhase::Doing)
         );
         assert!(!is_non_exp_hook_speech_event("tool", &ok_sig));
+    }
+
+    fn audit_paths(tmp: &tempfile::TempDir) -> AppPaths {
+        let root = tmp.path();
+        AppPaths {
+            config_dir: root.join("cfg"),
+            config_file: root.join("cfg/config.toml"),
+            data_dir: root.join("data"),
+            db_file: root.join("data/save.db"),
+            packs_dir: root.join("data/packs"),
+            runtime_dir: root.join("data/runtime"),
+        }
+    }
+
+    #[test]
+    fn audit_paused_and_invalid_hooks_never_open_save() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = audit_paths(&tmp);
+        let mut cfg = AppConfig::default();
+        cfg.connections.claude_code = false;
+        cfg.connections.antigravity = false;
+        cfg.connections.gemini = false;
+        cfg.connections.codex = false;
+        for provider in [
+            "claude",
+            "claude_code",
+            "agy",
+            "antigravity",
+            "gemini",
+            "codex",
+        ] {
+            assert!(!hook_enabled(&cfg, provider));
+            for event in ["session-start", "tool", "stop"] {
+                handle_hook_emit_with_paths(&paths, &cfg, provider, event, None, true, None, None)
+                    .unwrap();
+            }
+            assert!(hook_enabled(&AppConfig::default(), provider));
+        }
+        let cfg = AppConfig::default();
+        for (provider, text) in [
+            ("codex", r#"{"type":"irrelevant"}"#),
+            ("claude", "{broken"),
+            ("gemini", "[]"),
+            ("agy", "bad"),
+        ] {
+            for (arg, stdin) in [(Some(text), None), (None, Some(text))] {
+                handle_hook_emit_with_paths(&paths, &cfg, provider, "stop", None, true, arg, stdin)
+                    .unwrap();
+            }
+        }
+        assert!(!paths.db_file.exists() && !paths.runtime_dir.exists());
+        handle_hook_emit_with_paths(&paths, &cfg, "claude", "stop", None, false, None, None)
+            .unwrap();
+        assert!(paths.db_file.exists());
+    }
+
+    #[test]
+    fn audit_status_reads_during_another_write_until_encounter_is_due() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = audit_paths(&tmp);
+        let dex = Pokedex::load(&[1]).unwrap();
+        let mut client =
+            Store::open_with_busy_timeout(&paths.db_file, "Red", Duration::from_millis(5)).unwrap();
+        let mut writer = Store::open(&paths.db_file, "Red").unwrap();
+        writer
+            .transact(|tx| {
+                print_status(&mut client, &dex, &paths)?;
+                tx.execute(
+                    "INSERT INTO wild_encounter VALUES (1,42,25,5,0,?1,'test')",
+                    [chrono::Utc::now().to_rfc3339()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        writer
+            .transact(|tx| {
+                print_status(&mut client, &dex, &paths)?;
+                tx.execute(
+                    "UPDATE wild_encounter SET spawned_at='2000-01-01T00:00:00Z'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        print_status(&mut client, &dex, &paths).unwrap();
+        assert!(
+            writer
+                .load_status_summary()
+                .unwrap()
+                .wild_encounter
+                .is_none()
+        );
     }
 
     #[test]

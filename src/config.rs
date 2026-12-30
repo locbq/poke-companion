@@ -262,6 +262,10 @@ pub struct AppConfig {
     pub audio: AudioConfig,
     /// Custom command binary overrides (e.g., claude = "/path/to/claude").
     pub cli_bins: BTreeMap<String, String>,
+    // Snapshot for callers of save() that still edit a loaded config directly.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub baseline: Option<std::sync::Arc<serde_json::Value>>,
 }
 
 impl Default for AppConfig {
@@ -283,6 +287,7 @@ impl Default for AppConfig {
             gameplay: GameplayConfig::default(),
             audio: AudioConfig::default(),
             cli_bins,
+            baseline: None,
         }
     }
 }
@@ -354,12 +359,148 @@ impl AppPaths {
     }
 }
 
+// Store the exact previous bytes so recovery also preserves comments and unknown settings.
+#[derive(Serialize, Deserialize)]
+struct ConfigJournal {
+    token: String,
+    previous: Option<Vec<u8>>,
+}
+
 impl AppConfig {
-    pub fn load_or_create(paths: &AppPaths) -> Result<Self> {
+    fn lock(paths: &AppPaths) -> Result<fs::File> {
         paths.ensure_dirs()?;
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(paths.config_file.with_extension("lock"))?;
+        lock.lock()?;
+        Self::recover(paths)?;
+        Ok(lock)
+    }
+
+    fn recover(paths: &AppPaths) -> Result<()> {
+        use rusqlite::OptionalExtension;
+        let path = paths.config_file.with_extension("pending");
+        if !path.try_exists()? {
+            return Ok(());
+        }
+        let journal: ConfigJournal = serde_json::from_slice(&fs::read(&path)?)?;
+        let db = rusqlite::Connection::open_with_flags(
+            &paths.db_file,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let token: Option<String> = db
+            .query_row(
+                "SELECT value FROM meta WHERE key='config_commit'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if token.as_ref() != Some(&journal.token) {
+            if let Some(previous) = journal.previous {
+                if fs::read(&paths.config_file).ok().as_ref() != Some(&previous) {
+                    write_atomic(&paths.config_file, &previous)?;
+                }
+            } else if paths.config_file.try_exists()? {
+                fs::remove_file(&paths.config_file)?;
+            }
+        }
+        fs::remove_file(path)?;
+        Ok(())
+    }
+
+    // Lock order is always config first, then SQLite. A committed token decides crash recovery.
+    pub(crate) fn commit_with_store(
+        &mut self,
+        paths: &AppPaths,
+        store: &mut crate::db::Store,
+        change: impl FnOnce(&mut Self),
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let _lock = Self::lock(paths)?;
+        let previous = if paths.config_file.try_exists()? {
+            Some(fs::read(&paths.config_file)?)
+        } else {
+            None
+        };
+        let mut next = if previous.is_some() {
+            Self::read_locked(paths)?
+        } else {
+            Self::default()
+        };
+        change(&mut next);
+        next.record_baseline()?;
+        let body = toml::to_string_pretty(&next)?;
+        let _: Self = toml::from_str(&body)?;
+        let journal = ConfigJournal {
+            token: format!("{:032x}", rand::random::<u128>()),
+            previous,
+        };
+        let path = paths.config_file.with_extension("pending");
+        write_atomic(&path, &serde_json::to_vec(&journal)?)?;
+        let result = store.transact(|tx| {
+            write(tx)?;
+            crate::db::set_meta(tx, "config_commit", &journal.token)?;
+            write_atomic(&paths.config_file, body.as_bytes())
+        });
+        if let Err(err) = result {
+            Self::recover(paths).context("Settings recovery pending, reopen the app to retry")?;
+            return Err(err);
+        }
+        *self = next;
+        // A retained journal with the committed token is safe to clear on the next open.
+        let _ = fs::remove_file(path);
+        Ok(())
+    }
+
+    pub fn update(&mut self, paths: &AppPaths, change: impl FnOnce(&mut Self)) -> Result<()> {
+        let _lock = Self::lock(paths)?;
+        let mut next = Self::read_locked(paths)?;
+        change(&mut next);
+        next.save_locked(paths)?;
+        *self = next;
+        Ok(())
+    }
+
+    pub fn set_generation(
+        &mut self,
+        paths: &AppPaths,
+        generation: u8,
+        enabled: bool,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            (1..=9).contains(&generation),
+            "Generation must be between 1 and 9."
+        );
+        let _lock = Self::lock(paths)?;
+        let mut next = Self::read_locked(paths)?;
+        let gens = &mut next.gameplay.enabled_generations;
+        if enabled {
+            gens.push(generation);
+            *gens = crate::data::packs::normalize_enabled_generations(gens);
+        } else {
+            gens.retain(|&g| g != generation);
+            anyhow::ensure!(
+                !gens.is_empty(),
+                "At least 1 generation must remain enabled."
+            );
+        }
+        next.save_locked(paths)?;
+        *self = next;
+        Ok(())
+    }
+
+    pub fn load_or_create(paths: &AppPaths) -> Result<Self> {
+        let _lock = Self::lock(paths)?;
+        Self::read_locked(paths)
+    }
+
+    fn read_locked(paths: &AppPaths) -> Result<Self> {
         if !paths.config_file.exists() {
-            let cfg = Self::default();
-            cfg.save(paths)?;
+            let mut cfg = Self::default();
+            cfg.save_locked(paths)?;
             return Ok(cfg);
         }
         let raw = fs::read_to_string(&paths.config_file)
@@ -368,11 +509,31 @@ impl AppConfig {
             .with_context(|| format!("Failed to parse {}", paths.config_file.display()))?;
         cfg.gameplay.enabled_generations =
             crate::data::packs::normalize_enabled_generations(&cfg.gameplay.enabled_generations);
+        cfg.record_baseline()?;
         Ok(cfg)
     }
 
-    pub fn save(&self, paths: &AppPaths) -> Result<()> {
-        paths.ensure_dirs()?;
+    fn record_baseline(&mut self) -> Result<()> {
+        self.baseline = Some(std::sync::Arc::new(serde_json::to_value(&*self)?));
+        Ok(())
+    }
+
+    pub fn save(&mut self, paths: &AppPaths) -> Result<()> {
+        let _lock = Self::lock(paths)?;
+        let mut next = if let Some(base) = &self.baseline {
+            let mut current = serde_json::to_value(Self::read_locked(paths)?)?;
+            merge_changes(&mut current, base, &serde_json::to_value(&*self)?);
+            serde_json::from_value::<Self>(current)?
+        } else {
+            self.clone()
+        };
+        next.save_locked(paths)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn save_locked(&mut self, paths: &AppPaths) -> Result<()> {
+        self.record_baseline()?;
         let body = toml::to_string_pretty(self).context("Failed to serialize config")?;
         write_atomic(&paths.config_file, body.as_bytes())
             .with_context(|| format!("Failed to write {}", paths.config_file.display()))?;
@@ -384,6 +545,76 @@ impl AppConfig {
             .get(adapter)
             .cloned()
             .unwrap_or_else(|| adapter.to_string())
+    }
+}
+
+fn merge_changes(
+    current: &mut serde_json::Value,
+    base: &serde_json::Value,
+    edited: &serde_json::Value,
+) {
+    if base == edited {
+        return;
+    }
+    if let (Some(dst), Some(before), Some(after)) = (
+        current.as_object_mut(),
+        base.as_object(),
+        edited.as_object(),
+    ) {
+        for key in before.keys().filter(|key| !after.contains_key(*key)) {
+            dst.remove(key);
+        }
+        for (key, value) in after {
+            if before.get(key) != Some(value) {
+                merge_changes(
+                    dst.entry(key.clone()).or_insert(serde_json::Value::Null),
+                    &base[key],
+                    value,
+                );
+            }
+        }
+    } else {
+        current.clone_from(edited);
+    }
+}
+
+/// File polling for the terminal UI. Avoid waiting behind an in-flight reset on the input thread.
+#[derive(Default)]
+pub(crate) struct SettingsPoll {
+    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+}
+
+impl SettingsPoll {
+    pub(crate) fn refresh(
+        &mut self,
+        paths: &AppPaths,
+        config: &mut AppConfig,
+        dex: &mut crate::data::Pokedex,
+    ) -> bool {
+        let Ok(meta) = fs::metadata(&paths.config_file) else {
+            return false;
+        };
+        let stamp = Some((meta.modified().ok(), meta.len()));
+        if self.stamp == stamp {
+            return false;
+        }
+        let Ok(lock) = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(paths.config_file.with_extension("lock"))
+        else {
+            return false;
+        };
+        if lock.try_lock().is_err() || paths.config_file.with_extension("pending").exists() {
+            return false;
+        }
+        let Ok(fresh) = AppConfig::read_locked(paths) else {
+            return false;
+        };
+        self.stamp = stamp;
+        dex.set_enabled_generations(&fresh.gameplay.enabled_generations);
+        *config = fresh;
+        true
     }
 }
 
@@ -502,6 +733,36 @@ mod tests {
             db_file: dir.join("data").join("save.db"),
             packs_dir: dir.join("data").join("packs"),
             runtime_dir: dir.join("data").join("runtime"),
+        }
+    }
+
+    #[test]
+    fn pending_config_recovers_from_both_sides_of_commit() {
+        let tmp = TempDir::new().unwrap();
+        let paths = paths_in(tmp.path());
+        let mut store = crate::db::Store::open(&paths.db_file, "Red").unwrap();
+        AppConfig::load_or_create(&paths).unwrap();
+        for committed in [false, true] {
+            let previous = fs::read(&paths.config_file).unwrap();
+            let pending = ConfigJournal {
+                token: "test-token".to_owned(),
+                previous: Some(previous.clone()),
+            };
+            let journal = paths.config_file.with_extension("pending");
+            fs::write(&journal, serde_json::to_vec(&pending).unwrap()).unwrap();
+            fs::write(&paths.config_file, "trainer_name = 'new'").unwrap();
+            if committed {
+                store
+                    .transact(|tx| crate::db::set_meta(tx, "config_commit", "test-token"))
+                    .unwrap();
+            }
+            let fresh = AppConfig::load_or_create(&paths).unwrap();
+            assert!(!journal.exists());
+            if committed {
+                assert_eq!(fresh.trainer_name, "new");
+            } else {
+                assert_eq!(fs::read(&paths.config_file).unwrap(), previous);
+            }
         }
     }
 

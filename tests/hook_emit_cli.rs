@@ -459,3 +459,51 @@ fn compiled_cli_hook_emit_failed_tools_emit_snag_zero_exp_and_redact_detail() {
         acts_after_detail[0].summary
     );
 }
+
+#[test]
+fn rejected_stdin_and_paused_hooks_ack_without_opening_a_save() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let config = tmp.path().join("cfg");
+    let run = |provider: &str, input: Option<Vec<u8>>| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_poke"))
+            .args([
+                "hook-emit",
+                "--provider",
+                provider,
+                "--event",
+                "stop",
+                "--json-ack",
+            ])
+            .env("POKE_CONFIG_DIR", &config)
+            .env("POKE_DATA_DIR", &data)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        if let Some(bytes) = input {
+            pipe.write_all(&bytes).unwrap();
+            drop(pipe);
+        }
+        // None keeps the pipe open so the hook has to take the timeout path.
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "{}");
+        assert!(!data.join("save.db").exists());
+        assert_eq!(std::fs::read_dir(data.join("runtime")).unwrap().count(), 0);
+    };
+    run("codex", Some(br#"{"type":"approval-requested"}"#.to_vec()));
+    run("claude", Some(b"{broken".to_vec()));
+    run("claude", Some(vec![b'x'; 2 * 1024 * 1024 + 1]));
+    run("claude", None);
+    std::fs::write(
+        config.join("config.toml"),
+        "[connections]\nclaude_code=false\nantigravity=false\n",
+    )
+    .unwrap();
+    run("claude", None);
+    run("agy", None);
+}

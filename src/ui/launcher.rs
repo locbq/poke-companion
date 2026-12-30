@@ -364,9 +364,9 @@ impl LauncherController {
             (
                 "dex".to_string(),
                 format!(
-                    "Pokedex ({}/{} caught, ★{} shiny)",
+                    "Pokedex ({}/{} lifetime caught, ★{} shiny)",
                     self.snapshot.caught_species_count(),
-                    pokedex.count(),
+                    pokedex.lifetime_count(),
                     self.snapshot.shiny_species_count()
                 ),
                 false,
@@ -637,20 +637,28 @@ impl LauncherController {
                         "mart" => self.subview = SubView::Mart(MartViewState::default()),
                         "card" => return Ok(Some(LauncherChoice::PrintCard)),
                         "pacing" => {
-                            config.gameplay.pacing = match config.gameplay.pacing {
-                                PacingPreset::Fast => PacingPreset::Normal,
-                                PacingPreset::Normal => PacingPreset::Slow,
-                                PacingPreset::Slow => PacingPreset::Fast,
-                            };
-                            let _ = config.save(paths);
+                            if let Err(err) = config.update(paths, |cfg| {
+                                cfg.gameplay.pacing = match cfg.gameplay.pacing {
+                                    PacingPreset::Fast => PacingPreset::Normal,
+                                    PacingPreset::Normal => PacingPreset::Slow,
+                                    PacingPreset::Slow => PacingPreset::Fast,
+                                }
+                            }) {
+                                self.status_msg = Some(format!("Settings not saved: {err}"));
+                                return Ok(None);
+                            }
                             self.status_msg = Some(format!(
                                 "Saved EXP pacing: {}",
                                 config.gameplay.pacing.label()
                             ));
                         }
                         "audio" => {
-                            config.audio.enabled = !config.audio.enabled;
-                            let _ = config.save(paths);
+                            if let Err(err) =
+                                config.update(paths, |cfg| cfg.audio.enabled = !cfg.audio.enabled)
+                            {
+                                self.status_msg = Some(format!("Settings not saved: {err}"));
+                                return Ok(None);
+                            }
                             if config.audio.enabled {
                                 play_sfx(&config.audio, SfxKind::LevelUp);
                             }
@@ -986,6 +994,9 @@ pub fn run_launcher(
 ) -> Result<LauncherChoice> {
     let mut guard = TerminalGuard::enter()?;
     let active_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut settings = crate::config::SettingsPoll::default();
+    let mut active_dex = pokedex.clone();
+    let pokedex = &mut active_dex;
     let mut ctrl =
         LauncherController::new(store, pokedex, config, paths, active_cwd, Instant::now())?;
     ctrl.expire_wild_if_due(store, pokedex)?;
@@ -1005,6 +1016,9 @@ pub fn run_launcher(
             }
         }
 
+        if settings.refresh(paths, config, pokedex) {
+            ctrl.dirty = true;
+        }
         ctrl.tick(Instant::now(), store, pokedex, config, paths)?;
         ctrl.expire_wild_if_due(store, pokedex)?;
     }

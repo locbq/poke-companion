@@ -349,6 +349,9 @@ impl SpriteBank {
         let mut map = HashMap::new();
         decode_sprite_pack(bin, &mut map)
             .with_context(|| format!("Failed to decode bundled Gen {gen_num} sprite pack"))?;
+        if gen_num == 9 {
+            apply_shiny_fallbacks(&mut map);
+        }
         self.gens[slot] = Some(map);
         Ok(())
     }
@@ -451,6 +454,36 @@ pub fn decode_type_badge_rgba(ty: PokemonType) -> Result<(u32, u32, Vec<u8>)> {
         bail!("Official type badge PNG for {} has zero dimensions", ty.label());
     }
     Ok((w, h, rgba.into_raw()))
+}
+
+// These seven shipped records duplicate the normal art. Keep outlines, transparency and
+// shading and tint the characteristic colors only until a distinct source is bundled.
+fn apply_shiny_fallbacks(map: &mut HashMap<(u16, bool), SpriteAsset>) {
+    for id in [922, 933, 940, 949, 953, 954, 981] {
+        let (Some(normal), Some(shiny)) = (map.get(&(id, false)), map.get(&(id, true))) else {
+            continue;
+        };
+        if (normal.width, normal.height) != (shiny.width, shiny.height)
+            || (0..normal.height as usize).any(|y| {
+                (0..normal.width as usize).any(|x| normal.pixel(x, y) != shiny.pixel(x, y))
+            })
+        {
+            continue;
+        }
+        for color in &mut map.get_mut(&(id, true)).unwrap().palette {
+            let (r, g, b) = *color;
+            *color = match id {
+                922 if r > g && g > b => (r, b, g),
+                933 if r > g && g > b => (r.saturating_add(38), g.saturating_add(28), b / 2),
+                940 if b >= r && b > g => (b, r, g),
+                949 if g > b && r > b => (r, b, g),
+                953 if r > b && g > b => (r.saturating_add(70), g.saturating_add(46), b / 2),
+                954 if b > r && g > r => (b, g, r / 2),
+                981 if r > g && g > b => (b, g, r),
+                _ => *color,
+            };
+        }
+    }
 }
 
 pub fn decode_sprite_pack(

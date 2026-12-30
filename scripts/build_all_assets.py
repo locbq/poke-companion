@@ -1006,6 +1006,18 @@ def main():
 
     print(f"  sprite sources: {source_counts}")
 
+    # The renderer supplies a palette fallback for these reviewed Gen 9 source duplicates.
+    reviewed_duplicates = {922, 933, 940, 949, 953, 954, 981}
+    for group in by_gen_sprites.values():
+        colors = {}
+        for pid, shiny, w, h, palette, indexed in group:
+            rendered = (w, h, tuple(palette[i - 1] if i else None for i in indexed))
+            if colors.get(pid) == rendered:
+                if pid not in reviewed_duplicates:
+                    raise ValueError(f"Identical rendered normal/shiny pair #{pid}")
+                print(f"  WARNING: #{pid} has identical colors. Using reviewed offline palette.")
+            colors[pid] = rendered
+
     total_bin_bytes = 0
     total_raw_bytes = 0
     for gen_num, region, start_id, end_id in GENERATIONS:

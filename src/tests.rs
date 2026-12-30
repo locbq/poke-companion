@@ -5187,12 +5187,13 @@ fn wave1_c1_h5_m33_unlinked_socket_drop_lease_and_atomic_config() {
     cfg.save(&paths).unwrap();
     let reloaded = AppConfig::load_or_create(&paths).unwrap();
     assert_eq!(reloaded.trainer_name, "Brock");
-    let cfg_entries: Vec<_> = std::fs::read_dir(&paths.config_dir)
+    let mut cfg_entries: Vec<_> = std::fs::read_dir(&paths.config_dir)
         .unwrap()
         .flatten()
         .map(|e| e.file_name().to_string_lossy().to_string())
         .collect();
-    assert_eq!(cfg_entries, vec!["config.toml"]);
+    cfg_entries.sort();
+    assert_eq!(cfg_entries, vec!["config.lock", "config.toml"]);
 }
 
 #[test]
@@ -5754,8 +5755,8 @@ fn wave2_h20_h21_m31_c15_m35_hooks_symlinks_partial_json_agy_and_startup() {
             "uninstall must preserve symlinked settings.json"
         );
         assert!(
-            std::fs::symlink_metadata(&skill_path).is_err(),
-            "uninstall must remove dangling skill symlink"
+            std::fs::symlink_metadata(&skill_path).is_ok(),
+            "uninstall must preserve unowned dangling skill symlink"
         );
     }
 
@@ -6570,4 +6571,4 @@ fn all_26_pokeballs_mechanics_master_ball_premier_bonus_milestones_and_2x_coins(
     }
 }
 
-
+mod audit;

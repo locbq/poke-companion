@@ -27,6 +27,10 @@ pub const DEFAULT_GIF_MAX_SOURCE_FRAMES: usize = 512;
 pub const DEFAULT_GIF_MAX_SOURCE_PIXELS: u64 = 16 * 1024 * 1024;
 
 pub const DEFAULT_ANIM_GPU_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+// Separate from resident GPU textures and the worker result channel. Reserve space for one
+// maximum-sized visible sprite while previews are backlogged.
+const MAX_PENDING_BYTES: usize = DEFAULT_ANIM_GPU_BUDGET_BYTES;
+const PREVIEW_PENDING_BYTES: usize = MAX_PENDING_BYTES - DEFAULT_GIF_MAX_TOTAL_PIXELS as usize * 4;
 pub const DEFAULT_UPLOAD_FRAMES_PER_TICK: usize = 16;
 pub const DEFAULT_STATIC_CACHE_MAX_ENTRIES: usize = 256;
 pub const DEFAULT_SILHOUETTE_CACHE_MAX_ENTRIES: usize = 256;
@@ -271,6 +275,7 @@ struct PoolInner {
     states: HashMap<SpriteKey, GifKeyState>,
     failure_counts: HashMap<SpriteKey, u32>,
     pending_queue: VecDeque<(SpriteKey, u64)>,
+    visible: Vec<SpriteKey>,
     results: VecDeque<DecodedGifResult>,
     queued_result_bytes: usize,
     peak_queued_result_bytes: usize,
@@ -343,6 +348,7 @@ impl AnimatedGifPool {
                 states: HashMap::new(),
                 failure_counts: HashMap::new(),
                 pending_queue: VecDeque::new(),
+                visible: Vec::new(),
                 results: VecDeque::new(),
                 queued_result_bytes: 0,
                 peak_queued_result_bytes: 0,
@@ -428,7 +434,14 @@ impl AnimatedGifPool {
         // Preserve prior failure count if retrying after cooldown so backoff continues smoothly.
         let max_pending = self.config.max_pending_requests.max(1);
         while inner.pending_queue.len() >= max_pending {
-            if let Some((evicted_key, evicted_epoch)) = inner.pending_queue.pop_front()
+            let Some(index) = inner
+                .pending_queue
+                .iter()
+                .position(|(key, _)| !inner.visible.contains(key))
+            else {
+                return false;
+            };
+            if let Some((evicted_key, evicted_epoch)) = inner.pending_queue.remove(index)
                 && matches!(
                     inner.states.get(&evicted_key),
                     Some(GifKeyState::Queued { epoch }) if *epoch == evicted_epoch
@@ -441,7 +454,11 @@ impl AnimatedGifPool {
         inner
             .states
             .insert(key, GifKeyState::Queued { epoch: cur_epoch });
-        inner.pending_queue.push_back((key, cur_epoch));
+        if inner.visible.contains(&key) {
+            inner.pending_queue.push_front((key, cur_epoch));
+        } else {
+            inner.pending_queue.push_back((key, cur_epoch));
+        }
         cvar.notify_one();
         true
     }
@@ -515,13 +532,50 @@ impl AnimatedGifPool {
 
     /// Pops up to `max_items` decoded results ready for incremental GPU upload.
     pub fn drain_results(&self, max_items: usize) -> Vec<DecodedGifResult> {
+        self.drain_budgeted(max_items, &[], 0, false)
+    }
+
+    fn drain_budgeted(
+        &self,
+        max_items: usize,
+        pinned: &[SpriteKey],
+        mut pending: usize,
+        limited: bool,
+    ) -> Vec<DecodedGifResult> {
         let (lock, cvar) = &*self.shared;
         let Ok(mut inner) = lock.lock() else {
             return Vec::new();
         };
         let mut out = Vec::new();
         let cur_epoch = inner.epoch;
+        if limited && inner.visible != pinned {
+            inner.visible.clear();
+            inner.visible.extend_from_slice(pinned);
+        }
+        if !pinned.is_empty() {
+            let priority =
+                |key: SpriteKey| pinned.iter().position(|&p| p == key).unwrap_or(usize::MAX);
+            inner
+                .pending_queue
+                .make_contiguous()
+                .sort_by_key(|job| priority(job.0));
+            inner
+                .results
+                .make_contiguous()
+                .sort_by_key(|result| priority(result.key));
+        }
         while out.len() < max_items {
+            if limited && let Some(next) = inner.results.front() {
+                let cap = if pinned.contains(&next.key) {
+                    MAX_PENDING_BYTES
+                } else {
+                    PREVIEW_PENDING_BYTES
+                };
+                pending = pending.saturating_add(next.gif.total_rgba_bytes);
+                if pending > cap {
+                    break;
+                }
+            }
             let Some(res) = inner.results.pop_front() else {
                 break;
             };
@@ -851,6 +905,17 @@ fn animated_gif_path(dir: &Path, key: SpriteKey) -> PathBuf {
     dir.join(format!("{}_{}.gif", species_id, if shiny { 1 } else { 0 }))
 }
 
+fn read_cached_gif(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        bail!("Cached GIF exceeds byte limit");
+    }
+    Ok(bytes)
+}
+
 fn load_or_fetch_validated_gif<F>(
     key: SpriteKey,
     config: &GifPoolConfig,
@@ -867,7 +932,7 @@ where
 
     // 1. Try existing disk cache first. If bytes are corrupt/oversized, DO NOT delete `dest`;
     //    only overwrite it atomically after a valid network fetch succeeds.
-    if let Ok(bytes) = fs::read(&dest)
+    if let Ok(bytes) = read_cached_gif(&dest, config.decode_limits.max_file_bytes)
         && let Ok(decoded) = decode_trimmed_gif_frames_adaptive(
             &bytes,
             &config.decode_limits,
@@ -1113,7 +1178,30 @@ impl<T> AnimatedTextureCache<T> {
             && rgba_bytes > self.max_bytes.saturating_sub(self.pinned_bytes())
     }
 
+    fn prioritize(&mut self, pinned: &[SpriteKey]) {
+        self.pending_uploads.make_contiguous().sort_by_key(|job| {
+            pinned
+                .iter()
+                .position(|&key| key == job.key)
+                .unwrap_or(usize::MAX)
+        });
+    }
+
+    pub fn pending_bytes(&self) -> usize {
+        self.pending_uploads
+            .iter()
+            .map(|job| job.total_rgba_bytes)
+            .sum()
+    }
+
     pub fn enqueue_decoded(&mut self, res: DecodedGifResult) {
+        if self
+            .pending_bytes()
+            .saturating_add(res.gif.total_rgba_bytes)
+            > MAX_PENDING_BYTES
+        {
+            return;
+        }
         if res.epoch != self.epoch || res.gif.frames.is_empty() {
             return;
         }
@@ -1438,7 +1526,7 @@ impl TextureBank {
 
     /// Stops any in-flight GIF workers, clears GPU animated caches, and deletes all cached
     /// animated GIFs on disk across both 3D and 2D directories. Returns files removed.
-    pub fn clear_animated_cache(&mut self, paths: &AppPaths) -> usize {
+    pub fn clear_animated_cache(&mut self, paths: &AppPaths) -> Result<usize> {
         self.reset_animated_pool_and_cache();
         pet::clear_animated_gif_caches(paths)
     }
@@ -1472,9 +1560,10 @@ impl TextureBank {
         self.anim_cache.set_pinned(pinned.iter().copied());
 
         if let Some(ref pool) = self.pool {
-            for decoded in pool.drain_results(8) {
+            for decoded in pool.drain_budgeted(8, pinned, self.anim_cache.pending_bytes(), true) {
                 self.anim_cache.enqueue_decoded(decoded);
             }
+            self.anim_cache.prioritize(pinned);
         }
 
         let evicted = self
@@ -2672,6 +2761,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn audit_cache_limits_disk_reads_and_prioritizes_partner() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("oversize.gif");
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(64 * 1024 * 1024)
+            .unwrap();
+        assert!(read_cached_gif(&file, 1024).is_err());
+
+        let pool = AnimatedGifPool::new(GifPoolConfig::default_for_dir(dir.path().into()), None);
+        let mut cache = AnimatedTextureCache::<usize>::new(MAX_PENDING_BYTES, 1);
+        let partner = (25, false);
+        for key in [(1, false), (2, false), partner] {
+            let gif = make_decoded_gif(128, 128, 128, 1);
+            let mut inner = pool.shared.0.lock().unwrap();
+            inner.queued_result_bytes += gif.total_rgba_bytes;
+            inner
+                .results
+                .push_back(DecodedGifResult { key, epoch: 1, gif });
+        }
+        for res in pool.drain_budgeted(8, &[], 0, true) {
+            cache.enqueue_decoded(res);
+        }
+        assert_eq!(cache.pending_bytes(), PREVIEW_PENDING_BYTES);
+        assert!(
+            pool.drain_budgeted(8, &[], cache.pending_bytes(), true)
+                .is_empty()
+        );
+        let start = Instant::now();
+        cache.set_pinned([partner]);
+        for res in pool.drain_budgeted(8, &[partner], cache.pending_bytes(), true) {
+            cache.enqueue_decoded(res);
+        }
+        cache.prioritize(&[partner]);
+        assert_eq!(cache.pending_bytes(), MAX_PENDING_BYTES);
+        assert_eq!(pool.shared.0.lock().unwrap().results.len(), 1);
+        cache.pump_uploads(|key, idx, _, _, _| {
+            assert_eq!((key, idx), (partner, 0));
+            eprintln!(
+                "Selected partner to first upload callback {:?}",
+                start.elapsed()
+            );
+            idx
+        });
+        for id in 1..=256 {
+            cache.set_pinned([(id, false)]);
+            cache.enqueue_decoded(DecodedGifResult {
+                key: (id, false),
+                epoch: 1,
+                gif: make_decoded_gif(16, 16, 128, 1),
+            });
+            cache.pump_uploads(|_, idx, _, _, _| idx);
+            assert!(cache.pending_bytes() <= MAX_PENDING_BYTES);
+        }
+    }
+
     fn encode_rgba_frames_as_gif(frames: Vec<(RgbaImage, u32)>) -> Vec<u8> {
         let mut bytes = Vec::new();
         {
@@ -3375,13 +3521,13 @@ mod tests {
         assert_eq!(res_2d[0].gif.frames[0].0[2], 220);
 
         // Clear GIF cache deletes both 3D & 2D cached files and tears down pool cleanly.
-        let removed = bank.clear_animated_cache(&paths);
+        let removed = bank.clear_animated_cache(&paths).unwrap();
         assert_eq!(removed, 2);
         assert!(bank.pool.is_none());
         assert_eq!(bank.pack_epoch, 3);
         assert!(!dir_3d.join("25_0.gif").exists());
         assert!(!dir_2d.join("25_0.gif").exists());
-        assert_eq!(bank.clear_animated_cache(&paths), 0);
+        assert_eq!(bank.clear_animated_cache(&paths).unwrap(), 0);
     }
 
     #[test]

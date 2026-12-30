@@ -34,6 +34,9 @@ impl Store {
         let conn = Connection::open(path)
             .with_context(|| format!("Failed to open SQLite database at {}", path.display()))?;
         conn.busy_timeout(busy_timeout)?;
+        let mut store = Self { conn };
+        let current = store.is_schema_current()?;
+        let conn = &store.conn;
         // Check journal_mode read-only first so already-WAL databases do not execute a
         // mode-change pragma on every `Store::open`.
         let journal_mode: String = conn
@@ -49,8 +52,9 @@ impl Store {
             ",
         )?;
 
-        let mut store = Self { conn };
-        store.migrate(default_trainer_name)?;
+        if !current {
+            store.migrate(default_trainer_name)?;
+        }
         Ok(store)
     }
 
@@ -84,6 +88,12 @@ impl Store {
             }
         }
 
+        match schema_version.as_deref() {
+            None | Some("1" | "2" | CURRENT_SCHEMA_VERSION) => {}
+            Some(other) => anyhow::bail!(
+                "Unsupported save schema {other:?}. Use a compatible version of Poke Companion or restore a backup."
+            ),
+        }
         Ok(schema_version.as_deref() == Some(CURRENT_SCHEMA_VERSION)
             && economy_v2_scaled.as_deref() == Some("1"))
     }

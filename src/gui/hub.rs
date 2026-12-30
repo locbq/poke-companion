@@ -63,6 +63,7 @@ pub struct HubState {
     pub dex_selected_id: u16,
     pub mart_category_filter: Option<ItemCategory>,
     pub trainer_name_buf: String,
+    pub volume_preview: Option<u32>,
     pub pinned_task_buf: String,
     pub custom_ticket_buf: String,
     pub reset_modal_open: bool,
@@ -102,6 +103,7 @@ impl HubState {
             dex_selected_id: 1,
             mart_category_filter: None,
             trainer_name_buf: trainer_name.to_string(),
+            volume_preview: None,
             pinned_task_buf: pinned_task_raw.unwrap_or("").to_string(),
             custom_ticket_buf: custom_ticket_pattern.unwrap_or("").to_string(),
             reset_modal_open: false,
@@ -315,13 +317,13 @@ pub fn render_trainer_hub_viewport(
                         let (caught_count, _, _) = hub.dex_counts(snapshot);
                         ui.label(
                             RichText::new(format!(
-                                "Trainer {}   •   {}   •   Streak {}d ({:.2}x)   •   Dex {}/{}",
+                                "Trainer {}   •   {}   •   Streak {}d ({:.2}x)   •   Lifetime Dex {}/{}",
                                 p.name,
                                 format_price(p.pokecoins),
                                 p.streak_days,
                                 streak_multiplier(p.streak_days),
                                 caught_count,
-                                pokedex.count()
+                                pokedex.lifetime_count()
                             ))
                             .size(12.5)
                             .color(Color32::from_rgb(200, 212, 236)),
@@ -1243,11 +1245,16 @@ fn render_pokedex_tab(
                 hub.dex_gen_filter = Some(g);
             }
         }
+        if let Some(g) = hub.dex_gen_filter
+            && let Some((caught, total)) = snapshot.generation_progress(g)
+        {
+            ui.label(format!("Gen {g} {caught}/{total}"));
+        }
         ui.add_space(8.0);
         ui.label(
             RichText::new(format!(
-                "Caught {caught_count}/{}  •  Seen {seen_count}  •  ★ Shiny {shiny_count}",
-                pokedex.count(),
+                "Lifetime caught {caught_count}/{}  •  Seen {seen_count}  •  ★ Shiny {shiny_count}",
+                pokedex.lifetime_count(),
             ))
             .size(12.0)
             .color(Color32::from_rgb(200, 214, 236)),
@@ -2071,7 +2078,8 @@ fn render_settings_tab(
                             if ui.checkbox(&mut sfx, "8-bit Audio Chimes").changed() {
                                 actions.push(GuiAction::ToggleAudio);
                             }
-                            let mut vol_pct = (config.audio.volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+                            let mut vol_pct = hub.volume_preview.unwrap_or_else(||
+                                (config.audio.volume.clamp(0.0, 1.0) * 100.0).round() as u32);
                             let slider_resp = ui.add(
                                 egui::Slider::new(&mut vol_pct, 0..=100)
                                     .text("Volume")
@@ -2079,11 +2087,12 @@ fn render_settings_tab(
                             );
                             let persist = slider_resp.drag_stopped()
                                 || (slider_resp.changed() && !slider_resp.dragged());
-                            if slider_resp.changed() || persist {
-                                actions.push(GuiAction::SetAudioVolume {
-                                    volume: (vol_pct as f32) / 100.0,
-                                    persist,
-                                });
+                            if persist {
+                                hub.volume_preview = None;
+                                actions.push(GuiAction::SetAudioVolume(vol_pct as f32 / 100.0));
+                            } else if slider_resp.dragged() {
+                                hub.volume_preview = Some(vol_pct);
+                                ui.label("Preview");
                             }
                             if ui.small_button("Test Chime").clicked() {
                                 actions.push(GuiAction::TestChime);

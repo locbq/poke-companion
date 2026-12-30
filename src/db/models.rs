@@ -99,6 +99,16 @@ impl TrainerSnapshot {
         self.inventory.get(key).copied().unwrap_or(0)
     }
 
+    pub fn generation_progress(&self, generation: u8) -> Option<(usize, usize)> {
+        let info = crate::data::packs::gen_info(generation)?;
+        let count = self
+            .pokedex
+            .range(info.start_id..=info.end_id)
+            .filter(|(_, entry)| entry.caught)
+            .count();
+        Some((count, usize::from(info.end_id - info.start_id + 1)))
+    }
+
     pub fn caught_species_count(&self) -> usize {
         self.pokedex.values().filter(|e| e.caught).count()
     }

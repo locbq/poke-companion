@@ -119,6 +119,15 @@ jobs:
           prefix-key: release-v2
           shared-key: release-macos-arm64-x64
 
+      - name: Check CLI-only release inputs
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+
+      - name: Test CLI-only release inputs
+        run: cargo test --locked --no-default-features --all-targets
+
+      - name: Verify release and installer fixtures
+        run: python3 scripts/test_release_and_install.py
+
       - name: Run Clippy (strict, locked)
         run: cargo clippy --locked --all-targets -- -D warnings
 
@@ -243,6 +252,15 @@ jobs:
         with:
           prefix-key: release-v2
           shared-key: release-windows-x64
+
+      - name: Check CLI-only release inputs
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+
+      - name: Test CLI-only release inputs
+        run: cargo test --locked --no-default-features --all-targets
+
+      - name: Verify release and installer fixtures
+        run: python scripts/test_release_and_install.py
 
       - name: Run Windows Clippy (strict, locked)
         id: clippy

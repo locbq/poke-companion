@@ -51,6 +51,25 @@ pub fn spawn_native_log_watcher_with_tasks(
     custom_ticket_pattern: Option<String>,
     stop: Arc<AtomicBool>,
 ) {
+    spawn_ordered_watcher(
+        provider,
+        custom_ticket_pattern,
+        stop,
+        move |update| match update {
+            super::log_tail::LogUpdate::Signal(ev) => tx.send(ev).is_ok(),
+            super::log_tail::LogUpdate::Task(task) => {
+                task_tx.as_ref().is_none_or(|tx| tx.send(task).is_ok())
+            }
+        },
+    );
+}
+
+pub(crate) fn spawn_ordered_watcher(
+    provider: String,
+    custom_ticket_pattern: Option<String>,
+    stop: Arc<AtomicBool>,
+    mut send: impl FnMut(super::log_tail::LogUpdate) -> bool + Send + 'static,
+) {
     let Some(roots) = log_roots_for_provider(&provider) else {
         return;
     };
@@ -64,9 +83,9 @@ pub fn spawn_native_log_watcher_with_tasks(
         // Initial seed at EOF / baseline counts so historical sessions don't replay EXP,
         // while silently backfilling any recently active session's topic/phase.
         let _ = tracker.poll_with_tasks(Instant::now(), custom_ticket_pattern.as_deref());
-        if let Some(ref ttx) = task_tx {
-            for seeded in tracker.take_seeded_tasks() {
-                let _ = ttx.send(seeded.update);
+        for seeded in tracker.take_seeded_tasks() {
+            if !send(super::log_tail::LogUpdate::Task(seeded.update)) {
+                return;
             }
         }
         let mut cooldown =
@@ -81,22 +100,11 @@ pub fn spawn_native_log_watcher_with_tasks(
             }
 
             let now = Instant::now();
-            let (events, task_updates) =
-                tracker.poll_with_tasks(now, custom_ticket_pattern.as_deref());
-            if let Some(ref ttx) = task_tx {
-                for upd in task_updates {
-                    let _ = ttx.send(upd);
-                }
-            }
-            for ev in events {
-                if cooldown.allow(&ev, now) {
-                    if tx.send(ev).is_err() {
-                        return;
-                    }
-                } else if let Some(ref ttx) = task_tx
-                    && let Some(upd) = ev.task_update
+            for item in tracker.poll_ordered(now, custom_ticket_pattern.as_deref()) {
+                if let Some(update) = item.apply_cooldown(&mut cooldown, now)
+                    && !send(update)
                 {
-                    let _ = ttx.send(upd);
+                    return;
                 }
             }
         }

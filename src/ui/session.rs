@@ -16,8 +16,9 @@ use crate::pty::{
     EmbeddedPty, PtyEvent, PtyHandle, PtyReceiver, encode_key_event, encode_paste,
     matches_focus_hotkey,
 };
-use crate::signals::adapters::spawn_native_log_watcher_with_tasks;
-use crate::signals::git_watcher::spawn_git_watcher;
+use crate::signals::adapters::spawn_ordered_watcher;
+use crate::signals::git_watcher::spawn_git_sink;
+use crate::signals::log_tail::LogUpdate;
 use crate::signals::pty_detector::PtyTurnDetector;
 use crate::signals::task_context::{SessionTaskTracker, TaskPhase, TaskUpdate};
 use crate::signals::{CompanionMood, SignalEvent};
@@ -53,7 +54,7 @@ pub const SESSION_DRAIN_BYTE_BUDGET: usize = 256 * 1024;
 /// Maximum wall time spent draining PTY output per iteration before servicing input, resize, and timers.
 pub const SESSION_DRAIN_TIME_BUDGET: Duration = Duration::from_millis(4);
 /// Bounded capacity for off-hot-path reward persistence signals.
-pub const REWARD_QUEUE_CAPACITY: usize = 64;
+pub const REWARD_QUEUE_CAPACITY: usize = 128;
 /// Hard upper bound on recorded control-input latency samples in `PassthroughStats`.
 pub const MAX_INPUT_LATENCY_SAMPLES: usize = 1024;
 
@@ -143,11 +144,19 @@ pub enum PassthroughControl {
     Cancel,
 }
 
-/// Priority control channel completely separate from the bounded PTY output stream so user
-/// input, terminal resize, and cancellation are always deliverable even when PTY output is saturated.
+const MAX_INPUT_BYTES: usize = 64 * 1024;
+const INPUT_CHUNK: usize = 4096;
+
+#[derive(Default)]
+struct InputState {
+    queue: VecDeque<(PassthroughControl, Instant)>,
+    bytes: usize,
+}
+
 #[derive(Clone)]
 pub struct PassthroughControlQueue {
-    inner: Arc<Mutex<VecDeque<(PassthroughControl, Instant)>>>,
+    inner: Arc<Mutex<InputState>>,
+    space: Arc<Condvar>,
     closed: Arc<AtomicBool>,
     notifier: Arc<PassthroughNotifier>,
 }
@@ -155,37 +164,96 @@ pub struct PassthroughControlQueue {
 impl PassthroughControlQueue {
     pub fn new(notifier: Arc<PassthroughNotifier>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(VecDeque::new())),
+            inner: Arc::new(Mutex::new(InputState::default())),
+            space: Arc::new(Condvar::new()),
             closed: Arc::new(AtomicBool::new(false)),
             notifier,
         }
     }
 
     pub fn push(&self, ctrl: PassthroughControl) -> bool {
-        if self.closed.load(Ordering::Acquire) {
+        if self.is_closed() {
             return false;
         }
-        let Ok(mut q) = self.inner.lock() else {
+        let Ok(mut state) = self.inner.lock() else {
             return false;
         };
-        // Coalesce consecutive pending resize events so only the newest dimensions are applied.
-        if matches!(ctrl, PassthroughControl::Resize { .. })
-            && matches!(q.back(), Some((PassthroughControl::Resize { .. }, _)))
-        {
-            q.pop_back();
+        if self.is_closed() {
+            return false;
         }
-        q.push_back((ctrl, Instant::now()));
-        drop(q);
+        match ctrl {
+            PassthroughControl::Stdin(bytes) => {
+                for chunk in bytes.chunks(INPUT_CHUNK) {
+                    while state.bytes + chunk.len() > MAX_INPUT_BYTES {
+                        if self.is_closed() {
+                            return false;
+                        }
+                        let Ok(next) = self.space.wait(state) else {
+                            return false;
+                        };
+                        state = next;
+                    }
+                    if self.is_closed() {
+                        return false;
+                    }
+                    state.bytes += chunk.len();
+                    state
+                        .queue
+                        .push_back((PassthroughControl::Stdin(chunk.to_vec()), Instant::now()));
+                    self.notifier.notify();
+                }
+            }
+            PassthroughControl::Cancel => {
+                state.queue.clear();
+                state.bytes = 0;
+                state.queue.push_front((ctrl, Instant::now()));
+                self.closed.store(true, Ordering::Release);
+                self.space.notify_all();
+            }
+            PassthroughControl::Resize { .. } => {
+                if matches!(
+                    state.queue.front(),
+                    Some((PassthroughControl::Resize { .. }, _))
+                ) {
+                    state.queue.pop_front();
+                }
+                state.queue.push_front((ctrl, Instant::now()));
+            }
+        }
+        drop(state);
         self.notifier.notify();
         true
     }
 
     pub fn try_pop(&self) -> Option<(PassthroughControl, Instant)> {
-        self.inner.lock().ok()?.pop_front()
+        self.try_dispatch(None)
+    }
+
+    fn try_dispatch(
+        &self,
+        writer: Option<&mpsc::SyncSender<Vec<u8>>>,
+    ) -> Option<(PassthroughControl, Instant)> {
+        let mut state = self.inner.lock().ok()?;
+        if let Some((PassthroughControl::Stdin(bytes), _)) = state.queue.front() {
+            if let Some(writer) = writer {
+                match writer.try_send(bytes.clone()) {
+                    Ok(()) => {}
+                    Err(mpsc::TrySendError::Full(_)) => return None,
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        return Some((PassthroughControl::Cancel, Instant::now()));
+                    }
+                }
+            }
+            state.bytes -= bytes.len();
+            self.space.notify_all();
+        }
+        state.queue.pop_front()
     }
 
     pub fn close(&self) {
+        let _guard = self.inner.lock();
         self.closed.store(true, Ordering::Release);
+        self.space.notify_all();
         self.notifier.notify();
     }
 
@@ -328,6 +396,10 @@ impl RewardWorker {
                 let mut worker_store = match Store::open(&paths.db_file, &config.trainer_name) {
                     Ok(s) => s,
                     Err(err) => {
+                        if let Ok(mut state) = state_bg.0.lock() {
+                            state.cancel = true;
+                            state_bg.1.notify_all();
+                        }
                         let msg = format!("Save error: {err}");
                         if write_floating_mood {
                             let _ = pet::write_cli_mood(
@@ -347,7 +419,10 @@ impl RewardWorker {
                 if let Some(ref dir) = cwd {
                     tracker.seed_cwd(&provider, None, dir, Instant::now());
                 }
-                let speech_config = reward_worker_speech_config(&config, write_floating_mood);
+                let mut config = config;
+                let mut pokedex = pokedex;
+                let mut speech_config = reward_worker_speech_config(&config, write_floating_mood);
+                let mut last_config = None;
                 let mut last_written_mood: Option<CompanionMood> = None;
                 let mut last_written_display: Option<(String, Option<String>)> = None;
 
@@ -362,6 +437,7 @@ impl RewardWorker {
                                 return;
                             }
                             if let Some(item) = st.queue.pop_front() {
+                                cvar.notify_all();
                                 break item;
                             }
                             if st.finish {
@@ -374,6 +450,16 @@ impl RewardWorker {
                         }
                     };
 
+                    if let Ok(meta) = std::fs::metadata(&paths.config_file)
+                        && last_config != Some((meta.modified().ok(), meta.len()))
+                        && let Ok(fresh) = AppConfig::load_or_create(&paths)
+                    {
+                        last_config = Some((meta.modified().ok(), meta.len()));
+                        config = fresh;
+                        pokedex.set_enabled_generations(&config.gameplay.enabled_generations);
+                        tracker.set_custom_ticket_pattern(config.hud.custom_ticket_pattern.clone());
+                        speech_config = reward_worker_speech_config(&config, write_floating_mood);
+                    }
                     // Refresh any external `poke task` pin change
                     tracker.set_pinned_task(pet::load_pinned_task(&paths));
                     let now = Instant::now();
@@ -557,10 +643,19 @@ impl RewardWorker {
             })
             .ok();
 
+        if handle.is_none() {
+            state.0.lock().unwrap().cancel = true;
+        }
         Self {
             state,
             outcome_rx,
             handle,
+        }
+    }
+
+    fn submit_terminal_signal(&self, signal: SignalEvent) {
+        if !self.enqueue(signal) {
+            eprintln!("Reward queue unavailable, signal rejected");
         }
     }
 
@@ -581,25 +676,74 @@ impl RewardWorker {
     }
 
     fn enqueue_item(&self, item: RewardQueueItem) -> bool {
-        let (lock, cvar) = &*self.state;
+        Self::admit(&self.state, item, false)
+    }
+
+    fn watch(&self, cwd: PathBuf, provider: &str, config: &AppConfig, stop: Arc<AtomicBool>) {
+        let git_state = self.state.clone();
+        spawn_git_sink(cwd, provider.to_owned(), stop.clone(), move |event| {
+            Self::admit(&git_state, RewardQueueItem::Signal(event), true)
+        });
+        let log_state = self.state.clone();
+        spawn_ordered_watcher(
+            provider.to_owned(),
+            config.hud.custom_ticket_pattern.clone(),
+            stop,
+            move |update| {
+                let item = match update {
+                    LogUpdate::Signal(ev) => RewardQueueItem::Signal(ev),
+                    LogUpdate::Task(task) => RewardQueueItem::Task(task),
+                };
+                Self::admit(&log_state, item, true)
+            },
+        );
+    }
+
+    fn admit(
+        state: &(Mutex<RewardQueueState>, Condvar),
+        item: RewardQueueItem,
+        wait: bool,
+    ) -> bool {
+        let (lock, cvar) = state;
         let Ok(mut st) = lock.lock() else {
             return false;
         };
         if st.cancel || st.finish {
             return false;
         }
-        // Coalesce consecutive mood updates so rapid transitions never crowd out reward signals.
+        // Only duplicate adjacent updates are disposable. An intervening signal or task
+        // can change the final session phase, so never coalesce across it.
+        if let (RewardQueueItem::Task(next), Some(RewardQueueItem::Task(previous))) =
+            (&item, st.queue.back())
+            && next == previous
+        {
+            return true;
+        }
         if matches!(item, RewardQueueItem::Mood(_))
             && matches!(st.queue.back(), Some(RewardQueueItem::Mood(_)))
         {
             st.queue.pop_back();
         }
-        if st.queue.len() >= REWARD_QUEUE_CAPACITY {
-            // Bounded drop of oldest redundant queue item only when reward DB is severely backed up.
-            st.queue.pop_front();
+        // Background producers wait and leave space for terminal-originated signals.
+        let limit = if wait || !matches!(item, RewardQueueItem::Signal(_)) {
+            REWARD_QUEUE_CAPACITY - 16
+        } else {
+            REWARD_QUEUE_CAPACITY
+        };
+        while st.queue.len() >= limit {
+            if !wait {
+                return false;
+            }
+            let Ok(next) = cvar.wait(st) else {
+                return false;
+            };
+            st = next;
+            if st.cancel || st.finish {
+                return false;
+            }
         }
         st.queue.push_back(item);
-        cvar.notify_one();
+        cvar.notify_all();
         true
     }
 
@@ -664,6 +808,8 @@ where
     let mut exit_code: Option<i32> = None;
     let mut fatal_err: Option<anyhow::Error> = None;
 
+    let input_wake = control.notifier.clone();
+    let writer = pty.input_writer(move || input_wake.notify())?;
     let record_latencies = budget.record_input_latencies;
     let service_control = |control_q: &PassthroughControlQueue,
                            pty_ref: &mut PtyHandle,
@@ -671,13 +817,15 @@ where
                            det: &mut PtyTurnDetector,
                            st: &mut PassthroughStats|
      -> bool {
-        while let Some((ev, enqueued_at)) = control_q.try_pop() {
+        for _ in 0..16 {
+            let Some((ev, enqueued_at)) = control_q.try_dispatch(Some(&writer)) else {
+                break;
+            };
             st.control_events_handled += 1;
             record_input_latency_sample(st, record_latencies, enqueued_at);
             match ev {
                 PassthroughControl::Stdin(bytes) => {
                     let is_enter = bytes.contains(&b'\r') || bytes.contains(&b'\n');
-                    let _ = pty_ref.write_bytes(&bytes);
                     notify_detector_user_bytes(det, &bytes, is_enter);
                 }
                 PassthroughControl::Resize { rows, cols } => {
@@ -720,7 +868,7 @@ where
                     if let Some(sig) = detector.on_pty_output(&bytes)
                         && let Some(rw) = reward_worker
                     {
-                        rw.enqueue(sig);
+                        rw.submit_terminal_signal(sig);
                     }
                     if iter_bytes >= budget.max_bytes_per_iter
                         || drain_start.elapsed() >= budget.max_time_per_iter
@@ -780,12 +928,16 @@ where
         if let Some(sig) = detector.poll_tick()
             && let Some(rw) = reward_worker
         {
-            rw.enqueue(sig);
+            rw.submit_terminal_signal(sig);
         }
         if let Some(rw) = reward_worker {
             while let Some(out) = rw.try_recv_outcome() {
-                if let RewardOutcome::Awarded { celebrating: true, .. } = out {
-                    detector.trigger_celebration(5);
+                match out {
+                    RewardOutcome::Awarded {
+                        celebrating: true, ..
+                    } => detector.trigger_celebration(5),
+                    RewardOutcome::Error(message) => eprintln!("{message}"),
+                    _ => {}
                 }
             }
         }
@@ -1007,63 +1159,9 @@ pub fn run_floating_pet_session(
         Some(cwd.clone()),
     );
 
-    let (sig_tx, sig_rx) = mpsc::channel::<SignalEvent>();
-    let (task_tx, task_rx) = mpsc::channel::<TaskUpdate>();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let _stop_guard = StopOnDrop(stop_flag.clone());
-    spawn_git_watcher(
-        cwd,
-        provider.to_string(),
-        sig_tx.clone(),
-        stop_flag.clone(),
-    );
-    spawn_native_log_watcher_with_tasks(
-        provider.to_string(),
-        sig_tx,
-        Some(task_tx),
-        config.hud.custom_ticket_pattern.clone(),
-        stop_flag.clone(),
-    );
-
-    let rw_state = reward_worker.state.clone();
-    let stop_sig = stop_flag.clone();
-    thread::Builder::new()
-        .name("poke-signal-bridge".to_string())
-        .spawn(move || {
-            while !stop_sig.load(Ordering::Relaxed) {
-                while let Ok(upd) = task_rx.try_recv() {
-                    let (lock, cvar) = &*rw_state;
-                    if let Ok(mut st) = lock.lock() {
-                        if st.cancel || st.finish {
-                            return;
-                        }
-                        if st.queue.len() >= REWARD_QUEUE_CAPACITY {
-                            st.queue.pop_front();
-                        }
-                        st.queue.push_back(RewardQueueItem::Task(upd));
-                        cvar.notify_one();
-                    }
-                }
-                match sig_rx.recv_timeout(Duration::from_millis(250)) {
-                    Ok(sig) => {
-                        let (lock, cvar) = &*rw_state;
-                        if let Ok(mut st) = lock.lock() {
-                            if st.cancel || st.finish {
-                                break;
-                            }
-                            if st.queue.len() >= REWARD_QUEUE_CAPACITY {
-                                st.queue.pop_front();
-                            }
-                            st.queue.push_back(RewardQueueItem::Signal(sig));
-                            cvar.notify_one();
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-        })
-        .ok();
+    reward_worker.watch(cwd, provider, config, stop_flag.clone());
 
     let mut stdout = io::stdout();
     let result = run_floating_passthrough_loop(
@@ -1130,7 +1228,7 @@ pub fn drain_pty_into_emulator_budgeted(
                 if let Some(sig) = detector.on_pty_output(&bytes)
                     && let Some(rw) = reward_worker
                 {
-                    rw.enqueue(sig);
+                    rw.submit_terminal_signal(sig);
                 }
                 if out.bytes_drained >= max_bytes || start.elapsed() >= max_time {
                     out.hit_budget = true;
@@ -1169,7 +1267,7 @@ enum SessionModal {
     Box(BoxViewState),
     Dex(DexViewState),
     Mart(MartViewState),
-    BallPicker(usize),
+    BallPicker(usize, i64),
 }
 
 fn should_draw_wrapped_frame(
@@ -1195,11 +1293,25 @@ fn is_wild_encounter_due_to_expire(
         .is_some_and(|w| wild_remaining_secs(w, pokedex).is_some_and(|rem| rem <= 0))
 }
 
+fn dismiss_message(store: &mut Store, id: i64) -> String {
+    match GameEngine::dismiss_wild_encounter_for(store, Some(id)) {
+        Ok(true) => "Got away safely!".to_owned(),
+        Ok(false) => "The encounter has already changed.".to_owned(),
+        Err(err) => format!("Could not dismiss encounter: {err}"),
+    }
+}
+
 fn sync_modal_with_snapshot(
     modal: &mut SessionModal,
     snapshot: &crate::db::models::TrainerSnapshot,
 ) -> bool {
-    if snapshot.wild_encounter.is_none() && matches!(modal, SessionModal::BallPicker(_)) {
+    if let SessionModal::BallPicker(_, id) = modal
+        && snapshot
+            .wild_encounter
+            .as_ref()
+            .map(|wild| wild.encounter_id)
+            != Some(*id)
+    {
         *modal = SessionModal::None;
         true
     } else {
@@ -1225,7 +1337,7 @@ fn handle_modal_paste(modal: &mut SessionModal, text: &str) -> bool {
                 false
             }
         }
-        SessionModal::Mart(_) | SessionModal::BallPicker(_) | SessionModal::None => false,
+        SessionModal::Mart(_) | SessionModal::BallPicker(..) | SessionModal::None => false,
     }
 }
 
@@ -1300,12 +1412,15 @@ pub fn run_wrapped_session(
     // TerminalGuard guarantees raw mode & alternate screen restoration on every normal or error exit.
     let mut guard = TerminalGuard::enter()?;
 
+    let mut settings = crate::config::SettingsPoll::default();
+    let mut active_dex = pokedex.clone();
+    let pokedex = &mut active_dex;
     let mut layout_mode = config.hud.mode;
     let initial_size = guard.terminal.size()?;
     let init_area = Rect::new(0, 0, initial_size.width, initial_size.height);
     let (init_cli_rect, _, _) = compute_split(init_area, layout_mode, config, false);
 
-    let mut pty = EmbeddedPty::spawn(
+    let pty = EmbeddedPty::spawn(
         program,
         args,
         &cwd,
@@ -1313,6 +1428,9 @@ pub fn run_wrapped_session(
         init_cli_rect.height,
         init_cli_rect.width,
     )?;
+    let writer = pty.input_writer()?;
+    let mut pending_input = Vec::<u8>::new();
+    let mut input_offset = 0;
     let mut emu = TerminalEmulator::new(init_cli_rect.height, init_cli_rect.width);
     let mut detector = PtyTurnDetector::new(provider, config.gameplay.turn_cooldown_secs);
 
@@ -1325,23 +1443,9 @@ pub fn run_wrapped_session(
         Some(cwd.clone()),
     );
 
-    let (sig_tx, sig_rx) = mpsc::channel::<SignalEvent>();
-    let (task_tx, task_rx) = mpsc::channel::<TaskUpdate>();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let _stop_guard = StopOnDrop(stop_flag.clone());
-    spawn_git_watcher(
-        cwd.clone(),
-        provider.to_string(),
-        sig_tx.clone(),
-        stop_flag.clone(),
-    );
-    spawn_native_log_watcher_with_tasks(
-        provider.to_string(),
-        sig_tx,
-        Some(task_tx),
-        config.hud.custom_ticket_pattern.clone(),
-        stop_flag.clone(),
-    );
+    reward_worker.watch(cwd.clone(), provider, config, stop_flag.clone());
 
     let mut snapshot = store.load_snapshot()?;
     let mut known_revision = snapshot.profile.revision;
@@ -1382,14 +1486,8 @@ pub fn run_wrapped_session(
 
         // 2. Forward background watcher signals & PTY settle ticks to off-hot-path RewardWorker,
         //    and drain any completed reward outcomes onto the HUD.
-        while let Ok(upd) = task_rx.try_recv() {
-            reward_worker.enqueue_task(upd);
-        }
-        while let Ok(sig) = sig_rx.try_recv() {
-            reward_worker.enqueue(sig);
-        }
         if let Some(sig) = detector.poll_tick() {
-            reward_worker.enqueue(sig);
+            reward_worker.submit_terminal_signal(sig);
         }
         while let Some(outcome) = reward_worker.try_recv_outcome() {
             handle_reward_outcome(
@@ -1439,6 +1537,10 @@ pub fn run_wrapped_session(
         // 4. Multi-tab live sync via SQLite WAL revision check (~200ms) + gated wild encounter timeout
         if last_db_poll.elapsed() >= Duration::from_millis(200) {
             last_db_poll = Instant::now();
+            if settings.refresh(paths, config, pokedex) {
+                layout_mode = config.hud.mode;
+                dirty = true;
+            }
             if catch_anim.is_none()
                 && is_wild_encounter_due_to_expire(&snapshot, pokedex)
                 && let Ok(Some((_, fled_name, _))) =
@@ -1547,7 +1649,7 @@ pub fn run_wrapped_session(
                         let r = centered_rect(80, 80, full_area);
                         st.render(frame, r, &snapshot, true);
                     }
-                    SessionModal::BallPicker(sel) => {
+                    SessionModal::BallPicker(sel, _) => {
                         use crate::game::encounter::{
                             build_catch_context_now, effective_ball_catch_bonus,
                         };
@@ -1684,6 +1786,27 @@ pub fn run_wrapped_session(
         } else {
             Duration::from_millis(16)
         };
+        // Retain at most the current crossterm event. Resume draining output whenever
+        // the child stops reading. No additional paste is accepted until this one drains.
+        while input_offset < pending_input.len() {
+            let end = (input_offset + INPUT_CHUNK).min(pending_input.len());
+            match writer.try_send(pending_input[input_offset..end].to_vec()) {
+                Ok(()) => input_offset = end,
+                Err(mpsc::TrySendError::Full(_)) => break,
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    input_offset = pending_input.len();
+                    break;
+                }
+            }
+        }
+        if input_offset < pending_input.len() {
+            if !poll_timeout.is_zero() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            continue;
+        }
+        pending_input.clear();
+        input_offset = 0;
         if event::poll(poll_timeout)? {
             match event::read()? {
                 Event::Resize(cols, rows) => {
@@ -1699,8 +1822,7 @@ pub fn run_wrapped_session(
                             dirty = true;
                         }
                     } else if !hud_focused {
-                        let encoded = encode_paste(&text, emu.screen().bracketed_paste());
-                        let _ = pty.write_bytes(&encoded);
+                        pending_input = encode_paste(&text, emu.screen().bracketed_paste());
                         detector.on_user_key(false);
                         dirty = true;
                     }
@@ -1759,7 +1881,7 @@ pub fn run_wrapped_session(
                                     modal = SessionModal::None;
                                 }
                             }
-                            SessionModal::BallPicker(sel) => {
+                            SessionModal::BallPicker(sel, id) => {
                                 let owned_keys: Vec<&'static str> =
                                     crate::game::shop::all_pokeball_items()
                                         .filter(|item| snapshot.item_qty(item.key) > 0)
@@ -1827,20 +1949,13 @@ pub fn run_wrapped_session(
                                         modal = SessionModal::None;
                                     }
                                     KeyCode::Char('r') => {
-                                        let expected_id = snapshot
-                                            .wild_encounter
-                                            .as_ref()
-                                            .map(|w| w.encounter_id);
-                                        let _ = GameEngine::dismiss_wild_encounter_for(
-                                            store,
-                                            expected_id,
-                                        );
+                                        let message = dismiss_message(store, *id);
                                         refresh_snapshot(
                                             store,
                                             &mut snapshot,
                                             &mut known_revision,
                                         );
-                                        set_toast(&mut toast, "Got away safely!".to_string(), 3);
+                                        set_toast(&mut toast, message, 3);
                                         modal = SessionModal::None;
                                     }
                                     _ => {}
@@ -1887,8 +2002,8 @@ pub fn run_wrapped_session(
                                 }
                             }
                             KeyCode::Char('c') => {
-                                if snapshot.wild_encounter.is_some() {
-                                    modal = SessionModal::BallPicker(0);
+                                if let Some(wild) = snapshot.wild_encounter.as_ref() {
+                                    modal = SessionModal::BallPicker(0, wild.encounter_id);
                                 } else {
                                     set_toast(
                                         &mut toast,
@@ -1899,12 +2014,9 @@ pub fn run_wrapped_session(
                             }
                             KeyCode::Char('r') => {
                                 if let Some(ref wild) = snapshot.wild_encounter {
-                                    let _ = GameEngine::dismiss_wild_encounter_for(
-                                        store,
-                                        Some(wild.encounter_id),
-                                    );
+                                    let message = dismiss_message(store, wild.encounter_id);
                                     refresh_snapshot(store, &mut snapshot, &mut known_revision);
-                                    set_toast(&mut toast, "Got away safely!".to_string(), 3);
+                                    set_toast(&mut toast, message, 3);
                                 }
                             }
                             KeyCode::Char('e') => {
@@ -1952,9 +2064,13 @@ pub fn run_wrapped_session(
                                 modal = SessionModal::Mart(MartViewState::default());
                             }
                             KeyCode::Char('l') => {
-                                layout_mode = layout_mode.cycle();
-                                config.hud.mode = layout_mode;
-                                let _ = config.save(paths);
+                                if let Err(err) =
+                                    config.update(paths, |cfg| cfg.hud.mode = cfg.hud.mode.cycle())
+                                {
+                                    set_toast(&mut toast, format!("Settings not saved: {err}"), 4);
+                                    continue;
+                                }
+                                layout_mode = config.hud.mode;
                                 set_toast(
                                     &mut toast,
                                     format!("HUD layout: {}", layout_mode.label()),
@@ -1962,8 +2078,12 @@ pub fn run_wrapped_session(
                                 );
                             }
                             KeyCode::Char('s') => {
-                                config.audio.enabled = !config.audio.enabled;
-                                let _ = config.save(paths);
+                                if let Err(err) = config
+                                    .update(paths, |cfg| cfg.audio.enabled = !cfg.audio.enabled)
+                                {
+                                    set_toast(&mut toast, format!("Settings not saved: {err}"), 4);
+                                    continue;
+                                }
                                 if config.audio.enabled {
                                     play_sfx(&config.audio, SfxKind::LevelUp);
                                 }
@@ -2006,8 +2126,8 @@ pub fn run_wrapped_session(
                     let is_enter = key.code == KeyCode::Enter;
                     let bytes = encode_key_event(key, emu.screen().application_cursor());
                     if !bytes.is_empty() {
-                        let _ = pty.write_bytes(&bytes);
                         notify_detector_user_bytes(&mut detector, &bytes, is_enter);
+                        pending_input = bytes;
                     }
                 }
                 _ => {}
@@ -2257,6 +2377,120 @@ mod tests {
             packs_dir: root.join("data").join("packs"),
             runtime_dir: root.join("data").join("runtime"),
         }
+    }
+
+    #[test]
+    fn audit_stale_dismissal_preserves_replacement_and_reports_busy() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let mut store =
+            Store::open_with_busy_timeout(&paths.db_file, "Red", Duration::from_millis(5)).unwrap();
+        let mut other = Store::open(&paths.db_file, "Red").unwrap();
+        other
+            .transact(|tx| {
+                tx.execute(
+                    "INSERT INTO wild_encounter VALUES(1,2,25,5,0,'2026-01-01','test')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(dismiss_message(&mut store, 1).contains("changed"));
+        let snap = store.load_snapshot().unwrap();
+        assert!(sync_modal_with_snapshot(
+            &mut SessionModal::BallPicker(0, 1),
+            &snap
+        ));
+        assert_eq!(snap.wild_encounter.unwrap().encounter_id, 2);
+        other
+            .transact(|_| {
+                assert!(dismiss_message(&mut store, 2).contains("Could not dismiss"));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(dismiss_message(&mut store, 2), "Got away safely!");
+    }
+
+    #[test]
+    fn audit_saturated_paste_still_accepts_cancel() {
+        let queue = PassthroughControlQueue::new(PassthroughNotifier::new());
+        let producer = queue.clone();
+        let push = thread::spawn(move || {
+            producer.push(PassthroughControl::Stdin(vec![7; 2 * 1024 * 1024]))
+        });
+        let start = Instant::now();
+        while queue.inner.lock().unwrap().bytes < MAX_INPUT_BYTES {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+        assert_eq!(queue.inner.lock().unwrap().bytes, MAX_INPUT_BYTES);
+        assert!(queue.push(PassthroughControl::Cancel));
+        assert!(!push.join().unwrap());
+        assert!(matches!(
+            queue.try_pop(),
+            Some((PassthroughControl::Cancel, _))
+        ));
+    }
+
+    #[test]
+    fn audit_locked_writer_keeps_every_accepted_reward() {
+        let tmp = TempDir::new().unwrap();
+        let paths = test_paths(&tmp);
+        let cfg = AppConfig::load_or_create(&paths).unwrap();
+        let dex = Pokedex::load(&[1]).unwrap();
+        let mut store = Store::open(&paths.db_file, "Red").unwrap();
+        GameEngine::choose_starter(&mut store, &dex, 25, None, 32).unwrap();
+        let before = store.load_snapshot().unwrap();
+        let mut worker = RewardWorker::spawn(paths.clone(), dex, cfg, "claude".to_owned(), false);
+        store
+            .transact(|_| {
+                for i in 0..100 {
+                    let kind = match i % 4 {
+                        0 => TaskSignalKind::AiTurn,
+                        1 => TaskSignalKind::ToolBurst,
+                        2 => TaskSignalKind::GitDiff,
+                        _ => TaskSignalKind::GitCommit,
+                    };
+                    assert!(worker.enqueue(SignalEvent {
+                        kind,
+                        source: SignalSource::Log,
+                        provider: "claude".to_owned(),
+                        summary: format!("event {i}"),
+                        event_key: Some(format!("event-{i}")),
+                        task_update: None,
+                        session_key: None,
+                    }));
+                    if i % 10 == 0 {
+                        assert!(worker.enqueue_mood(CompanionMood::Idle));
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        worker.shutdown(true);
+        let mut count = 0;
+        let mut exp = 0;
+        let mut coins = 0;
+        let mut items = before.inventory;
+        while let Some(outcome) = worker.try_recv_outcome() {
+            match outcome {
+                RewardOutcome::Error(msg) => panic!("{msg}"),
+                RewardOutcome::Awarded { res, .. } => {
+                    count += 1;
+                    exp += res.exp_gained;
+                    coins += res.coins_gained;
+                    for (key, n) in res.dropped_items {
+                        *items.entry(key).or_default() += n;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let after = store.load_snapshot().unwrap();
+        assert_eq!(count, 100);
+        assert_eq!(after.profile.total_exp_earned, exp);
+        assert_eq!(after.profile.pokecoins, before.profile.pokecoins + coins);
+        assert_eq!(after.inventory, items);
     }
 
     #[test]
@@ -2651,7 +2885,7 @@ mod tests {
 
         // BallPicker closes automatically when wild_encounter is None.
         stale_snap.wild_encounter = None;
-        let mut modal = SessionModal::BallPicker(0);
+        let mut modal = SessionModal::BallPicker(0, 1);
         assert!(sync_modal_with_snapshot(&mut modal, &stale_snap));
         assert!(matches!(modal, SessionModal::None));
 

@@ -216,6 +216,11 @@ def _tag_matches_manifest(repo: Path, tag_commit: str, manifest: dict[str, str])
     )
 
 
+def release_commit_message(tag: str, staged: set[str]) -> str:
+    suffix = " [skip ci]" if staged == {"CHANGELOG.md"} else ""
+    return f"chore(release): {tag}{suffix}"
+
+
 def cmd_commit_and_push(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     remote = args.remote
@@ -273,9 +278,12 @@ def cmd_commit_and_push(args: argparse.Namespace) -> int:
 
     # Stage prepared Cargo.toml, Cargo.lock, and CHANGELOG.md on top of source_sha
     run_git(repo, "add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md")
-    diff_cached = run_git(repo, "diff", "--cached", "--quiet", check=False)
-    if diff_cached.returncode != 0:
-        run_git(repo, "commit", "-m", f"chore(release): {tag} [skip ci]")
+    staged = set(run_git(repo, "diff", "--cached", "--name-only", "-z").stdout.rstrip("\0").split("\0"))
+    staged.discard("")
+    if staged - {"Cargo.toml", "Cargo.lock", "CHANGELOG.md"}:
+        raise RuntimeError("Unexpected staged paths in release commit")
+    if staged:
+        run_git(repo, "commit", "-m", release_commit_message(tag, staged))
     release_commit = run_git(repo, "rev-parse", "HEAD").stdout.strip()
 
     # Create local annotated tag on the exact release commit

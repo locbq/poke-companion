@@ -1724,9 +1724,9 @@ pub fn render_hover_card(
                             );
                             ui.label(
                                 RichText::new(format!(
-                                    "• Dex {}/{}",
+                                    "• Lifetime Dex {}/{}",
                                     rctx.caught_species_count,
-                                    rctx.pokedex.count()
+                                    rctx.pokedex.lifetime_count()
                                 ))
                                 .size(11.5)
                                 .color(Color32::from_rgb(206, 216, 236)),

@@ -65,9 +65,9 @@ pub fn render_trainer_card_ansi(
         level_line,
         exp_line,
         format!(
-            "Pokedex : {}/{} caught ({} seen, ★{} shiny)",
+            "Pokedex : {}/{} caught lifetime ({} seen, ★{} shiny)",
             snap.caught_species_count(),
-            pokedex.count(),
+            pokedex.lifetime_count(),
             snap.seen_species_count(),
             snap.shiny_species_count()
         ),

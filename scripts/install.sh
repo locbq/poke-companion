@@ -84,8 +84,36 @@ STAGE_DIR="$(mktemp -d "${APP_DIR}/.poke-install.XXXXXX")"
 DEST_APP="${APP_DIR}/PokeCompanion.app"
 BACKUP_APP="${STAGE_DIR}/PokeCompanion.app.prev"
 SWAPPED=0
+LINK_STAGE=""
+APP_MOVED=0
+
+check_link() {
+  path="$BIN_DIR/$1"
+  target="$DEST_APP/Contents/MacOS/$1"
+  if [ -L "$path" ] && [ "$(readlink "$path")" = "$target" ]; then
+    return 0
+  fi
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    echo "Preserving existing command $path. Set POKE_BIN_DIR to a different directory." >&2
+    exit 1
+  fi
+}
 
 cleanup() {
+  if [ -n "$LINK_STAGE" ]; then
+    if [ "$SWAPPED" -eq 0 ]; then
+      for name in poke poke-gui; do
+        if [ -f "$LINK_STAGE/$name.created" ] && [ -L "$BIN_DIR/$name" ] &&
+           [ "$(readlink "$BIN_DIR/$name")" = "$DEST_APP/Contents/MacOS/$name" ]; then
+          rm -f "$BIN_DIR/$name" || true
+        fi
+      done
+    fi
+    rm -rf "$LINK_STAGE"
+  fi
+  if [ "$APP_MOVED" -eq 1 ] && [ "$SWAPPED" -eq 0 ]; then
+    mv "$DEST_APP" "$STAGED_APP" 2>/dev/null || true
+  fi
   if [ "$SWAPPED" -eq 0 ] && { [ -e "$BACKUP_APP" ] || [ -L "$BACKUP_APP" ]; }; then
     if [ ! -e "$DEST_APP" ] && [ ! -L "$DEST_APP" ]; then
       mv "$BACKUP_APP" "$DEST_APP" 2>/dev/null || true
@@ -103,6 +131,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+check_link poke
+check_link poke-gui
+LINK_STAGE="$(mktemp -d "$BIN_DIR/.poke-links.XXXXXX")"
+for name in poke poke-gui; do
+  ln -s "$DEST_APP/Contents/MacOS/$name" "$LINK_STAGE/$name"
+done
 
 compute_sha256() {
   if command -v shasum >/dev/null 2>&1; then
@@ -194,22 +229,29 @@ if ! mv "$STAGED_APP" "$DEST_APP"; then
   exit 1
 fi
 
-if [ ! -x "${DEST_APP}/Contents/MacOS/poke" ]; then
-  echo "Post-swap verification failed; restoring previous installation..." >&2
-  rm -rf "$DEST_APP" || true
-  if [ -e "$BACKUP_APP" ] || [ -L "$BACKUP_APP" ]; then
-    if ! mv "$BACKUP_APP" "$DEST_APP"; then
-      echo "Failed to restore previous installation; preserved at: ${BACKUP_APP}" >&2
-    fi
+APP_MOVED=1
+for name in poke poke-gui; do
+  check_link "$name"
+  if [ "$name" = poke-gui ] && [ "${POKE_TEST_FAIL_SECOND_LINK:-0}" = 1 ]; then
+    echo "Simulated second link failure." >&2
+    exit 1
   fi
-  exit 1
-fi
-
+  # Existing links to this exact bundle remain valid after the app swap.
+  if [ ! -L "$BIN_DIR/$name" ]; then
+    mv -n "$LINK_STAGE/$name" "$BIN_DIR/$name"
+    if [ -L "$LINK_STAGE/$name" ]; then
+      echo "Command destination changed during installation." >&2
+      exit 1
+    fi
+    touch "$LINK_STAGE/$name.created"
+  fi
+  check_link "$name"
+  if [ ! -x "$BIN_DIR/$name" ]; then
+    echo "Post-swap verification failed for $name." >&2
+    exit 1
+  fi
+done
 SWAPPED=1
-
-# Update CLI symlinks only AFTER the bundle swap succeeds.
-ln -sf "${DEST_APP}/Contents/MacOS/poke" "${BIN_DIR}/poke"
-ln -sf "${DEST_APP}/Contents/MacOS/poke-gui" "${BIN_DIR}/poke-gui"
 
 echo ""
 echo "Installed Poke Companion ${TAG}!"

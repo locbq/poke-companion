@@ -191,7 +191,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>)
     let p = &state.snapshot.profile;
     let streak_mult = streak_multiplier(p.streak_days);
     let caught = state.snapshot.caught_species_count();
-    let total_dex = state.pokedex.count();
+    let total_dex = state.pokedex.lifetime_count();
     let balls = crate::game::shop::total_ball_count(&state.snapshot.inventory);
 
     let meta_para = Paragraph::new(vec![
@@ -208,7 +208,10 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>)
             ),
         ]),
         Line::from(vec![
-            Span::styled(format!("Dex {caught}/{total_dex}"), Style::default().fg(SOFT_WHITE)),
+            Span::styled(
+                format!("Lifetime Dex {caught}/{total_dex}"),
+                Style::default().fg(SOFT_WHITE),
+            ),
             Span::raw("  "),
             Span::styled(format!("Balls:{balls}"), Style::default().fg(EXP_CYAN)),
         ]),
@@ -534,11 +537,11 @@ pub fn render_bar(frame: &mut Frame, area: Rect, state: &HudRenderState<'_>) {
     }
 
     let full_meta = format!(
-        "│ {}d │ {} │ Dex {}/{} ",
+        "│ {}d │ {} │ Lifetime Dex {}/{} ",
         state.snapshot.profile.streak_days,
         format_price(state.snapshot.profile.pokecoins),
         state.snapshot.caught_species_count(),
-        state.pokedex.count()
+        state.pokedex.lifetime_count()
     );
     let compact_meta = format!(
         "│ {}d │ {} ",

@@ -36,6 +36,7 @@ pub struct BoxViewState {
     pub selected: usize,
     pub renaming: bool,
     pub rename_buf: String,
+    pub rename_id: Option<i64>,
     pub evo_picker: Option<Vec<PendingEvolution>>,
     pub evo_selected: usize,
     pub message: Option<String>,
@@ -88,6 +89,7 @@ impl BoxViewState {
         pokedex: &Pokedex,
         clear_bg: bool,
     ) {
+        self.cancel_stale_rename(snap);
         if clear_bg {
             frame.render_widget(Clear, area);
         }
@@ -300,6 +302,20 @@ impl BoxViewState {
         );
     }
 
+    fn cancel_stale_rename(&mut self, snap: &TrainerSnapshot) -> bool {
+        if self.renaming
+            && self.rename_id.is_some()
+            && self.rename_id != snap.box_pokemon.get(self.selected).map(|mon| mon.id)
+        {
+            self.renaming = false;
+            self.rename_id = None;
+            self.rename_buf.clear();
+            self.message = Some("Rename cancelled. The selected Pokemon changed.".to_owned());
+            return true;
+        }
+        false
+    }
+
     pub fn handle_key(
         &mut self,
         key: KeyEvent,
@@ -312,6 +328,9 @@ impl BoxViewState {
             return Ok(BoxAction::Close);
         }
 
+        if self.cancel_stale_rename(snap) {
+            return Ok(BoxAction::None);
+        }
         if self.renaming {
             match key.code {
                 KeyCode::Esc => {
@@ -319,8 +338,14 @@ impl BoxViewState {
                     self.rename_buf.clear();
                 }
                 KeyCode::Enter => {
-                    if let Some(mon) = snap.box_pokemon.get(self.selected) {
-                        GameEngine::set_nickname(store, mon.id, Some(&self.rename_buf))?;
+                    if let Some(id) = self.rename_id.take() {
+                        if let Err(err) =
+                            GameEngine::set_nickname(store, id, Some(&self.rename_buf))
+                        {
+                            self.renaming = false;
+                            self.message = Some(format!("Rename failed: {err}"));
+                            return Ok(BoxAction::None);
+                        }
                         self.renaming = false;
                         self.message = Some("Nickname updated!".to_string());
                         return Ok(BoxAction::Mutated("Nickname updated!".to_string()));
@@ -394,6 +419,7 @@ impl BoxViewState {
             KeyCode::Char('n') => {
                 if let Some(mon) = snap.box_pokemon.get(self.selected) {
                     self.renaming = true;
+                    self.rename_id = Some(mon.id);
                     self.rename_buf = mon.nickname.clone().unwrap_or_default();
                     self.message = None;
                 }

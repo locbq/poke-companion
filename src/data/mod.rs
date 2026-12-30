@@ -114,6 +114,11 @@ impl Pokedex {
         self.all_species.values()
     }
 
+    /// Lifetime progress includes catches in disabled generations.
+    pub fn lifetime_count(&self) -> usize {
+        self.all_species.len()
+    }
+
     pub fn count(&self) -> usize {
         self.all_species
             .values()
@@ -136,7 +141,12 @@ impl Pokedex {
             return true;
         }
         if let Some(pre_id) = sp.evolves_from {
-            return !self.is_species_enabled(pre_id);
+            // Only babies can restore a starter. Cross-generation evolutions are not base forms.
+            const BABIES: &[u16] = &[
+                172, 173, 174, 175, 236, 238, 239, 240, 298, 360, 406, 433, 438, 439, 440, 446,
+                447, 458, 848,
+            ];
+            return BABIES.contains(&pre_id) && !self.is_species_enabled(pre_id);
         }
         false
     }

@@ -344,6 +344,30 @@ pub struct PtyHandle {
 }
 
 impl PtyHandle {
+    // A child may fill stdout before reading stdin. Never hold up the output reader waiting
+    // for the PTY writer. Dropping the sender lets this worker exit after queued bytes drain.
+    pub(crate) fn input_writer(
+        &self,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<mpsc::SyncSender<Vec<u8>>> {
+        let writer = self.writer.clone();
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        thread::Builder::new()
+            .name("poke-pty-input".to_owned())
+            .spawn(move || {
+                while let Ok(bytes) = rx.recv() {
+                    wake();
+                    let Ok(mut guard) = writer.lock() else { break };
+                    let Some(sink) = guard.as_mut() else { break };
+                    if sink.write_all(&bytes).and_then(|_| sink.flush()).is_err() {
+                        break;
+                    }
+                }
+                wake();
+            })?;
+        Ok(tx)
+    }
+
     pub fn write_bytes(&mut self, data: &[u8]) -> Result<()> {
         let mut guard = self
             .writer
@@ -388,7 +412,7 @@ impl PtyHandle {
             let _ = killer.kill();
         }
         // 3. Drop writer (signals EOF on stdin).
-        if let Ok(mut writer) = self.writer.lock() {
+        if let Ok(mut writer) = self.writer.try_lock() {
             let _ = writer.take();
         }
         // 4. Drop master (`ClosePseudoConsole` on Windows / close master fd on Unix).
@@ -410,6 +434,10 @@ pub struct EmbeddedPty {
 }
 
 impl EmbeddedPty {
+    pub(crate) fn input_writer(&self) -> Result<mpsc::SyncSender<Vec<u8>>> {
+        self.handle.input_writer(|| {})
+    }
+
     pub fn split(self) -> (PtyHandle, PtyReceiver) {
         (self.handle, self.rx)
     }
@@ -534,7 +562,7 @@ impl EmbeddedPty {
                 let _ = wait_tx.send(wait_res);
                 #[cfg(target_os = "windows")]
                 {
-                    if let Ok(mut w) = writer_for_waiter.lock() {
+                    if let Ok(mut w) = writer_for_waiter.try_lock() {
                         let _ = w.take();
                     }
                     if let Ok(mut m) = master_for_waiter.lock() {

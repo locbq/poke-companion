@@ -667,20 +667,17 @@ impl ConnectorDaemonState {
             if !enabled {
                 continue;
             }
-            let (events, task_updates) =
-                tr.poll_with_tasks(now, self.custom_ticket_pattern.as_deref());
+            use super::log_tail::LogUpdate;
+            let events = tr.poll_ordered(now, self.custom_ticket_pattern.as_deref());
             for seeded in tr.take_seeded_tasks() {
                 updates.push(ConnectorUpdate::SeedTaskActivity(seeded.update, seeded.age));
             }
-            for upd in task_updates {
-                updates.push(ConnectorUpdate::TaskActivity(upd));
-            }
-            for ev in events {
-                if self.cooldown.allow(&ev, now) {
-                    updates.push(ConnectorUpdate::Signal(ev));
-                } else if let Some(upd) = ev.task_update {
-                    // Forward mid-task tool step updates even when EXP cooldown suppresses a duplicate burst.
-                    updates.push(ConnectorUpdate::TaskActivity(upd));
+            for event in events {
+                if let Some(update) = event.apply_cooldown(&mut self.cooldown, now) {
+                    updates.push(match update {
+                        LogUpdate::Task(task) => ConnectorUpdate::TaskActivity(task),
+                        LogUpdate::Signal(signal) => ConnectorUpdate::Signal(signal),
+                    });
                 }
             }
         }
@@ -952,7 +949,8 @@ fn spawn_connector_daemon_inner(
     waiter: DaemonWaiter,
     wakeup: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Receiver<ConnectorUpdate> {
-    let (tx, rx) = mpsc::channel();
+    // Slow saves apply backpressure to the watcher rather than accumulating entire transcripts.
+    let (tx, rx) = mpsc::sync_channel(128);
 
     thread::spawn(move || {
         if waiter.is_stopped() {

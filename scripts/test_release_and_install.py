@@ -210,6 +210,12 @@ class ReleaseGuardTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         return manifest
 
+    def test_release_skip_ci_only_for_changelog(self) -> None:
+        guard = load_script_module("guard", GUARD_SCRIPT)
+        self.assertIn("[skip ci]", guard.release_commit_message("v1.0.0", {"CHANGELOG.md"}))
+        for name in ["Cargo.toml", "Cargo.lock", "scripts/install.sh", "src/main.rs"]:
+            self.assertNotIn("[skip ci]", guard.release_commit_message("v1.0.0", {"CHANGELOG.md", name}))
+
     def test_clean_publish_and_exact_match_retry(self) -> None:
         manifest = self._prepare_release_manifest("0.2.8")
         verify = self._run_guard("verify-inputs", "--repo", str(self.work), "--manifest", str(manifest))
@@ -234,6 +240,7 @@ class ReleaseGuardTests(unittest.TestCase):
         out_text = gh_out.read_text(encoding="utf-8")
         self.assertIn("publish_action=publish\n", out_text)
 
+        self.assertNotIn("[skip ci]", git(self.work, "log", "-1", "--format=%s").stdout)
         release_commit = git(self.work, "rev-parse", "HEAD").stdout.strip()
         self.assertEqual(git(self.work, "rev-parse", "HEAD^1").stdout.strip(), self.source_sha)
         remote_master = git(self.bare, "rev-parse", "refs/heads/master").stdout.strip()
@@ -635,6 +642,35 @@ class MacOSInstallerFixtureTests(unittest.TestCase):
             )
             leftovers = list(self.app_dir.glob(".poke-install.*"))
             self.assertEqual(leftovers, [])
+
+    def test_command_conflicts_and_second_link_rollback(self) -> None:
+        self._seed_existing_install()
+        archive = self.serve_dir / self.archive_name
+        make_macos_tarball(archive, self.tag)
+        (self.serve_dir / "SHA256SUMS.txt").write_text(f"{sha256_file(archive)}  {self.archive_name}\n")
+        cmd = self.bin_dir / "poke-gui"
+        cmd.unlink()
+        cmd.write_text("custom")
+        cmd.chmod(0o755)
+        self.assertIn("POKE_BIN_DIR", self._run_installer().stderr)
+        self.assertEqual(cmd.read_text(), "custom")
+        cmd.unlink()
+        cmd.symlink_to(self.tmp / "foreign")
+        self.assertNotEqual(self._run_installer().returncode, 0)
+        self.assertEqual(os.readlink(cmd), str(self.tmp / "foreign"))
+        cmd.unlink()
+        cmd.mkdir()
+        self.assertNotEqual(self._run_installer().returncode, 0)
+        cmd.rmdir()
+        self.assertEqual(self._installed_poke_output(), "poke-v0.9.8")
+        (self.bin_dir / "poke").unlink()
+        result = self._run_installer({"POKE_TEST_FAIL_SECOND_LINK": "1"})
+        self.assertIn("second link failure", result.stderr)
+        self.assertEqual(list(self.bin_dir.iterdir()), [])
+        app = self.app_dir / "PokeCompanion.app/Contents/MacOS/poke"
+        self.assertIn("v0.9.8", app.read_text())
+        self.assertEqual(self._run_installer().returncode, 0)
+        self.assertEqual(self._installed_poke_output(), "poke-v0.9.9")
 
     def test_dangling_dest_app_symlink_replaced_cleanly_under_sh(self) -> None:
         dest_app = self.app_dir / "PokeCompanion.app"

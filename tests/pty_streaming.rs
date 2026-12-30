@@ -2,6 +2,8 @@ use poke_core::config::{AppConfig, AppPaths};
 use poke_core::data::Pokedex;
 use poke_core::db::Store;
 use poke_core::game::{GameEngine, TaskSignalKind};
+#[cfg(unix)]
+use poke_core::pty::PtyEvent;
 use poke_core::pty::emulator::TerminalEmulator;
 use poke_core::pty::{EmbeddedPty, PTY_CHUNK_BYTES, PTY_QUEUE_CAPACITY, encode_paste};
 use poke_core::signals::pty_detector::PtyTurnDetector;
@@ -28,6 +30,27 @@ fn pty_child_driver() {
     };
 
     match mode.as_str() {
+        #[cfg(unix)]
+        "write_before_read" => {
+            use std::io::Read;
+            crossterm::terminal::enable_raw_mode().unwrap();
+            let mut out = io::stdout().lock();
+            out.write_all(b"RAW_READY").unwrap();
+            out.flush().unwrap();
+            for _ in 0..256 {
+                out.write_all(&[b'x'; 8192]).unwrap();
+            }
+            out.flush().unwrap();
+            let mut input = vec![0; 2 * 1024 * 1024];
+            io::stdin().read_exact(&mut input).unwrap();
+            assert!(
+                input
+                    .iter()
+                    .enumerate()
+                    .all(|(i, b)| *b == b'a' + (i % 26) as u8)
+            );
+            std::process::exit(17);
+        }
         "burst" => {
             let count: usize = std::env::var("POKE_PTY_LINES")
                 .ok()
@@ -614,4 +637,68 @@ fn issue_8_streaming_input_resize_cancel_early_sink_close_split_mode_and_off_hot
             "RewardWorker must explicitly surface DB errors"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn audit_multi_megabyte_paste_while_child_fills_output() {
+    let tmp = TempDir::new().unwrap();
+    let (mut pty, rx) = spawn_child_driver("write_before_read", &[], tmp.path()).split();
+    let notifier = PassthroughNotifier::new();
+    let queue = PassthroughControlQueue::new(notifier.clone());
+    let producer = queue.clone();
+    let (done, stop) = std::sync::mpsc::channel();
+    let watchdog = queue.clone();
+    let timer = thread::spawn(move || {
+        if stop.recv_timeout(Duration::from_secs(20)).is_err() {
+            watchdog.push(PassthroughControl::Cancel);
+        }
+    });
+    let mut started = false;
+    let mut sink = Vec::new();
+    let mut detector = PtyTurnDetector::new("test", 10);
+    let mut prefix = Vec::new();
+    while !prefix.windows(9).any(|v| v == b"RAW_READY") {
+        match rx.try_recv() {
+            Ok(PtyEvent::Output(bytes)) => prefix.extend(bytes),
+            Ok(_) => panic!("child failed to enter raw mode"),
+            Err(_) => {
+                assert!(!queue.is_closed());
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    let paste = thread::spawn(move || {
+        let data = (0..2 * 1024 * 1024)
+            .map(|i| b'a' + (i % 26) as u8)
+            .collect();
+        producer.push(PassthroughControl::Stdin(data))
+    });
+    let (code, stats) = run_floating_passthrough_loop(
+        &mut pty,
+        &rx,
+        &queue,
+        &notifier,
+        &mut sink,
+        &mut detector,
+        None,
+        PassthroughBudget::default(),
+        || {
+            if started {
+                None
+            } else {
+                started = true;
+                Some((31, 101))
+            }
+        },
+        |_| {},
+    )
+    .unwrap();
+    queue.close();
+    done.send(()).unwrap();
+    timer.join().unwrap();
+    assert!(paste.join().unwrap());
+    assert_eq!(code, 17);
+    assert!(!stats.cancelled);
+    assert!(sink.len() + prefix.len() >= 2 * 1024 * 1024);
 }

@@ -134,6 +134,21 @@ struct GeminiJsonSnapshot {
     latest_phase: Option<TaskPhase>,
 }
 
+#[derive(Debug)]
+pub enum LogUpdate {
+    Signal(SignalEvent),
+    Task(TaskUpdate),
+}
+
+impl LogUpdate {
+    pub fn apply_cooldown(self, filter: &mut SessionCooldownFilter, now: Instant) -> Option<Self> {
+        match self {
+            Self::Signal(ev) if !filter.allow(&ev, now) => ev.task_update.map(Self::Task),
+            update => Some(update),
+        }
+    }
+}
+
 /// Shared incremental file-tail state machine used by both CLI adapters and the GUI connector daemon.
 ///
 /// Guarantees:
@@ -150,6 +165,11 @@ pub struct ProviderLogTracker {
     enabled: bool,
     seeded: bool,
     tracked: HashMap<PathBuf, TrackedFile>,
+    // Cold JSONL files need only their original EOF until an append is observed.
+    cold: HashMap<PathBuf, (SystemTime, u64)>,
+    parked: HashMap<PathBuf, TrackedFile>,
+    pending: std::collections::VecDeque<PathBuf>,
+    queued: HashSet<PathBuf>,
     watched_dirs: HashMap<PathBuf, Option<SystemTime>>,
     pending_seeds: Vec<SeededTask>,
     reconcile_backoff: Duration,
@@ -171,6 +191,10 @@ impl ProviderLogTracker {
             enabled: false,
             seeded: false,
             tracked: HashMap::new(),
+            cold: HashMap::new(),
+            parked: HashMap::new(),
+            pending: Default::default(),
+            queued: HashSet::new(),
             watched_dirs: HashMap::new(),
             pending_seeds: Vec::new(),
             reconcile_backoff: RECONCILE_MIN_BACKOFF,
@@ -198,6 +222,10 @@ impl ProviderLogTracker {
         self.enabled = enabled;
         self.seeded = false;
         self.tracked.clear();
+        self.parked.clear();
+        self.pending.clear();
+        self.queued.clear();
+        self.cold.clear();
         self.watched_dirs.clear();
         self.pending_seeds.clear();
         self.reconcile_backoff = RECONCILE_MIN_BACKOFF;
@@ -209,6 +237,10 @@ impl ProviderLogTracker {
             self.roots = roots;
             self.seeded = false;
             self.tracked.clear();
+            self.parked.clear();
+            self.pending.clear();
+            self.queued.clear();
+            self.cold.clear();
             self.watched_dirs.clear();
             self.pending_seeds.clear();
             self.reconcile_backoff = RECONCILE_MIN_BACKOFF;
@@ -227,13 +259,29 @@ impl ProviderLogTracker {
         now: Instant,
         custom_ticket_pattern: Option<&str>,
     ) -> (Vec<SignalEvent>, Vec<TaskUpdate>) {
+        let mut events = Vec::new();
+        let mut tasks = Vec::new();
+        for update in self.poll_ordered(now, custom_ticket_pattern) {
+            match update {
+                LogUpdate::Signal(event) => events.push(event),
+                LogUpdate::Task(task) => tasks.push(task),
+            }
+        }
+        (events, tasks)
+    }
+
+    pub fn poll_ordered(
+        &mut self,
+        now: Instant,
+        custom_ticket_pattern: Option<&str>,
+    ) -> Vec<LogUpdate> {
         if !self.enabled {
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
 
         if !self.seeded {
             self.seed_all(now, custom_ticket_pattern);
-            return (Vec::new(), Vec::new());
+            return Vec::new();
         }
 
         // 1. Cheap directory mtime check: only scan directories whose mtime actually changed,
@@ -260,7 +308,7 @@ impl ProviderLogTracker {
                         self.watched_dirs.insert(root.clone(), meta.modified().ok());
                         changed_dirs.push(root);
                     } else if meta.is_file() && is_target_log_file(&root, self.adapter_key) {
-                        self.register_discovered_file(root, &meta, false, now, custom_ticket_pattern);
+                        self.schedule_file(root, &meta, SystemTime::now());
                     }
                 }
             }
@@ -269,7 +317,7 @@ impl ProviderLogTracker {
         let mut discovered_any = false;
         for dir in changed_dirs {
             let depth = dir_depth_from_roots(&self.roots, &dir);
-            if self.scan_single_dir(&dir, depth, false, now, custom_ticket_pattern) {
+            if self.scan_single_dir(&dir, depth) {
                 discovered_any = true;
             }
         }
@@ -281,7 +329,7 @@ impl ProviderLogTracker {
             // Low-frequency bounded reconciliation with exponential backoff (10s -> 20s -> 40s -> 60s)
             self.last_reconcile = now;
             self.metrics.reconcile_walks += 1;
-            let found_new = self.reconcile_tree(now, custom_ticket_pattern);
+            let found_new = self.reconcile_tree();
             if found_new {
                 self.reconcile_backoff = RECONCILE_MIN_BACKOFF;
             } else {
@@ -289,9 +337,38 @@ impl ProviderLogTracker {
             }
         }
 
+        // Open at most one batch per tick. A burst can outlive the freshness window.
+        for _ in 0..MAX_ACTIVE_FILES {
+            let Some(path) = self.pending.pop_front() else {
+                break;
+            };
+            self.queued.remove(&path);
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if let Some(file) = self.parked.remove(&path) {
+                self.tracked.insert(path, file);
+                continue;
+            }
+            let baseline = self.cold.remove(&path);
+            let whole = is_whole_json_file(&path);
+            self.register_discovered_file(
+                path.clone(),
+                &meta,
+                whole && baseline.is_some(),
+                now,
+                custom_ticket_pattern,
+            );
+            if !whole
+                && let Some((_, len)) = baseline
+                && let Some(tf) = self.tracked.get_mut(&path)
+            {
+                tf.offset = len;
+            }
+        }
+
         // 2. Poll all tracked active files incrementally
         let mut events = Vec::new();
-        let mut task_updates = Vec::new();
         let tracked_paths: Vec<PathBuf> = self.tracked.keys().cloned().collect();
         let mut missing_paths = Vec::new();
 
@@ -313,7 +390,6 @@ impl ProviderLogTracker {
                         custom_ticket_pattern,
                         &mut self.metrics,
                         &mut events,
-                        &mut task_updates,
                     );
                 } else {
                     Self::poll_jsonl_file(
@@ -326,7 +402,6 @@ impl ProviderLogTracker {
                         custom_ticket_pattern,
                         &mut self.metrics,
                         &mut events,
-                        &mut task_updates,
                     );
                 }
             }
@@ -337,7 +412,7 @@ impl ProviderLogTracker {
         }
         self.evict_excess_tracked();
 
-        (events, task_updates)
+        events
     }
 
     fn seed_all(&mut self, now: Instant, custom_ticket_pattern: Option<&str>) {
@@ -363,7 +438,9 @@ impl ProviderLogTracker {
 
         // Keep the top MAX_ACTIVE_FILES most recently modified files seeded at EOF / baseline.
         candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-        candidates.truncate(MAX_ACTIVE_FILES);
+        for (mtime, path, meta) in candidates.drain(MAX_ACTIVE_FILES.min(candidates.len())..) {
+            self.cold.insert(path, (mtime, meta.len()));
+        }
         for (_, path, meta) in candidates {
             self.register_discovered_file(path, &meta, true, now, custom_ticket_pattern);
         }
@@ -406,14 +483,7 @@ impl ProviderLogTracker {
         }
     }
 
-    fn scan_single_dir(
-        &mut self,
-        dir: &Path,
-        depth: usize,
-        seed_at_eof: bool,
-        now: Instant,
-        custom_ticket_pattern: Option<&str>,
-    ) -> bool {
+    fn scan_single_dir(&mut self, dir: &Path, depth: usize) -> bool {
         if depth > 4 {
             return false;
         }
@@ -436,30 +506,19 @@ impl ProviderLogTracker {
                 if !self.watched_dirs.contains_key(&path) {
                     let dmtime = meta.modified().ok();
                     self.watched_dirs.insert(path.clone(), dmtime);
-                    if self.scan_single_dir(&path, depth + 1, seed_at_eof, now, custom_ticket_pattern)
-                    {
+                    if self.scan_single_dir(&path, depth + 1) {
                         found_new = true;
                     }
                 }
             } else if is_target_log_file(&path, self.adapter_key) && !self.tracked.contains_key(&path)
             {
-                let fresh = meta
-                    .modified()
-                    .is_ok_and(|t| is_fresh_file(t, now_sys));
-                self.register_discovered_file(
-                    path,
-                    &meta,
-                    seed_at_eof || !fresh,
-                    now,
-                    custom_ticket_pattern,
-                );
-                found_new = true;
+                found_new |= self.schedule_file(path, &meta, now_sys);
             }
         }
         found_new
     }
 
-    fn reconcile_tree(&mut self, now: Instant, custom_ticket_pattern: Option<&str>) -> bool {
+    fn reconcile_tree(&mut self) -> bool {
         let mut candidates: Vec<(SystemTime, PathBuf, fs::Metadata)> = Vec::new();
         for root in self.roots.clone() {
             self.metrics.file_stats += 1;
@@ -478,17 +537,37 @@ impl ProviderLogTracker {
 
         let now_sys = SystemTime::now();
         let mut found_new = false;
-        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
-        for (_, path, meta) in candidates.into_iter().take(MAX_ACTIVE_FILES) {
-            if !self.tracked.contains_key(&path) {
-                let fresh = meta
-                    .modified()
-                    .is_ok_and(|t| is_fresh_file(t, now_sys));
-                self.register_discovered_file(path, &meta, !fresh, now, custom_ticket_pattern);
-                found_new = true;
-            }
+        for (_, path, meta) in candidates {
+            found_new |= self.schedule_file(path, &meta, now_sys);
         }
         found_new
+    }
+
+    fn schedule_file(&mut self, path: PathBuf, meta: &fs::Metadata, now: SystemTime) -> bool {
+        if self.tracked.contains_key(&path) || self.queued.contains(&path) {
+            return false;
+        }
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        if let Some(file) = self.parked.get(&path) {
+            let len = if file.is_whole_json {
+                file.whole_json_len
+            } else {
+                file.offset
+            };
+            if file.file_mtime == modified && len == meta.len() {
+                return false;
+            }
+        } else if let Some(previous) = self.cold.get(&path) {
+            if *previous == (modified, meta.len()) {
+                return false;
+            }
+        } else if !is_fresh_file(modified, now) {
+            self.cold.insert(path, (modified, meta.len()));
+            return false;
+        }
+        self.queued.insert(path.clone());
+        self.pending.push_back(path);
+        true
     }
 
     fn register_discovered_file(
@@ -618,7 +697,9 @@ impl ProviderLogTracker {
         order.sort_by_key(|(mtime, ts, _)| (*mtime, *ts));
         let to_remove = self.tracked.len().saturating_sub(MAX_ACTIVE_FILES);
         for (_, _, path) in order.into_iter().take(to_remove) {
-            self.tracked.remove(&path);
+            if let Some(file) = self.tracked.remove(&path) {
+                self.parked.insert(path, file);
+            }
         }
     }
 
@@ -632,8 +713,7 @@ impl ProviderLogTracker {
         now: Instant,
         custom_ticket_pattern: Option<&str>,
         metrics: &mut LogTailMetrics,
-        events: &mut Vec<SignalEvent>,
-        task_updates: &mut Vec<TaskUpdate>,
+        events: &mut Vec<LogUpdate>,
     ) {
         let mtime = meta.modified().ok();
         if let Some(t) = mtime {
@@ -672,6 +752,7 @@ impl ProviderLogTracker {
         let session_key = canonical_session_key(provider_id, tf.canonical_session_id.as_deref());
         let file_id_hex = tf.identity.opaque_hex();
 
+        let batch_start = events.len();
         // Extract prompt ticket/topic if present
         let (prompt_ticket, prompt_topic) = match snap.latest_user_prompt.as_deref() {
             Some(raw_p) => {
@@ -686,7 +767,7 @@ impl ProviderLogTracker {
         if snap.baseline.user_msgs > prev.user_msgs
             && (prompt_ticket.is_some() || prompt_topic.is_some())
         {
-            task_updates.push(TaskUpdate {
+            events.push(LogUpdate::Task(TaskUpdate {
                 provider: provider_id.to_string(),
                 session_key: session_key.clone(),
                 phase: TaskPhase::Starting,
@@ -696,7 +777,7 @@ impl ProviderLogTracker {
                 snag: None,
                 commit_subject: None,
                 cwd_hint: None,
-            });
+            }));
         }
 
         if snap.baseline.errors > prev.errors {
@@ -705,7 +786,7 @@ impl ProviderLogTracker {
                 .as_deref()
                 .map(classify_snag)
                 .unwrap_or_else(|| "command failed".to_string());
-            task_updates.push(TaskUpdate {
+            events.push(LogUpdate::Task(TaskUpdate {
                 provider: provider_id.to_string(),
                 session_key: session_key.clone(),
                 phase: TaskPhase::HitSnag,
@@ -715,12 +796,12 @@ impl ProviderLogTracker {
                 snag: Some(snag),
                 commit_subject: None,
                 cwd_hint: None,
-            });
+            }));
         }
 
         if snap.baseline.turns > prev.turns {
             let turns = snap.baseline.turns;
-            events.push(SignalEvent {
+            events.push(LogUpdate::Signal(SignalEvent {
                 provider: provider_id.to_string(),
                 kind: TaskSignalKind::AiTurn,
                 summary: format!("{} turn completed", display_provider(provider_id)),
@@ -738,14 +819,14 @@ impl ProviderLogTracker {
                     commit_subject: None,
                     cwd_hint: None,
                 }),
-            });
+            }));
         } else if snap.baseline.tools > prev.tools {
             let tools = snap.baseline.tools;
             let (action, cwd_hint) = match snap.latest_tool_action {
                 Some((a, c)) => (Some(a), c),
                 None => (None, None),
             };
-            events.push(SignalEvent {
+            events.push(LogUpdate::Signal(SignalEvent {
                 provider: provider_id.to_string(),
                 kind: TaskSignalKind::ToolBurst,
                 summary: format!("{} tool execution", display_provider(provider_id)),
@@ -763,7 +844,22 @@ impl ProviderLogTracker {
                     commit_subject: None,
                     cwd_hint,
                 }),
-            });
+            }));
+        }
+
+        // A rewritten Gemini file can contain both a completion and the next prompt.
+        // Apply its most recent observed phase last, independent of reward eligibility.
+        if let Some(phase) = snap.latest_phase {
+            let batch = &mut events[batch_start..];
+            if let Some(index) = batch.iter().position(|item| match item {
+                LogUpdate::Task(task) => task.phase == phase,
+                LogUpdate::Signal(signal) => signal
+                    .task_update
+                    .as_ref()
+                    .is_some_and(|t| t.phase == phase),
+            }) {
+                batch[index..].rotate_left(1);
+            }
         }
     }
 
@@ -777,8 +873,7 @@ impl ProviderLogTracker {
         now: Instant,
         custom_ticket_pattern: Option<&str>,
         metrics: &mut LogTailMetrics,
-        events: &mut Vec<SignalEvent>,
-        task_updates: &mut Vec<TaskUpdate>,
+        events: &mut Vec<LogUpdate>,
     ) {
         let cur_identity = FileIdentity::from_meta(path, meta);
         let cur_len = meta.len();
@@ -922,7 +1017,7 @@ impl ProviderLogTracker {
                         None => (None, None),
                     };
                     if ticket.is_some() || topic.is_some() {
-                        task_updates.push(TaskUpdate {
+                        events.push(LogUpdate::Task(TaskUpdate {
                             provider: provider_id.to_string(),
                             session_key,
                             phase: TaskPhase::Starting,
@@ -932,7 +1027,7 @@ impl ProviderLogTracker {
                             snag: None,
                             commit_subject: None,
                             cwd_hint: None,
-                        });
+                        }));
                     }
                 } else {
                     let parsed = match parsed_json_map.as_ref() {
@@ -952,13 +1047,13 @@ impl ProviderLogTracker {
                         ),
                     };
                     if let Some((kind, summary)) = parsed.signal {
+                        let extracted_id = if kind == TaskSignalKind::ToolBurst {
+                            parsed_json_map.as_ref().and_then(tool_id).or(extracted_id)
+                        } else {
+                            extracted_id
+                        };
                         let event_key = match extracted_id {
-                            Some(id) => format!(
-                                "evt:{}:{}:{}",
-                                normalize_provider_key(provider_id),
-                                kind.key(),
-                                hash_hex(&id)
-                            ),
+                            Some(id) => stable_event_key(provider_id, kind, &id),
                             None => format!(
                                 "jsonl:{}:{}:{}:{}",
                                 adapter_key,
@@ -968,7 +1063,7 @@ impl ProviderLogTracker {
                             ),
                         };
 
-                        events.push(SignalEvent {
+                        events.push(LogUpdate::Signal(SignalEvent {
                             provider: provider_id.to_string(),
                             kind,
                             summary,
@@ -976,9 +1071,9 @@ impl ProviderLogTracker {
                             event_key: Some(event_key),
                             session_key,
                             task_update: parsed.task_update,
-                        });
+                        }));
                     } else if let Some(upd) = parsed.task_update {
-                        task_updates.push(upd);
+                        events.push(LogUpdate::Task(upd));
                     }
                 }
             } else {
@@ -1338,6 +1433,7 @@ fn read_prefix_hash_from_file(file: &mut File, metrics: &mut LogTailMetrics) -> 
     let mut buf = [0u8; 64];
     metrics.file_reads += 1;
     let n = file.read(&mut buf).ok()?;
+    metrics.bytes_read += n as u64;
     if n < 64 {
         return None;
     }
@@ -1354,27 +1450,67 @@ fn non_empty_str_field(map: &serde_json::Map<String, Value>, keys: &[&str]) -> O
     })
 }
 
-fn extract_json_event_and_session_from_map(
+pub(crate) fn stable_event_key(provider: &str, kind: TaskSignalKind, id: &str) -> String {
+    // Keep this transport-neutral. SQLite pairs it with the session at admission so a
+    // matching hook without a session can still overlap a scoped transcript record.
+    format!(
+        "evt:{}:{}:{}",
+        normalize_provider_key(provider),
+        kind.key(),
+        hash_hex(id)
+    )
+}
+
+pub(crate) fn tool_id(map: &serde_json::Map<String, Value>) -> Option<String> {
+    let keys = &[
+        "tool_use_id",
+        "toolUseId",
+        "call_id",
+        "callId",
+        "tool_call_id",
+        "toolCallId",
+    ];
+    non_empty_str_field(map, keys)
+        .or_else(|| {
+            map.get("payload")?
+                .as_object()
+                .and_then(|p| non_empty_str_field(p, keys))
+        })
+        .or_else(|| {
+            map.get("message")?
+                .get("content")?
+                .as_array()?
+                .iter()
+                .find_map(|v| {
+                    let obj = v.as_object()?;
+                    non_empty_str_field(obj, keys).or_else(|| {
+                        if obj.get("type")?.as_str()? == "tool_use" {
+                            non_empty_str_field(obj, &["id"])
+                        } else {
+                            None
+                        }
+                    })
+                })
+        })
+}
+
+pub(crate) fn extract_json_event_and_session_from_map(
     map: &serde_json::Map<String, Value>,
 ) -> (Option<String>, Option<String>) {
     let payload_obj = map.get("payload").and_then(Value::as_object);
-    let event_id = non_empty_str_field(
-        map,
-        &["uuid", "turn_id", "turn-id", "message_id", "requestId", "id"],
-    )
-    .or_else(|| {
-        payload_obj.and_then(|p| {
-            non_empty_str_field(
-                p,
-                &["turn_id", "turn-id", "uuid", "message_id", "requestId"],
-            )
+    let event_id = non_empty_str_field(map, &["turn_id", "turn-id"])
+        .or_else(|| payload_obj.and_then(|p| non_empty_str_field(p, &["turn_id", "turn-id"])))
+        .or_else(|| {
+            non_empty_str_field(map, &["uuid", "event_id", "message_id", "requestId", "id"])
         })
-    })
-    .or_else(|| {
-        map.get("message")
-            .and_then(Value::as_object)
-            .and_then(|m| non_empty_str_field(m, &["id"]))
-    });
+        .or_else(|| {
+            payload_obj.and_then(|p| non_empty_str_field(p, &["uuid", "event_id", "message_id", "requestId"]))
+        })
+        .or_else(|| {
+            map.get("message")
+                .and_then(Value::as_object)
+                .and_then(|m| non_empty_str_field(m, &["id"]))
+        });
 
     let session_id = non_empty_str_field(
         map,
@@ -1833,7 +1969,10 @@ fn backfill_recent_jsonl_task(
     (st.sid, Some(seeded))
 }
 
-fn canonical_session_key(provider_id: &str, canonical_session_id: Option<&str>) -> Option<String> {
+pub(crate) fn canonical_session_key(
+    provider_id: &str,
+    canonical_session_id: Option<&str>,
+) -> Option<String> {
     canonical_session_id.map(|s| format!("{}:{}", normalize_provider_key(provider_id), hash_hex(s)))
 }
 

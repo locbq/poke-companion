@@ -83,6 +83,9 @@ pub struct DexViewState {
 impl DexViewState {
     fn ensure_filtered_ids(&mut self, pokedex: &Pokedex) -> &[u16] {
         let enabled = pokedex.enabled_generations();
+        if self.gen_filter.is_some_and(|g| !enabled.contains(&g)) {
+            self.gen_filter = None;
+        }
         let cache_hit = self.filter_cache.valid
             && self.filter_cache.query == self.query
             && self.filter_cache.gen_filter == self.gen_filter
@@ -175,7 +178,10 @@ impl DexViewState {
         }
 
         let gen_tag = match self.gen_filter {
-            Some(g) => format!("Gen {g}"),
+            Some(g) => snap
+                .generation_progress(g)
+                .map(|(caught, total)| format!("Gen {g} {caught}/{total}"))
+                .unwrap_or_else(|| format!("Gen {g}")),
             None => "All Gens".to_string(),
         };
 
@@ -184,9 +190,9 @@ impl DexViewState {
             .border_style(Style::default().fg(POKE_RED))
             .title(Span::styled(
                 format!(
-                    " POKEDEX [{gen_tag}] — Caught {}/{} | Seen {} | ★Shiny {} ",
+                    " POKEDEX [{gen_tag}] — Lifetime caught {}/{} | Seen {} | ★Shiny {} ",
                     snap.caught_species_count(),
-                    pokedex.count(),
+                    pokedex.lifetime_count(),
                     snap.seen_species_count(),
                     snap.shiny_species_count()
                 ),

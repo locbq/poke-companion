@@ -1,6 +1,7 @@
 pub mod ceremony;
 pub mod hub;
 pub mod macos_overlay;
+mod persistence;
 pub mod pet_viewport;
 pub mod textures;
 pub mod tray;
@@ -8,7 +9,7 @@ pub mod tray;
 use crate::audio::{SfxKind, play_sfx};
 use crate::config::{AppConfig, AppPaths, ConnectionsConfig, PacingPreset, SpriteStyle};
 use crate::data::Pokedex;
-use crate::data::packs::{ALL_GENERATIONS, gen_info, normalize_enabled_generations};
+use crate::data::packs::{ALL_GENERATIONS, gen_info};
 use crate::data::species::PokemonType;
 use crate::db::Store;
 use crate::db::models::TrainerSnapshot;
@@ -116,10 +117,7 @@ pub enum GuiAction {
     ClearGifCache,
     SetPacing(PacingPreset),
     ToggleAudio,
-    SetAudioVolume {
-        volume: f32,
-        persist: bool,
-    },
+    SetAudioVolume(f32),
     TestChime,
     ToggleGentleRoam,
     TogglePetSpeech,
@@ -455,7 +453,8 @@ struct PokeGuiApp {
     conn_cfg: Arc<RwLock<ConnectionsConfig>>,
     ticket_pattern_shared: Arc<RwLock<Option<String>>>,
     conn_wake: Arc<ConnectorWake>,
-    conn_rx: Receiver<ConnectorUpdate>,
+    conn_rx: Receiver<persistence::Batch>,
+    expiry_tx: std::sync::mpsc::SyncSender<i64>,
     active_app: Option<&'static str>,
     connector_statuses: Vec<ConnectorStatus>,
 
@@ -535,7 +534,15 @@ impl PokeGuiApp {
             conn_cfg.clone(),
             Some(ticket_pattern_shared.clone()),
             conn_wake.clone(),
-            Some(wakeup.clone()),
+            None,
+        );
+        let (conn_rx, expiry_tx) = persistence::spawn(
+            conn_rx,
+            paths.clone(),
+            config.clone(),
+            pokedex.clone(),
+            known_revision,
+            wakeup.clone(),
         );
         let tray = AppTray::init(Some(wakeup.clone()));
         let init_sz = initial_pet_window_size(
@@ -563,7 +570,7 @@ impl PokeGuiApp {
         let mut task_tracker = SessionTaskTracker::new(config.hud.custom_ticket_pattern.clone());
         task_tracker.set_pinned_task(init_pinned.clone());
         let hub = HubState::new(
-            &config.trainer_name,
+            &snapshot.profile.name,
             needs_starter,
             init_pinned.as_ref().map(|p| p.raw.as_str()),
             config.hud.custom_ticket_pattern.as_deref(),
@@ -598,6 +605,7 @@ impl PokeGuiApp {
             ticket_pattern_shared,
             conn_wake,
             conn_rx,
+            expiry_tx,
             active_app: None,
             connector_statuses: Vec::new(),
             task_tracker,
@@ -840,12 +848,7 @@ impl PokeGuiApp {
             return;
         }
         self.catch_anim_settled_at = None;
-        if let Ok(Some((_sp_id, name, _shiny))) =
-            GameEngine::expire_wild_encounter_if_needed(&mut self.store, &self.pokedex)
-        {
-            self.reload_snapshot();
-            self.emit_speech(SpeechEvent::WildFled { name: &name });
-        }
+        let _ = self.expiry_tx.try_send(wild.encounter_id);
     }
 
     fn set_pet_visibility(&mut self, ctx: &egui::Context, visible: bool) {
@@ -927,121 +930,151 @@ impl PokeGuiApp {
         }
 
         // 2. Desktop AI app connectors (Antigravity, Codex, ChatGPT Desktop, Claude Code/Desktop, Gemini)
-        while let Ok(update) = self.conn_rx.try_recv() {
-            match update {
-                ConnectorUpdate::ActiveApp(app) => {
-                    self.active_app = app;
-                    if app.is_some() {
-                        self.last_activity_at = Instant::now();
-                    }
+        let batch = self.conn_rx.try_recv().ok();
+        if let Some(mut batch) = batch {
+            if let Some(err) = batch.error {
+                self.hub.status_banner = Some(err);
+            }
+            if let Some((meta, fresh)) = batch.config.take()
+                && meta == read_file_poll_meta(&self.paths.config_file)
+            {
+                if self.config.hud.custom_ticket_pattern != fresh.hud.custom_ticket_pattern {
+                    self.hub.custom_ticket_buf =
+                        fresh.hud.custom_ticket_pattern.clone().unwrap_or_default();
                 }
-                ConnectorUpdate::Statuses(statuses) => {
-                    self.connector_statuses = statuses;
+                self.config = fresh;
+                self.sync_settings();
+            }
+            if let Some(snapshot) = batch.snapshot.take()
+                && snapshot.profile.revision > self.known_revision
+            {
+                if self.snapshot.profile.name != snapshot.profile.name {
+                    self.hub.trainer_name_buf = snapshot.profile.name.clone();
                 }
-                ConnectorUpdate::TaskActivity(upd) => {
-                    self.handle_task_activity(upd);
+                self.known_revision = snapshot.profile.revision;
+                self.snapshot = snapshot;
+                self.refresh_cached_snapshot_metrics();
+                self.sprites
+                    .ensure_species_loaded(self.snapshot_species_ids());
+                self.last_activity_at = Instant::now();
+                if self.snapshot.active_partner.is_none() {
+                    self.request_open_hub(Some(HubTab::Starter));
                 }
-                ConnectorUpdate::SeedTaskActivity(upd, age) => {
-                    let now = Instant::now();
-                    let observed_at = now.checked_sub(age).unwrap_or(now);
-                    self.task_tracker.observe_seeded(&upd, observed_at);
-                    if upd.phase.is_running()
-                        && age <= crate::signals::task_context::RUNNING_SESSION_TTL
-                    {
-                        self.last_activity_at = self.last_activity_at.max(observed_at);
-                    }
-                }
-                ConnectorUpdate::Signal(sig) => {
-                    let now = Instant::now();
-                    self.last_activity_at = now;
-                    let (task_ctx, doing_should_speak) = match sig.task_update.as_ref() {
-                        Some(upd) => {
-                            let (c, speak) = self.task_tracker.observe(upd, now);
-                            if !upd.phase.is_running()
-                                && !self.task_tracker.has_running_session(now)
-                            {
-                                self.cli_thinking_until = None;
-                            }
-                            (Some(c), speak)
+            }
+            if let Some(name) = batch.fled {
+                self.emit_speech(SpeechEvent::WildFled { name: &name });
+            }
+            ctx.request_repaint();
+            for (update, result) in batch.updates {
+                match update {
+                    ConnectorUpdate::ActiveApp(app) => {
+                        self.active_app = app;
+                        if app.is_some() {
+                            self.last_activity_at = Instant::now();
                         }
-                        None => (
-                            Some(self.task_tracker.context_for_provider(
-                                &sig.provider,
-                                sig.session_key.as_deref(),
-                                match sig.kind {
-                                    TaskSignalKind::ToolBurst => TaskPhase::Doing,
-                                    TaskSignalKind::GitCommit => TaskPhase::Committed,
-                                    _ => TaskPhase::Finished,
-                                },
-                                now,
-                            )),
-                            false,
-                        ),
-                    };
-                    match GameEngine::award_signal_event(
-                        &mut self.store,
-                        &self.pokedex,
-                        &self.config,
-                        &sig,
-                    ) {
-                        Ok(res) if res.exp_gained > 0 => {
-                            self.reload_snapshot();
-                            let ptypes = res
-                                .partner_species_id
-                                .and_then(|id| self.pokedex.get(id))
-                                .map(|s| s.types.as_slice())
-                                .unwrap_or_else(|| self.partner_types());
-                            let (toast, mood, tone) = pet::speech_from_award_with_task(
-                                &res,
-                                Some(sig.kind),
-                                task_ctx.as_ref(),
-                                ptypes,
-                                &self.pokedex,
-                                &self.config,
-                            );
-                            if mood == CompanionMood::Celebrating {
-                                self.celebrating_until =
-                                    Some(Instant::now() + Duration::from_secs(5));
-                            }
-                            let is_milestone = res.leveled_up
-                                || res.pending_evolution.is_some()
-                                || res.spawned_encounter.is_some()
-                                || !res.dropped_items.is_empty();
-                            if sig.kind == TaskSignalKind::ToolBurst && !is_milestone {
-                                if self.config.hud.task_aware_speech {
-                                    if self.config.hud.pet_speech
-                                        && doing_should_speak
-                                        && let Some(txt) = toast
-                                    {
-                                        self.set_toast_with_tone(txt, tone);
-                                    }
-                                } else {
-                                    self.emit_working_speech();
+                    }
+                    ConnectorUpdate::Statuses(statuses) => {
+                        self.connector_statuses = statuses;
+                    }
+                    ConnectorUpdate::TaskActivity(upd) => {
+                        self.handle_task_activity(upd);
+                    }
+                    ConnectorUpdate::SeedTaskActivity(upd, age) => {
+                        let now = Instant::now();
+                        let observed_at = now.checked_sub(age).unwrap_or(now);
+                        self.task_tracker.observe_seeded(&upd, observed_at);
+                        if upd.phase.is_running()
+                            && age <= crate::signals::task_context::RUNNING_SESSION_TTL
+                        {
+                            self.last_activity_at = self.last_activity_at.max(observed_at);
+                        }
+                    }
+                    ConnectorUpdate::Signal(sig) => {
+                        let now = Instant::now();
+                        self.last_activity_at = now;
+                        let (task_ctx, doing_should_speak) = match sig.task_update.as_ref() {
+                            Some(upd) => {
+                                let (c, speak) = self.task_tracker.observe(upd, now);
+                                if !upd.phase.is_running()
+                                    && !self.task_tracker.has_running_session(now)
+                                {
+                                    self.cli_thinking_until = None;
                                 }
-                            } else if self.config.hud.pet_speech
-                                && let Some(txt) = toast
-                            {
-                                self.set_toast_with_tone(txt, tone);
+                                (Some(c), speak)
                             }
-                        }
-                        Ok(_) => {
-                            // Even if EXP was deduplicated, still surface meaningful task transitions!
-                            if sig.kind == TaskSignalKind::ToolBurst
-                                && doing_should_speak
-                                && let Some(ref ctx) = task_ctx
-                            {
-                                self.emit_task_speech(TaskSpeechEvent::Doing { ctx });
+                            None => (
+                                Some(self.task_tracker.context_for_provider(
+                                    &sig.provider,
+                                    sig.session_key.as_deref(),
+                                    match sig.kind {
+                                        TaskSignalKind::ToolBurst => TaskPhase::Doing,
+                                        TaskSignalKind::GitCommit => TaskPhase::Committed,
+                                        _ => TaskPhase::Finished,
+                                    },
+                                    now,
+                                )),
+                                false,
+                            ),
+                        };
+                        match result {
+                            Ok(res) if res.exp_gained > 0 => {
+                                let ptypes = res
+                                    .partner_species_id
+                                    .and_then(|id| self.pokedex.get(id))
+                                    .map(|s| s.types.as_slice())
+                                    .unwrap_or_else(|| self.partner_types());
+                                let (toast, mood, tone) = pet::speech_from_award_with_task(
+                                    &res,
+                                    Some(sig.kind),
+                                    task_ctx.as_ref(),
+                                    ptypes,
+                                    &self.pokedex,
+                                    &self.config,
+                                );
+                                if mood == CompanionMood::Celebrating {
+                                    self.celebrating_until =
+                                        Some(Instant::now() + Duration::from_secs(5));
+                                }
+                                let is_milestone = res.leveled_up
+                                    || res.pending_evolution.is_some()
+                                    || res.spawned_encounter.is_some()
+                                    || !res.dropped_items.is_empty();
+                                if sig.kind == TaskSignalKind::ToolBurst && !is_milestone {
+                                    if self.config.hud.task_aware_speech {
+                                        if self.config.hud.pet_speech
+                                            && doing_should_speak
+                                            && let Some(txt) = toast
+                                        {
+                                            self.set_toast_with_tone(txt, tone);
+                                        }
+                                    } else {
+                                        self.emit_working_speech();
+                                    }
+                                } else if self.config.hud.pet_speech
+                                    && let Some(txt) = toast
+                                {
+                                    self.set_toast_with_tone(txt, tone);
+                                }
                             }
-                        }
-                        Err(err) => {
-                            self.set_toast(format!("Save error: {err}"));
+                            Ok(_) => {
+                                // Even if EXP was deduplicated, still surface meaningful task transitions!
+                                if sig.kind == TaskSignalKind::ToolBurst
+                                    && doing_should_speak
+                                    && let Some(ref ctx) = task_ctx
+                                {
+                                    self.emit_task_speech(TaskSpeechEvent::Doing { ctx });
+                                }
+                            }
+                            Err(err) => {
+                                self.set_toast(format!("Save error: {err}"));
+                            }
                         }
                     }
                 }
             }
         }
 
-        // 3. SQLite WAL multi-process sync & wrapped CLI mood signal (250ms visible / 500ms hidden)
+        // 3. Wrapped CLI mood signal (250ms visible / 500ms hidden)
         let db_poll_interval = if self.pet_visible || self.hub_open {
             DB_POLL_VISIBLE_INTERVAL
         } else {
@@ -1049,15 +1082,6 @@ impl PokeGuiApp {
         };
         if self.last_db_poll.elapsed() >= db_poll_interval {
             self.last_db_poll = Instant::now();
-            if let Ok(rev) = self.store.revision()
-                && rev != self.known_revision
-            {
-                self.reload_snapshot();
-                self.last_activity_at = Instant::now();
-                if self.snapshot.active_partner.is_none() {
-                    self.request_open_hub(Some(HubTab::Starter));
-                }
-            }
             self.sync_pinned_task_from_disk();
             let cli_mood_path = pet::cli_mood_path(&self.paths);
             if file_poll_meta_changed(&cli_mood_path, &mut self.last_cli_mood_file_meta)
@@ -1092,6 +1116,40 @@ impl PokeGuiApp {
                 }
             }
             self.check_wild_encounter_expiry();
+        }
+    }
+
+    fn sync_settings(&mut self) {
+        self.pokedex
+            .set_enabled_generations(&self.config.gameplay.enabled_generations);
+        self.sync_sprite_generations();
+        self.refresh_cached_snapshot_metrics();
+        self.textures.set_sprite_style(self.config.hud.sprite_style);
+        self.last_applied_pet_size = None;
+        if !self.config.hud.pet_speech {
+            self.toast = None;
+        }
+        let pattern = self.config.hud.custom_ticket_pattern.clone();
+        self.task_tracker.set_custom_ticket_pattern(pattern.clone());
+        if let Ok(mut g) = self.ticket_pattern_shared.write() {
+            *g = pattern;
+        }
+        if let Ok(mut g) = self.conn_cfg.write() {
+            *g = self.config.connections.clone();
+        }
+        self.conn_wake.request_refresh();
+    }
+
+    fn save_setting(&mut self, change: impl FnOnce(&mut AppConfig)) -> bool {
+        match self.config.update(&self.paths, change) {
+            Ok(()) => {
+                self.sync_settings();
+                true
+            }
+            Err(err) => {
+                self.hub.status_banner = Some(format!("Settings not saved: {err:#}"));
+                false
+            }
         }
     }
 
@@ -1318,8 +1376,9 @@ impl PokeGuiApp {
             }
             GuiAction::SetPetSize(sz) => {
                 let preset = PetSizePreset::from_key(&sz);
-                self.config.hud.pet_size = preset.key().to_string();
-                let _ = self.config.save(&self.paths);
+                if !self.save_setting(|cfg| cfg.hud.pet_size = preset.key().to_string()) {
+                    return;
+                }
                 self.last_applied_pet_size = None;
                 ctx.request_repaint();
                 self.hub.status_banner = Some(format!(
@@ -1329,16 +1388,22 @@ impl PokeGuiApp {
             }
             GuiAction::SetSpriteStyle(style) => {
                 if self.config.hud.sprite_style != style {
-                    self.config.hud.sprite_style = style;
-                    let _ = self.config.save(&self.paths);
-                    self.textures.set_sprite_style(style);
+                    if !self.save_setting(|cfg| cfg.hud.sprite_style = style) {
+                        return;
+                    }
                     ctx.request_repaint();
                     self.hub.status_banner =
                         Some(format!("Animated sprite style set to {}.", style.label()));
                 }
             }
             GuiAction::ClearGifCache => {
-                let removed = self.textures.clear_animated_cache(&self.paths);
+                let removed = match self.textures.clear_animated_cache(&self.paths) {
+                    Ok(count) => count,
+                    Err(err) => {
+                        self.hub.status_banner = Some(format!("Cache cleanup incomplete. {err:#}"));
+                        return;
+                    }
+                };
                 ctx.request_repaint();
                 self.hub.status_banner = Some(if removed > 0 {
                     format!(
@@ -1350,22 +1415,21 @@ impl PokeGuiApp {
                 });
             }
             GuiAction::SetPacing(pacing) => {
-                self.config.gameplay.pacing = pacing;
-                let _ = self.config.save(&self.paths);
+                if !self.save_setting(|cfg| cfg.gameplay.pacing = pacing) {
+                    return;
+                }
                 self.hub.status_banner = Some(format!("EXP pacing set to {}.", pacing.label()));
             }
             GuiAction::ToggleAudio => {
-                self.config.audio.enabled = !self.config.audio.enabled;
-                let _ = self.config.save(&self.paths);
+                if !self.save_setting(|cfg| cfg.audio.enabled = !cfg.audio.enabled) {
+                    return;
+                }
                 if self.config.audio.enabled {
                     play_sfx(&self.config.audio, SfxKind::LevelUp);
                 }
             }
-            GuiAction::SetAudioVolume { volume, persist } => {
-                self.config.audio.volume = volume.clamp(0.0, 1.0);
-                if persist {
-                    let _ = self.config.save(&self.paths);
-                }
+            GuiAction::SetAudioVolume(volume) => {
+                self.save_setting(|cfg| cfg.audio.volume = volume.clamp(0.0, 1.0));
             }
             GuiAction::TestChime => {
                 let mut tmp = self.config.audio.clone();
@@ -1373,19 +1437,21 @@ impl PokeGuiApp {
                 play_sfx(&tmp, SfxKind::LevelUp);
             }
             GuiAction::ToggleGentleRoam => {
-                self.config.hud.gentle_roam = !self.config.hud.gentle_roam;
-                let _ = self.config.save(&self.paths);
+                self.save_setting(|cfg| cfg.hud.gentle_roam = !cfg.hud.gentle_roam);
             }
             GuiAction::TogglePetSpeech => {
-                self.config.hud.pet_speech = !self.config.hud.pet_speech;
-                let _ = self.config.save(&self.paths);
+                if !self.save_setting(|cfg| cfg.hud.pet_speech = !cfg.hud.pet_speech) {
+                    return;
+                }
                 if !self.config.hud.pet_speech {
                     self.toast = None;
                 }
             }
             GuiAction::ToggleTaskAwareSpeech => {
-                self.config.hud.task_aware_speech = !self.config.hud.task_aware_speech;
-                let _ = self.config.save(&self.paths);
+                if !self.save_setting(|cfg| cfg.hud.task_aware_speech = !cfg.hud.task_aware_speech)
+                {
+                    return;
+                }
                 self.hub.status_banner = Some(if self.config.hud.task_aware_speech {
                     "Task-aware partner speech enabled (tracks active ticket, topic & steps)."
                         .to_string()
@@ -1399,7 +1465,10 @@ impl PokeGuiApp {
                     self.config.hud.custom_ticket_pattern.as_deref(),
                     pet::now_ms(),
                 ) {
-                    let _ = pet::save_pinned_task(&self.paths, &pin);
+                    if let Err(err) = pet::save_pinned_task(&self.paths, &pin) {
+                        self.hub.status_banner = Some(format!("Could not pin task: {err}"));
+                        return;
+                    }
                     self.last_pinned_file_meta =
                         read_file_poll_meta(&pet::pinned_task_path(&self.paths));
                     self.last_pinned_sync_ms = Some(pin.updated_at_ms);
@@ -1418,7 +1487,10 @@ impl PokeGuiApp {
                 }
             }
             GuiAction::ClearPinnedTask => {
-                let _ = pet::clear_pinned_task(&self.paths);
+                if let Err(err) = pet::clear_pinned_task(&self.paths) {
+                    self.hub.status_banner = Some(format!("Could not clear pinned task: {err}"));
+                    return;
+                }
                 self.last_pinned_file_meta =
                     read_file_poll_meta(&pet::pinned_task_path(&self.paths));
                 self.last_pinned_sync_ms = None;
@@ -1434,11 +1506,8 @@ impl PokeGuiApp {
                         "Invalid custom ticket regex '{pat}'. Example: OPS-[0-9]{{3,6}}"
                     ));
                 } else {
-                    self.config.hud.custom_ticket_pattern = pattern.clone();
-                    let _ = self.config.save(&self.paths);
-                    self.task_tracker.set_custom_ticket_pattern(pattern.clone());
-                    if let Ok(mut g) = self.ticket_pattern_shared.write() {
-                        *g = pattern.clone();
+                    if !self.save_setting(|cfg| cfg.hud.custom_ticket_pattern = pattern.clone()) {
+                        return;
                     }
                     self.hub.status_banner = Some(match pattern {
                         Some(p) => format!("Saved custom ticket pattern: {p}"),
@@ -1448,28 +1517,30 @@ impl PokeGuiApp {
                 }
             }
             GuiAction::SetTrainerName(name) => {
-                self.config.trainer_name = name.clone();
-                let _ = self.config.save(&self.paths);
-                let _ = self.store.transact(|tx| {
-                    crate::db::set_meta(tx, "trainer_name", &name)?;
-                    Ok(())
-                });
+                if let Err(err) = self.config.commit_with_store(
+                    &self.paths,
+                    &mut self.store,
+                    |cfg| cfg.trainer_name = name.clone(),
+                    |tx| crate::db::set_meta(tx, "trainer_name", &name),
+                ) {
+                    self.hub.status_banner = Some(format!("Trainer name not saved: {err:#}"));
+                    return;
+                }
+                self.sync_settings();
                 self.reload_snapshot();
                 self.hub.status_banner = Some("Updated trainer name!".to_string());
             }
             GuiAction::ToggleConnector { id, enabled } => {
-                match id.as_str() {
-                    "antigravity" => self.config.connections.antigravity = enabled,
-                    "codex" => self.config.connections.codex = enabled,
-                    "chatgpt_desktop" => self.config.connections.chatgpt_desktop = enabled,
-                    "claude_code" => self.config.connections.claude_code = enabled,
-                    "claude_desktop" => self.config.connections.claude_desktop = enabled,
-                    "gemini" => self.config.connections.gemini = enabled,
+                if !self.save_setting(|cfg| match id.as_str() {
+                    "antigravity" => cfg.connections.antigravity = enabled,
+                    "codex" => cfg.connections.codex = enabled,
+                    "chatgpt_desktop" => cfg.connections.chatgpt_desktop = enabled,
+                    "claude_code" => cfg.connections.claude_code = enabled,
+                    "claude_desktop" => cfg.connections.claude_desktop = enabled,
+                    "gemini" => cfg.connections.gemini = enabled,
                     _ => {}
-                }
-                let _ = self.config.save(&self.paths);
-                if let Ok(mut g) = self.conn_cfg.write() {
-                    *g = self.config.connections.clone();
+                }) {
+                    return;
                 }
                 // Update cached toggle flag immediately for snappy UI, then reconcile off UI thread.
                 for st in &mut self.connector_statuses {
@@ -1477,7 +1548,6 @@ impl PokeGuiApp {
                         st.enabled = enabled;
                     }
                 }
-                self.conn_wake.request_refresh();
                 self.hub.status_banner = Some(format!(
                     "{} {}",
                     crate::signals::connectors::app_display_name(&id),
@@ -1485,18 +1555,11 @@ impl PokeGuiApp {
                 ));
             }
             GuiAction::TogglePresenceFallback(enabled) => {
-                self.config.connections.desktop_presence_fallback = enabled;
-                let _ = self.config.save(&self.paths);
-                if let Ok(mut g) = self.conn_cfg.write() {
-                    *g = self.config.connections.clone();
-                }
-                self.conn_wake.request_refresh();
+                self.save_setting(|cfg| cfg.connections.desktop_presence_fallback = enabled);
             }
             GuiAction::ToggleAutoLaunchOnAiSession(enabled) => {
-                self.config.connections.auto_launch_on_ai_session = enabled;
-                let _ = self.config.save(&self.paths);
-                if let Ok(mut g) = self.conn_cfg.write() {
-                    *g = self.config.connections.clone();
+                if !self.save_setting(|cfg| cfg.connections.auto_launch_on_ai_session = enabled) {
+                    return;
                 }
                 self.hub.status_banner = Some(if enabled {
                     "Auto-launch enabled: starting a hooked AI session will relaunch the pet if closed."
@@ -1535,21 +1598,18 @@ impl PokeGuiApp {
                 }
             }
             GuiAction::InstallHook(prov) => match install_integrations(Some(&prov)) {
-                Ok(()) => {
+                Ok(report) => {
                     self.conn_wake.request_refresh();
-                    self.hub.status_banner = Some(format!(
-                        "Installed {prov} integration (auto-launch hook + /pokecompanion skill; original config backed up to .poke.bak)."
-                    ));
+                    self.hub.status_banner = Some(report.to_string());
                 }
                 Err(e) => {
                     self.hub.status_banner = Some(format!("Integration install failed: {e}"));
                 }
             },
             GuiAction::UninstallHook(prov) => match uninstall_integrations(Some(&prov)) {
-                Ok(()) => {
+                Ok(report) => {
                     self.conn_wake.request_refresh();
-                    self.hub.status_banner =
-                        Some(format!("Removed {prov} integration (hooks + /pokecompanion)."));
+                    self.hub.status_banner = Some(report.to_string());
                 }
                 Err(e) => {
                     self.hub.status_banner = Some(format!("Integration uninstall failed: {e}"));
@@ -1559,35 +1619,17 @@ impl PokeGuiApp {
                 self.conn_wake.request_refresh();
                 self.hub.status_banner = Some("Refreshing connector status in background...".to_string());
             }
-            GuiAction::EnablePack(gen_num) => {
-                if (1..=9).contains(&gen_num) {
-                    if !self.config.gameplay.enabled_generations.contains(&gen_num) {
-                        self.config.gameplay.enabled_generations.push(gen_num);
-                        self.config.gameplay.enabled_generations =
-                            normalize_enabled_generations(&self.config.gameplay.enabled_generations);
-                        let _ = self.config.save(&self.paths);
-                    }
-                    self.pokedex
-                        .set_enabled_generations(&self.config.gameplay.enabled_generations);
-                    self.refresh_cached_snapshot_metrics();
-                    self.sync_sprite_generations();
+            GuiAction::EnablePack(gen_num) | GuiAction::DisablePack(gen_num) => {
+                let enabled = matches!(action, GuiAction::EnablePack(_));
+                if let Err(err) = self.config.set_generation(&self.paths, gen_num, enabled) {
+                    self.hub.status_banner = Some(format!("Settings not saved: {err:#}"));
+                    return;
+                }
+                self.sync_settings();
+                if enabled {
                     self.hub.status_banner =
                         Some(format!("Enabled Generation {gen_num} (offline)!"));
-                }
-            }
-            GuiAction::DisablePack(gen_num) => {
-                if self.config.gameplay.enabled_generations.len() > 1
-                    && self.config.gameplay.enabled_generations.contains(&gen_num)
-                {
-                    self.config
-                        .gameplay
-                        .enabled_generations
-                        .retain(|&g| g != gen_num);
-                    let _ = self.config.save(&self.paths);
-                    self.pokedex
-                        .set_enabled_generations(&self.config.gameplay.enabled_generations);
-                    self.refresh_cached_snapshot_metrics();
-                    self.sync_sprite_generations();
+                } else {
                     if let Some(info) = gen_info(gen_num) {
                         self.textures
                             .invalidate_species_range(info.start_id, info.end_id);
@@ -1596,12 +1638,11 @@ impl PokeGuiApp {
                 }
             }
             GuiAction::EnableAllPacks => {
-                self.config.gameplay.enabled_generations = ALL_GENERATIONS.to_vec();
-                let _ = self.config.save(&self.paths);
-                self.pokedex
-                    .set_enabled_generations(&self.config.gameplay.enabled_generations);
-                self.refresh_cached_snapshot_metrics();
-                self.sync_sprite_generations();
+                if !self
+                    .save_setting(|cfg| cfg.gameplay.enabled_generations = ALL_GENERATIONS.to_vec())
+                {
+                    return;
+                }
                 self.hub.status_banner =
                     Some("Enabled all 9 generations (#0001–#1025) offline!".to_string());
             }

@@ -251,11 +251,59 @@ pub fn normalize_evolution_item(raw_api_name: &str) -> String {
     }
 }
 
-/// Removes any leftover v0.3.0 downloaded pack files in `packs_dir` during a full factory reset.
-pub fn clear_legacy_packs_dir(packs_dir: &Path) {
-    if let Ok(entries) = fs::read_dir(packs_dir) {
-        for entry in entries.flatten() {
-            let _ = fs::remove_file(entry.path());
+/// Do not traverse symlinks or Windows junctions when cleaning app-owned subdirectories.
+pub(crate) fn is_redirected(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            // FILE_ATTRIBUTE_REPARSE_POINT
+            return true;
         }
     }
+    meta.file_type().is_symlink()
+}
+
+pub(crate) fn clear_owned_files(
+    root: &Path,
+    dirs: &[&str],
+    owned: impl Fn(&str) -> bool,
+) -> anyhow::Result<usize> {
+    use anyhow::Context;
+    let mut dir = root.to_path_buf();
+    for name in dirs {
+        dir.push(name);
+        match dir.symlink_metadata() {
+            Ok(meta) if !is_redirected(&meta) && meta.is_dir() => {}
+            Ok(_) => anyhow::bail!("Skipped redirected or invalid cache {}", dir.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e).with_context(|| format!("Cannot inspect {}", dir.display())),
+        }
+    }
+    let mut removed = 0;
+    for entry in fs::read_dir(&dir).with_context(|| format!("Cannot read {}", dir.display()))? {
+        let entry = entry?;
+        if !entry.file_name().to_str().is_some_and(&owned) {
+            continue;
+        }
+        let path = entry.path();
+        let meta = path.symlink_metadata()?;
+        if is_redirected(&meta) || !meta.is_file() {
+            anyhow::bail!(
+                "Skipped redirected or invalid cache entry {}",
+                path.display()
+            );
+        }
+        fs::remove_file(&path).with_context(|| format!("Cannot remove {}", path.display()))?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+pub fn clear_legacy_packs_dir(data_dir: &Path) -> anyhow::Result<usize> {
+    clear_owned_files(data_dir, &["packs"], |name| {
+        (2..=9).any(|g| {
+            name == format!("gen{g}_pokedex.json") || name == format!("gen{g}_sprites.bin")
+        })
+    })
 }

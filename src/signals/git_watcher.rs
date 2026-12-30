@@ -241,7 +241,7 @@ impl GitWatcherState {
                 kind: TaskSignalKind::GitDiff,
                 summary: "Code changes detected".to_string(),
                 source: SignalSource::Git,
-                event_key: None,
+                event_key: Some(diff_key(self.cwd.as_deref(), &cur_status)),
                 session_key: None,
                 task_update: self.cwd.as_ref().map(|cwd| TaskUpdate {
                     provider: self.provider.clone(),
@@ -279,6 +279,15 @@ pub fn spawn_git_watcher(
     tx: Sender<SignalEvent>,
     stop: Arc<AtomicBool>,
 ) {
+    spawn_git_sink(cwd, provider, stop, move |ev| tx.send(ev).is_ok());
+}
+
+pub(crate) fn spawn_git_sink(
+    cwd: PathBuf,
+    provider: String,
+    stop: Arc<AtomicBool>,
+    mut send: impl FnMut(SignalEvent) -> bool + Send + 'static,
+) {
     thread::spawn(move || {
         let Some(dirs) = resolve_git_dirs(&cwd) else {
             return;
@@ -303,25 +312,115 @@ pub fn spawn_git_watcher(
 
             let (cur_ref, cur_head) = read_git_head_and_ref_with_reftable_fallback(&cwd, &dirs);
             let cur_status = git_status_fingerprint(&cwd);
-            let (cur_parents, cached_subject) = match cur_head.as_deref() {
-                Some(head) if state.last_head() != Some(head) => {
-                    git_commit_parents_and_subject(&cwd, head)
+            for ev in poll_changes(&mut state, &cwd, cur_ref, cur_head, cur_status) {
+                if !send(ev) {
+                    return;
                 }
-                _ => (Vec::new(), None),
-            };
-            if let Some(ev) = state.observe_with_ref(
-                Instant::now(),
-                cur_ref,
-                cur_head,
-                cur_parents,
-                cur_status,
-                move || cached_subject,
-            ) && tx.send(ev).is_err()
-            {
-                return;
             }
         }
     });
+}
+
+fn diff_key(cwd: Option<&Path>, status: &str) -> String {
+    use crate::signals::log_tail::hash_hex;
+    let cwd = cwd.unwrap_or_else(|| Path::new("."));
+    let root = resolve_git_dirs_from_fs(cwd)
+        .map(|d| d.git_dir)
+        .unwrap_or_else(|| cwd.to_owned());
+    let root = root.canonicalize().unwrap_or(root);
+    format!(
+        "git:diff:{}:{}",
+        hash_hex(&root.to_string_lossy()),
+        hash_hex(status)
+    )
+}
+
+// Follow at most 64 HEAD reflog entries. A fast-forward, reset or checkout is not
+// evidence of local work, even when it happens to point to a direct child.
+fn local_commits(cwd: &Path, previous: &str, current: &str) -> Vec<String> {
+    let Ok(out) = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "reflog",
+            "show",
+            "-65",
+            "--format=%H%x09%gs",
+            "HEAD",
+        ])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let mut heads = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some((sha, action)) = line.split_once('\t') else {
+            break;
+        };
+        if sha == previous {
+            heads.reverse();
+            return heads;
+        }
+        if (heads.is_empty() && sha != current)
+            || !is_valid_git_oid(sha)
+            || !(action.starts_with("commit: ")
+                || action.starts_with("commit (merge): ")
+                || (action.starts_with("merge ") && action.contains(": Merge made by")))
+        {
+            break;
+        }
+        heads.push(sha.to_string());
+    }
+    Vec::new()
+}
+
+fn poll_changes(
+    state: &mut GitWatcherState,
+    cwd: &Path,
+    cur_ref: Option<String>,
+    cur_head: Option<String>,
+    status: Option<String>,
+) -> Vec<SignalEvent> {
+    let now = Instant::now();
+    if let (Some(previous), Some(head)) = (state.last_head(), cur_head.as_deref())
+        && previous != head
+        && state.last_ref() == cur_ref.as_deref()
+    {
+        let commits = local_commits(cwd, previous, head);
+        if commits.is_empty() {
+            state.observe_with_ref(now, cur_ref, cur_head, vec![], status, || None);
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        for sha in commits {
+            let (parents, subject) = git_commit_parents_and_subject(cwd, &sha);
+            if let Some(event) = state.observe_with_ref(
+                now,
+                cur_ref.clone(),
+                Some(sha),
+                parents,
+                status.clone(),
+                || subject,
+            ) {
+                events.push(event);
+            }
+        }
+        return events;
+    }
+    let (parents, subject) = cur_head
+        .as_deref()
+        .filter(|head| state.last_head() != Some(*head))
+        .map(|head| git_commit_parents_and_subject(cwd, head))
+        .unwrap_or_default();
+    state
+        .observe_with_ref(now, cur_ref, cur_head, parents, status, || subject)
+        .into_iter()
+        .collect()
 }
 
 fn resolve_relative_to(base: &Path, raw: &str) -> PathBuf {
@@ -861,6 +960,37 @@ mod tests {
         let (parents, subj) = git_commit_parents_and_subject(&repo, &expected_sha);
         assert!(parents.is_empty(), "root commit has no parents");
         assert_eq!(subj.as_deref(), Some("Initial commit"));
+        assert_eq!(
+            diff_key(Some(&sub), "M file"),
+            diff_key(Some(&repo), "M file")
+        );
+        assert_ne!(
+            diff_key(Some(&wt), "M file"),
+            diff_key(Some(&repo), "M file")
+        );
+
+        let (branch, head) = read_git_head_and_ref(&dirs);
+        let mut watcher =
+            GitWatcherState::new("claude".into(), head, Some(String::new()), Instant::now())
+                .with_initial_ref(branch);
+        let poll = |state: &mut GitWatcherState| {
+            let (branch, head) = read_git_head_and_ref(&dirs);
+            poll_changes(state, &repo, branch, head, Some(String::new()))
+        };
+        for message in ["one", "two"] {
+            run_git(&repo, &["commit", "--allow-empty", "-qm", message]);
+        }
+        let events = poll(&mut watcher);
+        assert_eq!(events.len(), 2);
+        assert!(events[0].summary.contains("one") && events[1].summary.contains("two"));
+        let tip = run_git(&repo, &["rev-parse", "HEAD"]);
+        run_git(&repo, &["reset", "--hard", &expected_sha]);
+        assert!(poll(&mut watcher).is_empty());
+        run_git(&repo, &["merge", "--ff-only", &tip]);
+        assert!(poll(&mut watcher).is_empty());
+        run_git(&wt, &["commit", "--allow-empty", "-qm", "other"]);
+        run_git(&repo, &["merge", "--no-ff", "wt-branch", "-m", "join"]);
+        assert_eq!(poll(&mut watcher).len(), 1);
     }
 
     #[test]

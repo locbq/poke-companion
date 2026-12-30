@@ -1180,8 +1180,8 @@ pub fn save_pinned_task(paths: &AppPaths, task: &PinnedTask) -> Result<()> {
 /// Clears the optional user-pinned ephemeral task if present.
 pub fn clear_pinned_task(paths: &AppPaths) -> Result<()> {
     let path = pinned_task_path(paths);
-    if path.exists() {
-        let _ = fs::remove_file(path);
+    if path.try_exists()? {
+        fs::remove_file(path)?;
     }
     Ok(())
 }
@@ -1532,23 +1532,21 @@ pub fn animated_gif_cache_dir_for_style(
 
 /// Removes all cached animated GIF files across both 3D and 2D cache directories, returning the
 /// number of files deleted. Never follows symlinks and safely ignores missing directories.
-pub fn clear_animated_gif_caches(paths: &AppPaths) -> usize {
-    let mut removed = 0usize;
-    for dir in [
-        animated_gif_cache_dir_for_style(paths, crate::config::SpriteStyle::ThreeD),
-        animated_gif_cache_dir_for_style(paths, crate::config::SpriteStyle::TwoD),
-    ] {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                if entry.file_type().is_ok_and(|ft| ft.is_file())
-                    && fs::remove_file(entry.path()).is_ok()
-                {
-                    removed += 1;
-                }
-            }
-        }
+pub fn clear_animated_gif_caches(paths: &AppPaths) -> Result<usize> {
+    let mut removed = 0;
+    for style in ["animated_3d", "animated"] {
+        removed +=
+            crate::data::packs::clear_owned_files(&paths.data_dir, &["sprites", style], |name| {
+                let Some((id, variant)) = name.split_once('_') else {
+                    return false;
+                };
+                matches!(variant, "0.gif" | "1.gif")
+                    && id
+                        .parse::<u16>()
+                        .is_ok_and(|n| (1..=1025).contains(&n) && n.to_string() == id)
+            })?;
     }
-    removed
+    Ok(removed)
 }
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);

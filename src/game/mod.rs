@@ -265,7 +265,7 @@ impl GameEngine {
     /// desktop connectors, or git watchers inside a single `BEGIN IMMEDIATE` transaction.
     ///
     /// Deduplication rules:
-    /// 1. Exact `event_key` uniqueness across all processes (GUI, CLI wrapper, hooks).
+    /// 1. Stable provider IDs are scoped by session. Unscoped retries match either source.
     /// 2. Cross-source overlap window (`8s`) for the same normalized `(provider, kind)` across
     ///    different sources (`Hook > Log > Desktop > Pty`) when `session_key` matches or either
     ///    side lacks a session identity — preventing double-counting one turn across hook/log/PTY
@@ -297,16 +297,28 @@ impl GameEngine {
                 return Ok((false, AwardResult::default()));
             };
 
+            let stable = event.event_key.as_deref().filter(|key| key.starts_with("evt:"));
+            let scoped = stable.zip(event.session_key.as_deref())
+                .map(|(key, session)| format!("{key}:{session}"));
             if event.source != SignalSource::Direct {
                 // Rule 1: Exact stable event key dedup (cross-process & idempotent replays)
                 if let Some(ref key) = event.event_key {
-                    let exists: Option<i64> = tx
-                        .query_row(
-                            "SELECT 1 FROM signal_dedup WHERE event_key = ?1 LIMIT 1",
-                            [key],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
+                    if kind == TaskSignalKind::GitDiff && key.starts_with("git:diff:") {
+                        let cooldown = crate::signals::git_watcher::GIT_DIFF_COOLDOWN.as_millis() as i64;
+                        tx.execute("DELETE FROM signal_dedup WHERE event_key = ?1 AND created_at_ms <= ?2",
+                            rusqlite::params![key, now_ms.saturating_sub(cooldown)])?;
+                    }
+                    // An unscoped ID overlaps either source. Two known threads remain independent.
+                    let exists: Option<i64> = if stable.is_some() && scoped.is_none() {
+                        tx.query_row(
+                            "SELECT 1 FROM signal_dedup WHERE event_key = ?1 OR
+                             (event_key >= ?1 || ':' AND event_key < ?1 || ';') LIMIT 1",
+                            [key], |r| r.get(0),
+                        ).optional()?
+                    } else {
+                        tx.query_row("SELECT 1 FROM signal_dedup WHERE event_key IN (?1, ?2) LIMIT 1",
+                            rusqlite::params![key, scoped], |r| r.get(0)).optional()?
+                    };
                     if exists.is_some() {
                         return Ok((false, AwardResult::default()));
                     }
@@ -322,16 +334,19 @@ impl GameEngine {
                 {
                     let cutoff = now_ms.saturating_sub(CROSS_SOURCE_DEDUP_WINDOW_MS);
                     let mut stmt = tx.prepare(
-                        "SELECT session_key FROM signal_dedup
+                        "SELECT session_key, event_key FROM signal_dedup
                          WHERE provider = ?1 AND kind = ?2 AND source != ?3 AND created_at_ms >= ?4",
                     )?;
                     let rows = stmt.query_map(
                         rusqlite::params![norm_provider, kind.key(), event.source.key(), cutoff],
-                        |r| r.get::<_, Option<String>>(0),
+                        |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
                     )?;
                     let mut suppressed = false;
                     for row in rows {
-                        let existing_session = row?;
+                        let (existing_session, existing_key) = row?;
+                        if stable.is_some() && existing_key.is_some_and(|key| key.starts_with("evt:")) {
+                            continue;
+                        }
                         let same_or_unscoped = match (&existing_session, &event.session_key) {
                             (Some(a), Some(b)) => a == b,
                             _ => true,
@@ -351,7 +366,7 @@ impl GameEngine {
                     "INSERT INTO signal_dedup (event_key, provider, kind, source, priority, session_key, created_at_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     rusqlite::params![
-                        event.event_key.as_deref(),
+                        scoped.as_deref().or(event.event_key.as_deref()),
                         norm_provider,
                         kind.key(),
                         event.source.key(),
@@ -1027,7 +1042,12 @@ impl GameEngine {
                 "UPDATE pokemon SET nickname = ?1 WHERE id = ?2",
                 params![cleaned, pokemon_id],
             )?;
-            Ok((updated > 0, ()))
+            if updated == 0 {
+                bail!(StaleActionError::new(
+                    "Pokemon no longer exists in your Box."
+                ));
+            }
+            Ok((true, ()))
         })
     }
 
@@ -1175,7 +1195,7 @@ impl GameEngine {
             None
         };
 
-        store.transact(|tx| {
+        let clear = |tx: &rusqlite::Transaction<'_>| {
             tx.execute("DELETE FROM pokemon", [])?;
             tx.execute("DELETE FROM pokedex", [])?;
             tx.execute("DELETE FROM inventory", [])?;
@@ -1198,18 +1218,33 @@ impl GameEngine {
                 set_meta(tx, "trainer_name", default_name)?;
             }
             Ok(())
-        })?;
+        };
 
-        if full_factory {
-            *config = AppConfig::default();
-            config.save(paths)?;
-            let pos_file = paths.runtime_dir.join("pet_pos.json");
-            let _ = std::fs::remove_file(&pos_file);
-            let _ = crate::pet::clear_pinned_task(paths);
-            crate::data::packs::clear_legacy_packs_dir(&paths.packs_dir);
-            let _ = crate::pet::clear_animated_gif_caches(paths);
+        if !full_factory {
+            return store.transact(clear);
         }
-
+        config.commit_with_store(paths, store, |cfg| *cfg = AppConfig::default(), clear)?;
+        let mut failures = Vec::new();
+        let pos_file = paths.runtime_dir.join("pet_pos.json");
+        if let Err(err) = std::fs::remove_file(&pos_file)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            failures.push(format!("{}: {err}", pos_file.display()));
+        }
+        for result in [
+            crate::pet::clear_pinned_task(paths),
+            crate::data::packs::clear_legacy_packs_dir(&paths.data_dir).map(|_| ()),
+            crate::pet::clear_animated_gif_caches(paths).map(|_| ()),
+        ] {
+            if let Err(err) = result {
+                failures.push(format!("{err:#}"));
+            }
+        }
+        anyhow::ensure!(
+            failures.is_empty(),
+            "Progress and settings reset. Cleanup pending: {}",
+            failures.join(", ")
+        );
         Ok(())
     }
 }
