@@ -1,7 +1,7 @@
 use crate::config::{AppConfig, AppPaths, PacingPreset};
 use crate::data::Pokedex;
-use crate::data::species::{PokemonType, pretty_item_key};
-use crate::db::models::TrainerSnapshot;
+use crate::data::species::{PokemonType, Species, pretty_item_key};
+use crate::db::models::{CaughtPokemon, TrainerSnapshot};
 use crate::game::encounter::{
     CatchOutcome, build_catch_context_now, effective_ball_catch_bonus, format_countdown,
     wild_remaining_secs,
@@ -552,12 +552,70 @@ fn pet_fallback_anchor_height(pet_size: &str) -> f32 {
     }
 }
 
+pub const HOVER_CARD_WIDTH: f32 = 368.0;
+const HOVER_CARD_OUTER_MARGIN: f32 = 3.0;
+const HOVER_CARD_INNER_PADDING: f32 = 12.0;
+const HOVER_CARD_VERTICAL_CHROME: f32 =
+    (HOVER_CARD_OUTER_MARGIN + HOVER_CARD_INNER_PADDING) * 2.0;
+const HOVER_CARD_MAX_HEIGHT: f32 = 520.0;
+const WILD_BALL_SCROLL_MAX_H: f32 = 84.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoverCardLayoutKey {
+    pub has_task: bool,
+    pub has_everstone: bool,
+    pub ready_evos_count: usize,
+    pub has_wild: bool,
+    pub wild_has_timer: bool,
+    pub owned_ball_types: usize,
+}
+
+#[derive(Default)]
+pub struct HoverCardState {
+    pub last_applied_rect: Option<(Pos2, Vec2)>,
+    measured_height: Option<(HoverCardLayoutKey, f32)>,
+}
+
+impl HoverCardState {
+    /// Clears the last applied viewport rect when hiding the card while preserving
+    /// `measured_height` so reopening in the same state avoids a frame-1 resize jump.
+    pub fn reset_applied_rect(&mut self) {
+        self.last_applied_rect = None;
+    }
+
+    pub fn clear(&mut self) {
+        self.last_applied_rect = None;
+        self.measured_height = None;
+    }
+}
+
+pub fn estimate_hover_card_height(key: HoverCardLayoutKey) -> f32 {
+    let mut h = 149.0_f32;
+    if key.has_task {
+        h += 21.0;
+    }
+    if key.ready_evos_count > 0 {
+        h += 7.0 + (key.ready_evos_count.min(3) as f32) * 28.0;
+    }
+    if key.has_wild {
+        let ball_h = if key.owned_ball_types == 0 {
+            18.0
+        } else {
+            let rows = key.owned_ball_types.div_ceil(4) as f32;
+            (rows * 18.0 + (rows - 1.0).max(0.0) * 4.0).min(WILD_BALL_SCROLL_MAX_H)
+        };
+        let header_h = if key.wild_has_timer { 74.0 } else { 72.0 };
+        h += header_h + ball_h;
+    }
+    h.ceil().clamp(120.0, HOVER_CARD_MAX_HEIGHT)
+}
+
 pub struct PetFrameResult {
     pub hovered: bool,
     pub pin_hover: bool,
-    /// Bob-free height from the sprite's baseline up to its resting visual top (used to anchor
-    /// the Hover Stats Card and Speech Bubble snugly above the Pokémon's resting head).
-    pub resting_anchor_height: f32,
+    /// Bob-free height from the sprite's baseline up to its full visual top (used to anchor
+    /// the Hover Stats Card and Speech Bubble cleanly above flapping wings, ears, and flames).
+    pub popup_anchor_height: f32,
     /// Tight dynamic window dimensions needed for the active partner at the current preset.
     pub desired_window_size: Vec2,
     pub actions: Vec<GuiAction>,
@@ -592,14 +650,14 @@ pub fn render_floating_pet(
     let mut actions = Vec::new();
     let mut is_hovered = false;
     let mut pin_hover = false;
-    let mut resting_anchor_height = pet_fallback_anchor_height(&rctx.config.hud.pet_size);
+    let mut popup_anchor_height = pet_fallback_anchor_height(&rctx.config.hud.pet_size);
     let mut desired_window_size = pet_window_size(&rctx.config.hud.pet_size);
 
     if !rctx.pet_visible {
         return PetFrameResult {
             hovered: false,
             pin_hover: false,
-            resting_anchor_height,
+            popup_anchor_height,
             desired_window_size,
             actions,
         };
@@ -731,7 +789,7 @@ pub fn render_floating_pet(
             let draw_sz =
                 pet_native_sprite_size(&tex, &rctx.config.hud.pet_size, metrics.is_3d_animated);
             desired_window_size = pet_window_size_for_sprite(draw_sz);
-            resting_anchor_height = draw_sz.y * (1.0 - metrics.resting_top_ratio);
+            popup_anchor_height = draw_sz.y;
 
             let bob_y = match rctx.mood {
                 CompanionMood::Celebrating => -(t * 10.0).sin().abs() * 7.5,
@@ -986,7 +1044,7 @@ pub fn render_floating_pet(
     PetFrameResult {
         hovered: is_hovered,
         pin_hover,
-        resting_anchor_height,
+        popup_anchor_height,
         desired_window_size,
         actions,
     }
@@ -1376,25 +1434,31 @@ fn menu_row_button(ui: &mut egui::Ui, width: f32, label: &str, color: Color32) -
 }
 
 /// Renders the sleek frosted Hover Stats Card viewport positioned cleanly above (or below) the pet.
+/// Dynamically measures its rendered content height so rows and Wild Encounter cards never clip or
+/// overflow across font/DPI or `egui` spacing changes.
 /// Returns `(card_hovered, emitted_actions)`.
 pub fn render_hover_card(
     root_ctx: &egui::Context,
     rctx: &PetRenderCtx<'_>,
     textures: &mut TextureBank,
     pet_outer_rect: Rect,
-    last_applied_rect: &mut Option<(Pos2, Vec2)>,
+    hover_state: &mut HoverCardState,
 ) -> (bool, Vec<GuiAction>) {
     let mut card_hovered = false;
     let mut actions = Vec::new();
 
     let Some(partner) = &rctx.snapshot.active_partner else {
-        *last_applied_rect = None;
+        hover_state.reset_applied_rect();
         return (false, actions);
     };
 
     let ready_evos = rctx.ready_evos;
+    let wild_has_timer = rctx
+        .snapshot
+        .wild_encounter
+        .as_ref()
+        .is_some_and(|w| wild_remaining_secs(w, rctx.pokedex).is_some());
     let has_wild = rctx.snapshot.wild_encounter.is_some();
-    let has_task = rctx.active_task.is_some();
     let owned_ball_types = if has_wild {
         all_pokeball_items()
             .filter(|b| rctx.snapshot.item_qty(b.key) > 0)
@@ -1402,25 +1466,15 @@ pub fn render_hover_card(
     } else {
         0
     };
-    let wild_extra_h = if !has_wild {
-        0.0
-    } else if owned_ball_types <= 3 {
-        92.0
-    } else if owned_ball_types <= 6 {
-        118.0
-    } else {
-        142.0
-    };
 
-    let card_w = 356.0;
-    let card_h = 166.0
-        + if has_task { 22.0 } else { 0.0 }
-        + if !ready_evos.is_empty() {
-            14.0 + (ready_evos.len().min(3) as f32) * 30.0
-        } else {
-            0.0
-        }
-        + wild_extra_h;
+    let layout_key = HoverCardLayoutKey {
+        has_task: rctx.active_task.is_some(),
+        has_everstone: partner.everstone,
+        ready_evos_count: ready_evos.len().min(3),
+        has_wild,
+        wild_has_timer,
+        owned_ball_types,
+    };
 
     let fallback_mon = root_ctx
         .input(|i| i.viewport().monitor_size)
@@ -1430,6 +1484,13 @@ pub fn render_hover_card(
         root_ctx.pixels_per_point(),
         fallback_mon,
     );
+    let max_card_h = (screen.height() - 24.0).clamp(220.0, HOVER_CARD_MAX_HEIGHT);
+    let card_w = HOVER_CARD_WIDTH;
+    let card_h = match hover_state.measured_height {
+        Some((k, h)) if k == layout_key => h.min(max_card_h),
+        _ => estimate_hover_card_height(layout_key).min(max_card_h),
+    };
+
     let card_sz = Vec2::new(card_w, card_h);
     let card_pos = position_hover_card(pet_outer_rect, card_sz, screen);
 
@@ -1448,7 +1509,7 @@ pub fn render_hover_card(
     let sp_name = sp.map(|s| s.name.as_str()).unwrap_or("Pokemon");
     let ptype = sp.map(|s| s.primary_type()).unwrap_or(PokemonType::Normal);
     let (tr, tg, tb) = ptype.rgb();
-    let needs_geom_sync = rect_needs_geom_sync(*last_applied_rect, card_pos, card_sz);
+    let needs_geom_sync = rect_needs_geom_sync(hover_state.last_applied_rect, card_pos, card_sz);
 
     root_ctx.show_viewport_immediate(
         egui::ViewportId::from_hash_of("poke_hover_card"),
@@ -1461,7 +1522,7 @@ pub fn render_hover_card(
             if needs_geom_sync {
                 ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(card_pos));
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(card_sz));
-                *last_applied_rect = Some((card_pos, card_sz));
+                hover_state.last_applied_rect = Some((card_pos, card_sz));
             }
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
@@ -1471,7 +1532,7 @@ pub fn render_hover_card(
                         card_hovered = true;
                     }
 
-                    let card_rect = full.shrink(3.0);
+                    let card_rect = full.shrink(HOVER_CARD_OUTER_MARGIN);
                     let painter = ui.painter();
                     painter.rect_filled(
                         card_rect,
@@ -1485,509 +1546,30 @@ pub fn render_hover_card(
                         StrokeKind::Inside,
                     );
 
-                    let inner = card_rect.shrink(12.0);
+                    let inner = card_rect.shrink(HOVER_CARD_INNER_PADDING);
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                        // Header row: Name + Shiny + Level + Hub button
-                        ui.horizontal(|ui| {
-                            let name_txt = format!(
-                                "{}{}",
-                                partner.display_name(sp_name),
-                                if partner.is_shiny { " ★" } else { "" }
-                            );
-                            ui.label(
-                                RichText::new(name_txt)
-                                    .size(15.5)
-                                    .strong()
-                                    .color(Color32::from_rgb(245, 248, 255)),
-                            );
-                            ui.label(
-                                RichText::new(format!("Lv.{}", partner.level))
-                                    .size(13.5)
-                                    .strong()
-                                    .color(Color32::from_rgb(255, 214, 74)),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("Hub").clicked() {
-                                    actions.push(GuiAction::OpenHub(HubTab::Box));
-                                }
-                            });
-                        });
-
-                        // Official Gen IX Type badges + vector Mood dot + Connected App tag
-                        ui.add_space(3.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            if let Some(species) = sp {
-                                for ty in &species.types {
-                                    draw_type_badge(ctx, ui, textures, *ty, 16.0);
-                                }
-                            }
-                            ui.add_space(2.0);
-                            let mood_col = match rctx.mood {
-                                CompanionMood::Idle => Color32::from_rgb(104, 224, 146),
-                                CompanionMood::Thinking => Color32::from_rgb(72, 224, 242),
-                                CompanionMood::Celebrating => Color32::from_rgb(255, 214, 74),
-                                CompanionMood::Napping => Color32::from_rgb(142, 154, 178),
-                            };
-                            draw_status_dot(ui, mood_col, true);
-                            ui.label(RichText::new(rctx.mood.label()).size(11.5).color(mood_col));
-                            let mood_provider = rctx
-                                .active_task
-                                .filter(|t| {
-                                    t.phase.is_running()
-                                        && !t.is_pinned
-                                        && !matches!(t.provider.as_str(), "pinned" | "cli")
-                                })
-                                .map(|t| t.provider.as_str())
-                                .or(rctx.active_app);
-                            if let Some(app_id) = mood_provider {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!("({})", app_display_name(app_id)))
-                                            .size(10.5)
-                                            .color(Color32::from_rgb(154, 168, 194)),
-                                    )
-                                    .truncate(),
-                                );
-                            }
-                        });
-
-                        // Active ticket/task pill when task context is available
-                        if let Some(task) = rctx.active_task {
-                            ui.add_space(3.0);
-                            ui.horizontal(|ui| {
-                                let tag_col = match task.phase {
-                                    TaskPhase::HitSnag => Color32::from_rgb(255, 140, 98),
-                                    TaskPhase::Waiting => Color32::from_rgb(255, 206, 98),
-                                    TaskPhase::Finished | TaskPhase::Committed => {
-                                        Color32::from_rgb(104, 224, 146)
-                                    }
-                                    _ => Color32::from_rgb(86, 224, 242),
-                                };
-                                let prefix = if task.is_pinned {
-                                    "[Pinned]"
-                                } else {
-                                    task.phase.short_label()
-                                };
-                                ui.label(
-                                    RichText::new(format!("• {prefix}:"))
-                                        .size(10.5)
-                                        .strong()
-                                        .color(tag_col),
-                                );
-                                if task.other_running_count > 0 {
-                                    let badge_txt =
-                                        format!("+{} active", task.other_running_count);
-                                    let badge_w = ui.ctx().fonts_mut(|f| {
-                                        f.layout_no_wrap(
-                                            badge_txt.clone(),
-                                            FontId::proportional(9.5),
-                                            Color32::WHITE,
-                                        )
-                                        .size()
-                                        .x
-                                    }) + 16.0;
-                                    let label_w = (ui.available_width() - badge_w).max(40.0);
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(label_w, 16.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&task.label)
-                                                        .size(10.5)
-                                                        .color(Color32::from_rgb(220, 232, 250)),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            egui::Frame::NONE
-                                                .fill(Color32::from_rgba_unmultiplied(
-                                                    40, 88, 112, 210,
-                                                ))
-                                                .corner_radius(CornerRadius::same(6))
-                                                .inner_margin(egui::Margin::symmetric(5, 1))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        RichText::new(badge_txt)
-                                                            .size(9.5)
-                                                            .strong()
-                                                            .color(Color32::from_rgb(
-                                                                138, 236, 250,
-                                                            )),
-                                                    );
-                                                });
-                                        },
-                                    );
-                                } else {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&task.label)
-                                                .size(10.5)
-                                                .color(Color32::from_rgb(220, 232, 250)),
-                                        )
-                                        .truncate(),
-                                    );
-                                }
-                            });
-                        }
-
-                        // Friendship hearts (bright pink filled ♥ + muted slate empty ♥ — zero missing glyphs)
-                        ui.add_space(4.0);
-                        let filled_hearts = ((partner.friendship as usize) / 51).min(5);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            for i in 0..5 {
-                                let col = if i < filled_hearts {
-                                    Color32::from_rgb(255, 114, 156)
-                                } else {
-                                    Color32::from_rgb(66, 76, 102)
-                                };
-                                ui.label(RichText::new("♥").size(12.5).color(col));
-                            }
-                            if partner.everstone {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new("[Everstone]")
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(156, 166, 188)),
-                                );
-                            }
-                        });
-
-                        // EXP progress bar
-                        ui.add_space(5.0);
-                        let (into, span) = exp_progress_in_level(partner);
-                        let ratio = (into as f32 / span.max(1) as f32).clamp(0.0, 1.0);
-                        let (bar_rect, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 9.0),
-                            egui::Sense::hover(),
+                        // Clip painting strictly inside the card body so a transient frame-1 resize
+                        // can never paint text or borders over the outer rounded frame.
+                        ui.set_clip_rect(card_rect.shrink(2.0));
+                        let needed_content_h = render_hover_card_contents(
+                            ctx,
+                            ui,
+                            rctx,
+                            textures,
+                            partner,
+                            sp,
+                            sp_name,
+                            &mut actions,
                         );
-                        ui.painter().rect_filled(
-                            bar_rect,
-                            CornerRadius::same(4),
-                            Color32::from_rgb(34, 42, 62),
-                        );
-                        if ratio > 0.01 {
-                            let fill_rect = Rect::from_min_size(
-                                bar_rect.min,
-                                Vec2::new(bar_rect.width() * ratio, bar_rect.height()),
-                            );
-                            ui.painter().rect_filled(
-                                fill_rect,
-                                CornerRadius::same(4),
-                                Color32::from_rgb(56, 212, 238),
-                            );
-                        }
-
-                        ui.add_space(3.0);
-                        let next_hint = sp
-                            .and_then(|s| s.evolutions.first())
-                            .map(|r| {
-                                let tgt = rctx
-                                    .pokedex
-                                    .get(r.to)
-                                    .map(|s| s.name.as_str())
-                                    .unwrap_or("?");
-                                format!("Next: {}", r.describe(tgt))
-                            })
-                            .unwrap_or_else(|| "Final Stage".to_string());
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("{into}/{span} XP"))
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(164, 178, 204)),
-                            );
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(next_hint)
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(140, 154, 180)),
-                                );
-                            });
-                        });
-
-                        // Streak + Coins + Dex strip
-                        ui.add_space(6.0);
-                        let p = &rctx.snapshot.profile;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Streak {}d ({:.2}x)",
-                                    p.streak_days,
-                                    streak_multiplier(p.streak_days)
-                                ))
-                                .size(11.5)
-                                .color(Color32::from_rgb(255, 162, 86)),
-                            );
-                            ui.label(
-                                RichText::new(format!("• {}", format_price(p.pokecoins)))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(Color32::from_rgb(255, 214, 74)),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "• Lifetime Dex {}/{}",
-                                    rctx.caught_species_count,
-                                    rctx.pokedex.lifetime_count()
-                                ))
-                                .size(11.5)
-                                .color(Color32::from_rgb(206, 216, 236)),
-                            );
-                        });
-
-                        // Legends-style Manual Evolution Buttons
-                        if !ready_evos.is_empty() {
-                            ui.add_space(8.0);
-                            for evo in ready_evos.iter().take(3) {
-                                let to_name = rctx
-                                    .pokedex
-                                    .get(evo.to_species_id)
-                                    .map(|s| s.name.as_str())
-                                    .unwrap_or("?");
-                                let btn_lbl = match &evo.consumed_item {
-                                    Some(k) => {
-                                        format!("Evolve -> {to_name} ({})", pretty_item_key(k))
-                                    }
-                                    None => format!("Evolve -> {to_name}"),
-                                };
-                                if draw_evolve_button(ui, &btn_lbl, 26.0) {
-                                    actions.push(GuiAction::StartEvolution(evo.clone()));
-                                }
-                            }
-                        }
-
-                        // Wild Encounter catching card
-                        if let Some(ref wild) = rctx.snapshot.wild_encounter {
-                            ui.add_space(8.0);
-                            let wild_content_w = (ui.available_width() - 16.0).max(160.0);
-                            egui::Frame::NONE
-                                .fill(Color32::from_rgba_unmultiplied(28, 36, 56, 220))
-                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(255, 204, 72)))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(egui::Margin::same(8))
-                                .show(ui, |ui| {
-                                    ui.set_min_width(wild_content_w);
-                                    let wname = rctx
-                                        .pokedex
-                                        .get(wild.species_id)
-                                        .map(|s| s.name.as_str())
-                                        .unwrap_or("Wild");
-                                    ui.horizontal(|ui| {
-                                        let wtex = textures.get_animated_or_static(
-                                            ctx,
-                                            rctx.paths,
-                                            rctx.sprites,
-                                            wild.species_id,
-                                            wild.is_shiny,
-                                            rctx.elapsed_ms,
-                                        );
-                                        let wsz = fit_sprite_size(&wtex, 44.0, 44.0);
-                                        ui.image(egui::load::SizedTexture::new(wtex.id(), wsz));
-                                        ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "Wild {}{wname} Lv.{}",
-                                                        if wild.is_shiny { "★SHINY " } else { "" },
-                                                        wild.level
-                                                    ))
-                                                    .size(12.5)
-                                                    .strong()
-                                                    .color(Color32::from_rgb(255, 220, 96)),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        if ui
-                                                            .add_enabled(
-                                                                rctx.catch_anim.is_none(),
-                                                                egui::Button::new("Run").small(),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            actions.push(GuiAction::DismissWild);
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                            let rem = wild_remaining_secs(wild, rctx.pokedex);
-                                            let expired = rem.is_some_and(|s| s <= 0);
-                                            if let Some(secs) = rem {
-                                                let (timer_txt, timer_col) = if secs <= 0 {
-                                                    (
-                                                        "0s — Fleeing...".to_string(),
-                                                        Color32::from_rgb(245, 126, 112),
-                                                    )
-                                                } else if secs < 60 {
-                                                    (
-                                                        format!("Flees in {}", format_countdown(secs)),
-                                                        Color32::from_rgb(255, 178, 86),
-                                                    )
-                                                } else {
-                                                    (
-                                                        format!("Flees in {}", format_countdown(secs)),
-                                                        Color32::from_rgb(154, 170, 198),
-                                                    )
-                                                };
-                                                ui.label(
-                                                    RichText::new(timer_txt)
-                                                        .size(10.5)
-                                                        .color(timer_col),
-                                                );
-                                            }
-                                            ui.add_space(3.0);
-                                            let throw_ok = !expired && rctx.catch_anim.is_none();
-                                            let owned_balls: Vec<_> = all_pokeball_items()
-                                                .filter_map(|item| {
-                                                    let qty = rctx.snapshot.item_qty(item.key);
-                                                    (qty > 0).then_some((item, qty))
-                                                })
-                                                .collect();
-                                            let already_caught = rctx
-                                                .snapshot
-                                                .pokedex
-                                                .get(&wild.species_id)
-                                                .is_some_and(|e| e.caught);
-                                            let catch_ctx = build_catch_context_now(
-                                                wild,
-                                                rctx.pokedex,
-                                                Some(partner),
-                                                already_caught,
-                                            );
-                                            if owned_balls.is_empty() {
-                                                ui.horizontal(|ui| {
-                                                    ui.label(
-                                                        RichText::new("Out of balls!")
-                                                            .size(11.0)
-                                                            .color(Color32::from_rgb(245, 126, 112)),
-                                                    );
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new("Open PokéMart")
-                                                                .small(),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        actions.push(GuiAction::OpenHub(
-                                                            HubTab::Mart,
-                                                        ));
-                                                    }
-                                                });
-                                            } else {
-                                                egui::ScrollArea::vertical()
-                                                    .id_salt("wild_ball_picker_scroll")
-                                                    .max_height(78.0)
-                                                    .show(ui, |ui| {
-                                                        ui.horizontal_wrapped(|ui| {
-                                                            ui.spacing_mut().item_spacing =
-                                                                Vec2::new(4.0, 4.0);
-                                                            for (item, qty) in &owned_balls {
-                                                                let bonus = catch_ctx
-                                                                    .as_ref()
-                                                                    .map(|c| {
-                                                                        effective_ball_catch_bonus(
-                                                                            item.key, c,
-                                                                        )
-                                                                    });
-                                                                let is_master =
-                                                                    item.key == "master_ball";
-                                                                let is_boosted = bonus
-                                                                    .as_ref()
-                                                                    .is_some_and(|b| {
-                                                                        b.bonus_active
-                                                                            && !b.guaranteed
-                                                                    });
-                                                                let btex = textures.get_ball(
-                                                                    ctx,
-                                                                    rctx.sprites,
-                                                                    item.key,
-                                                                );
-                                                                let bsz = fit_sprite_size(
-                                                                    &btex, 13.0, 13.0,
-                                                                );
-                                                                let star = if is_boosted {
-                                                                    "★"
-                                                                } else {
-                                                                    ""
-                                                                };
-                                                                let lbl = format!(
-                                                                    "{}{star} ({qty})",
-                                                                    ball_short_label(item.key)
-                                                                );
-                                                                let mut btn =
-                                                                    egui::Button::image_and_text(
-                                                                        egui::load::SizedTexture::new(
-                                                                            btex.id(),
-                                                                            bsz,
-                                                                        ),
-                                                                        RichText::new(lbl)
-                                                                            .size(11.0)
-                                                                            .color(if is_master {
-                                                                                Color32::from_rgb(
-                                                                                    255, 226, 122,
-                                                                                )
-                                                                            } else if is_boosted {
-                                                                                Color32::from_rgb(
-                                                                                    126, 240, 178,
-                                                                                )
-                                                                            } else {
-                                                                                Color32::from_rgb(
-                                                                                    234, 240, 252,
-                                                                                )
-                                                                            }),
-                                                                    )
-                                                                    .small();
-                                                                if is_master {
-                                                                    btn = btn
-                                                                        .fill(Color32::from_rgb(
-                                                                            72, 36, 114,
-                                                                        ))
-                                                                        .stroke(Stroke::new(
-                                                                            1.0_f32,
-                                                                            Color32::from_rgb(
-                                                                                246, 206, 84,
-                                                                            ),
-                                                                        ));
-                                                                } else if is_boosted {
-                                                                    btn = btn.stroke(Stroke::new(
-                                                                        1.0_f32,
-                                                                        Color32::from_rgb(
-                                                                            76, 188, 134,
-                                                                        ),
-                                                                    ));
-                                                                }
-                                                                let resp =
-                                                                    ui.add_enabled(throw_ok, btn);
-                                                                let tip = match bonus {
-                                                                    Some(b) => format!(
-                                                                        "{} — {}",
-                                                                        item.name, b.reason
-                                                                    ),
-                                                                    None => item.name.to_string(),
-                                                                };
-                                                                if resp.on_hover_text(tip).clicked()
-                                                                {
-                                                                    actions.push(
-                                                                        GuiAction::ThrowBall(
-                                                                            item.key.to_string(),
-                                                                        ),
-                                                                    );
-                                                                }
-                                                            }
-                                                        });
-                                                    });
-                                            }
-                                        });
-                                    });
-                                });
+                        let exact_h = (needed_content_h + HOVER_CARD_VERTICAL_CHROME)
+                            .ceil()
+                            .clamp(120.0, max_card_h);
+                        if hover_state
+                            .measured_height
+                            .is_none_or(|(k, h)| k != layout_key || (h - exact_h).abs() > 1.0)
+                        {
+                            hover_state.measured_height = Some((layout_key, exact_h));
+                            root_ctx.request_repaint();
                         }
                     });
                 });
@@ -1995,6 +1577,498 @@ pub fn render_hover_card(
     );
 
     (card_hovered, actions)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_hover_card_contents(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    rctx: &PetRenderCtx<'_>,
+    textures: &mut TextureBank,
+    partner: &CaughtPokemon,
+    sp: Option<&Species>,
+    sp_name: &str,
+    actions: &mut Vec<GuiAction>,
+) -> f32 {
+    let mut extra_scroll_h = 0.0_f32;
+    let ready_evos = rctx.ready_evos;
+
+    let content_resp = ui.vertical(|ui| {
+        // Explicit compact rhythm so card density stays crisp across egui upgrades.
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.spacing_mut().interact_size.y = 16.0;
+
+        // Header row: Name + Shiny + Level + Hub button
+        ui.horizontal(|ui| {
+            let name_txt = format!(
+                "{}{}",
+                partner.display_name(sp_name),
+                if partner.is_shiny { " ★" } else { "" }
+            );
+            ui.label(
+                RichText::new(name_txt)
+                    .size(15.5)
+                    .strong()
+                    .color(Color32::from_rgb(245, 248, 255)),
+            );
+            ui.label(
+                RichText::new(format!("Lv.{}", partner.level))
+                    .size(13.5)
+                    .strong()
+                    .color(Color32::from_rgb(255, 214, 74)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Hub").clicked() {
+                    actions.push(GuiAction::OpenHub(HubTab::Box));
+                }
+            });
+        });
+
+        // Official Gen IX Type badges + vector Mood dot + Connected App tag
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if let Some(species) = sp {
+                for ty in &species.types {
+                    draw_type_badge(ctx, ui, textures, *ty, 16.0);
+                }
+            }
+            ui.add_space(2.0);
+            let mood_col = match rctx.mood {
+                CompanionMood::Idle => Color32::from_rgb(104, 224, 146),
+                CompanionMood::Thinking => Color32::from_rgb(72, 224, 242),
+                CompanionMood::Celebrating => Color32::from_rgb(255, 214, 74),
+                CompanionMood::Napping => Color32::from_rgb(142, 154, 178),
+            };
+            draw_status_dot(ui, mood_col, true);
+            ui.label(RichText::new(rctx.mood.label()).size(11.5).color(mood_col));
+            let mood_provider = rctx
+                .active_task
+                .filter(|t| {
+                    t.phase.is_running()
+                        && !t.is_pinned
+                        && !matches!(t.provider.as_str(), "pinned" | "cli")
+                })
+                .map(|t| t.provider.as_str())
+                .or(rctx.active_app);
+            if let Some(app_id) = mood_provider {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("({})", app_display_name(app_id)))
+                            .size(10.5)
+                            .color(Color32::from_rgb(154, 168, 194)),
+                    )
+                    .truncate(),
+                );
+            }
+        });
+
+        // Active ticket/task pill when task context is available
+        if let Some(task) = rctx.active_task {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let tag_col = match task.phase {
+                    TaskPhase::HitSnag => Color32::from_rgb(255, 140, 98),
+                    TaskPhase::Waiting => Color32::from_rgb(255, 206, 98),
+                    TaskPhase::Finished | TaskPhase::Committed => {
+                        Color32::from_rgb(104, 224, 146)
+                    }
+                    _ => Color32::from_rgb(86, 224, 242),
+                };
+                let prefix = if task.is_pinned {
+                    "[Pinned]"
+                } else {
+                    task.phase.short_label()
+                };
+                ui.label(
+                    RichText::new(format!("• {prefix}:"))
+                        .size(10.5)
+                        .strong()
+                        .color(tag_col),
+                );
+                if task.other_running_count > 0 {
+                    let badge_txt = format!("+{} active", task.other_running_count);
+                    let badge_w = ui.ctx().fonts_mut(|f| {
+                        f.layout_no_wrap(
+                            badge_txt.clone(),
+                            FontId::proportional(9.5),
+                            Color32::WHITE,
+                        )
+                        .size()
+                        .x
+                    }) + 16.0;
+                    let label_w = (ui.available_width() - badge_w).max(40.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(label_w, 16.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&task.label)
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(220, 232, 250)),
+                                )
+                                .truncate(),
+                            );
+                        },
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(40, 88, 112, 210))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(5, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(badge_txt)
+                                        .size(9.5)
+                                        .strong()
+                                        .color(Color32::from_rgb(138, 236, 250)),
+                                );
+                            });
+                    });
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&task.label)
+                                .size(10.5)
+                                .color(Color32::from_rgb(220, 232, 250)),
+                        )
+                        .truncate(),
+                    );
+                }
+            });
+        }
+
+        // Friendship hearts (bright pink filled ♥ + muted slate empty ♥ — zero missing glyphs)
+        ui.add_space(4.0);
+        let filled_hearts = ((partner.friendship as usize) / 51).min(5);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for i in 0..5 {
+                let col = if i < filled_hearts {
+                    Color32::from_rgb(255, 114, 156)
+                } else {
+                    Color32::from_rgb(66, 76, 102)
+                };
+                ui.label(RichText::new("♥").size(12.5).color(col));
+            }
+            if partner.everstone {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("[Everstone]")
+                        .size(10.5)
+                        .color(Color32::from_rgb(156, 166, 188)),
+                );
+            }
+        });
+
+        // EXP progress bar
+        ui.add_space(4.0);
+        let (into, span) = exp_progress_in_level(partner);
+        let ratio = (into as f32 / span.max(1) as f32).clamp(0.0, 1.0);
+        let (bar_rect, _) = ui.allocate_exact_size(
+            Vec2::new(ui.available_width(), 9.0),
+            egui::Sense::hover(),
+        );
+        ui.painter().rect_filled(
+            bar_rect,
+            CornerRadius::same(4),
+            Color32::from_rgb(34, 42, 62),
+        );
+        if ratio > 0.01 {
+            let fill_rect = Rect::from_min_size(
+                bar_rect.min,
+                Vec2::new(bar_rect.width() * ratio, bar_rect.height()),
+            );
+            ui.painter().rect_filled(
+                fill_rect,
+                CornerRadius::same(4),
+                Color32::from_rgb(56, 212, 238),
+            );
+        }
+
+        ui.add_space(2.0);
+        let next_hint = sp
+            .and_then(|s| s.evolutions.first())
+            .map(|r| {
+                let tgt = rctx
+                    .pokedex
+                    .get(r.to)
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("?");
+                format!("Next: {}", r.describe(tgt))
+            })
+            .unwrap_or_else(|| "Final Stage".to_string());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("{into}/{span} XP"))
+                    .size(11.0)
+                    .color(Color32::from_rgb(164, 178, 204)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(next_hint)
+                        .size(10.5)
+                        .color(Color32::from_rgb(140, 154, 180)),
+                );
+            });
+        });
+
+        // Streak + Coins + Dex strip (symmetric bullet spacing)
+        ui.add_space(5.0);
+        let p = &rctx.snapshot.profile;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            ui.label(
+                RichText::new(format!(
+                    "Streak {}d ({:.2}x)",
+                    p.streak_days,
+                    streak_multiplier(p.streak_days)
+                ))
+                .size(11.5)
+                .color(Color32::from_rgb(255, 162, 86)),
+            );
+            ui.label(
+                RichText::new("•")
+                    .size(11.5)
+                    .color(Color32::from_rgb(122, 136, 162)),
+            );
+            ui.label(
+                RichText::new(format_price(p.pokecoins))
+                    .size(11.5)
+                    .strong()
+                    .color(Color32::from_rgb(255, 214, 74)),
+            );
+            ui.label(
+                RichText::new("•")
+                    .size(11.5)
+                    .color(Color32::from_rgb(122, 136, 162)),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "Lifetime Dex {}/{}",
+                    rctx.caught_species_count,
+                    rctx.pokedex.lifetime_count()
+                ))
+                .size(11.5)
+                .color(Color32::from_rgb(206, 216, 236)),
+            );
+        });
+
+        // Legends-style Manual Evolution Buttons
+        if !ready_evos.is_empty() {
+            ui.add_space(7.0);
+            for evo in ready_evos.iter().take(3) {
+                let to_name = rctx
+                    .pokedex
+                    .get(evo.to_species_id)
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("?");
+                let btn_lbl = match &evo.consumed_item {
+                    Some(k) => {
+                        format!("Evolve -> {to_name} ({})", pretty_item_key(k))
+                    }
+                    None => format!("Evolve -> {to_name}"),
+                };
+                if draw_evolve_button(ui, &btn_lbl, 26.0) {
+                    actions.push(GuiAction::StartEvolution(evo.clone()));
+                }
+            }
+        }
+
+        // Wild Encounter catching card: sprite + name/Run/timer on top, full-width Poké Ball picker below
+        if let Some(ref wild) = rctx.snapshot.wild_encounter {
+            ui.add_space(7.0);
+            // Subtract inner_margin(8)*2 + stroke(1)*2 so the framed card fits strictly inside inner width.
+            let wild_content_w = (ui.available_width() - 18.0).max(160.0);
+            egui::Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(28, 36, 56, 220))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(255, 204, 72)))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_min_width(wild_content_w);
+                    ui.set_max_width(wild_content_w);
+                    let wname = rctx
+                        .pokedex
+                        .get(wild.species_id)
+                        .map(|s| s.name.as_str())
+                        .unwrap_or("Wild");
+                    let rem = wild_remaining_secs(wild, rctx.pokedex);
+                    let expired = rem.is_some_and(|s| s <= 0);
+
+                    // Top row: wild sprite + title/Run + flee countdown
+                    ui.horizontal(|ui| {
+                        let wtex = textures.get_animated_or_static(
+                            ctx,
+                            rctx.paths,
+                            rctx.sprites,
+                            wild.species_id,
+                            wild.is_shiny,
+                            rctx.elapsed_ms,
+                        );
+                        let wsz = fit_sprite_size(&wtex, 42.0, 42.0);
+                        ui.image(egui::load::SizedTexture::new(wtex.id(), wsz));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.horizontal(|ui| {
+                                let run_reserve = 42.0;
+                                let title_w = (ui.available_width() - run_reserve).max(80.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(title_w, 18.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!(
+                                                    "Wild {}{wname} Lv.{}",
+                                                    if wild.is_shiny { "★SHINY " } else { "" },
+                                                    wild.level
+                                                ))
+                                                .size(12.5)
+                                                .strong()
+                                                .color(Color32::from_rgb(255, 220, 96)),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                rctx.catch_anim.is_none(),
+                                                egui::Button::new("Run").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(GuiAction::DismissWild);
+                                        }
+                                    },
+                                );
+                            });
+                            if let Some(secs) = rem {
+                                let (timer_txt, timer_col) = if secs <= 0 {
+                                    (
+                                        "0s — Fleeing...".to_string(),
+                                        Color32::from_rgb(245, 126, 112),
+                                    )
+                                } else if secs < 60 {
+                                    (
+                                        format!("Flees in {}", format_countdown(secs)),
+                                        Color32::from_rgb(255, 178, 86),
+                                    )
+                                } else {
+                                    (
+                                        format!("Flees in {}", format_countdown(secs)),
+                                        Color32::from_rgb(154, 170, 198),
+                                    )
+                                };
+                                ui.label(RichText::new(timer_txt).size(10.5).color(timer_col));
+                            }
+                        });
+                    });
+
+                    // Full-width Poké Ball buttons underneath
+                    ui.add_space(5.0);
+                    let throw_ok = !expired && rctx.catch_anim.is_none();
+                    let owned_balls: Vec<_> = all_pokeball_items()
+                        .filter_map(|item| {
+                            let qty = rctx.snapshot.item_qty(item.key);
+                            (qty > 0).then_some((item, qty))
+                        })
+                        .collect();
+                    let already_caught = rctx
+                        .snapshot
+                        .pokedex
+                        .get(&wild.species_id)
+                        .is_some_and(|e| e.caught);
+                    let catch_ctx = build_catch_context_now(
+                        wild,
+                        rctx.pokedex,
+                        Some(partner),
+                        already_caught,
+                    );
+                    if owned_balls.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Out of balls!")
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(245, 126, 112)),
+                            );
+                            if ui.add(egui::Button::new("Open PokéMart").small()).clicked() {
+                                actions.push(GuiAction::OpenHub(HubTab::Mart));
+                            }
+                        });
+                    } else {
+                        let scroll_out = egui::ScrollArea::vertical()
+                            .id_salt("wild_ball_picker_scroll")
+                            .max_height(WILD_BALL_SCROLL_MAX_H)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                    for (item, qty) in &owned_balls {
+                                        let bonus = catch_ctx
+                                            .as_ref()
+                                            .map(|c| effective_ball_catch_bonus(item.key, c));
+                                        let is_master = item.key == "master_ball";
+                                        let is_boosted = bonus
+                                            .as_ref()
+                                            .is_some_and(|b| b.bonus_active && !b.guaranteed);
+                                        let btex = textures.get_ball(ctx, rctx.sprites, item.key);
+                                        let bsz = fit_sprite_size(&btex, 13.0, 13.0);
+                                        let star = if is_boosted { "★" } else { "" };
+                                        let lbl =
+                                            format!("{}{star} ({qty})", ball_short_label(item.key));
+                                        let mut btn = egui::Button::image_and_text(
+                                            egui::load::SizedTexture::new(btex.id(), bsz),
+                                            RichText::new(lbl).size(11.0).color(if is_master {
+                                                Color32::from_rgb(255, 226, 122)
+                                            } else if is_boosted {
+                                                Color32::from_rgb(126, 240, 178)
+                                            } else {
+                                                Color32::from_rgb(234, 240, 252)
+                                            }),
+                                        )
+                                        .small();
+                                        if is_master {
+                                            btn = btn
+                                                .fill(Color32::from_rgb(72, 36, 114))
+                                                .stroke(Stroke::new(
+                                                    1.0_f32,
+                                                    Color32::from_rgb(246, 206, 84),
+                                                ));
+                                        } else if is_boosted {
+                                            btn = btn.stroke(Stroke::new(
+                                                1.0_f32,
+                                                Color32::from_rgb(76, 188, 134),
+                                            ));
+                                        }
+                                        let resp = ui.add_enabled(throw_ok, btn);
+                                        let tip = match bonus {
+                                            Some(b) => format!("{} — {}", item.name, b.reason),
+                                            None => item.name.to_string(),
+                                        };
+                                        if resp.on_hover_text(tip).clicked() {
+                                            actions.push(GuiAction::ThrowBall(
+                                                item.key.to_string(),
+                                            ));
+                                        }
+                                    }
+                                });
+                            });
+                        let desired_scroll_h = scroll_out.content_size.y.min(WILD_BALL_SCROLL_MAX_H);
+                        extra_scroll_h +=
+                            (desired_scroll_h - scroll_out.inner_rect.height()).max(0.0);
+                    }
+                });
+        }
+    });
+
+    content_resp.response.rect.height() + extra_scroll_h
 }
 
 /// Paints a crisp Legends-style vector upward arrow (egui's default font lacks U+2191).
@@ -2293,5 +2367,267 @@ mod tests {
             assert!(rect.right() <= w_full.right() - 1.5);
             assert!(rect.bottom() <= w_full.bottom() - 1.5);
         }
+    }
+
+    #[test]
+    fn hover_card_dynamic_height_fits_all_states_without_clipping() {
+        use crate::db::models::{TrainerProfile, WildEncounter};
+        use std::collections::BTreeMap;
+
+        let pokedex = Pokedex::load(&[1, 2, 3, 4, 5, 6, 7, 8, 9]).expect("load pokedex");
+        let sprites = SpriteBank::load(&[1, 2, 3, 4, 5, 6, 7, 8, 9]).expect("load sprites");
+        let config = AppConfig::default();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths {
+            config_dir: tmp.path().join("cfg"),
+            config_file: tmp.path().join("cfg/config.toml"),
+            data_dir: tmp.path().join("data"),
+            db_file: tmp.path().join("data/save.db"),
+            packs_dir: tmp.path().join("data/packs"),
+            runtime_dir: tmp.path().join("data/runtime"),
+        };
+
+        let partner = CaughtPokemon {
+            id: 1,
+            species_id: 6, // Charizard (dual-type Fire/Flying)
+            nickname: Some("Kagy".to_string()),
+            level: 47,
+            exp: 2011,
+            is_shiny: false,
+            friendship: 255,
+            everstone: false,
+            caught_at: "2026-12-29T00:00:00Z".to_string(),
+            caught_via: "starter".to_string(),
+        };
+        let sp = pokedex.get(partner.species_id);
+        let sp_name = sp.map(|s| s.name.as_str()).unwrap_or("Charizard");
+
+        let sample_task = ActiveTaskDisplay {
+            ticket: Some("POKE-42".to_string()),
+            label: "pull the latest codes and reinstall and restart the current version".to_string(),
+            phase: TaskPhase::Doing,
+            provider: "agy".to_string(),
+            is_pinned: false,
+            other_running_count: 2,
+        };
+        let sample_evos = [
+            PendingEvolution {
+                pokemon_id: 1,
+                from_species_id: 133,
+                to_species_id: 134,
+                consumed_item: Some("water_stone".to_string()),
+            },
+            PendingEvolution {
+                pokemon_id: 1,
+                from_species_id: 133,
+                to_species_id: 135,
+                consumed_item: Some("thunder_stone".to_string()),
+            },
+            PendingEvolution {
+                pokemon_id: 1,
+                from_species_id: 133,
+                to_species_id: 136,
+                consumed_item: Some("fire_stone".to_string()),
+            },
+        ];
+
+        let all_balls: Vec<&'static str> = all_pokeball_items().map(|b| b.key).collect();
+
+        let cases: &[(&str, bool, usize, bool, usize)] = &[
+            ("base_only", false, 0, false, 0),
+            ("base_with_task", true, 0, false, 0),
+            ("wild_0_balls", true, 0, true, 0),
+            ("wild_3_balls", true, 0, true, 3),
+            ("wild_8_balls", true, 0, true, 8),
+            ("wild_16_balls_scroll", true, 0, true, 16),
+            ("full_task_3evos_wild_10balls", true, 3, true, 10),
+        ];
+
+        let egui_ctx = egui::Context::default();
+        let mut textures = TextureBank::default();
+
+        for &(name, with_task, evo_count, with_wild, ball_count) in cases {
+            let mut inventory = BTreeMap::new();
+            for &key in all_balls.iter().take(ball_count) {
+                inventory.insert(key.to_string(), 9);
+            }
+            let wild = with_wild.then(|| WildEncounter {
+                encounter_id: 7,
+                species_id: 749, // Mudbray
+                level: 45,
+                is_shiny: false,
+                spawned_at: chrono::Utc::now().to_rfc3339(),
+                source_reason: "test".to_string(),
+            });
+            let snapshot = TrainerSnapshot {
+                profile: TrainerProfile {
+                    name: "locbq".to_string(),
+                    revision: 1,
+                    active_pokemon_id: Some(1),
+                    pokecoins: 125_000,
+                    streak_days: 120,
+                    best_streak: 120,
+                    last_active_date: None,
+                    total_tasks: 50,
+                    total_commits: 20,
+                    total_exp_earned: 50_000,
+                    milestone_counter: 0,
+                },
+                active_partner: Some(partner.clone()),
+                box_pokemon: vec![partner.clone()],
+                pokedex: BTreeMap::new(),
+                inventory,
+                wild_encounter: wild,
+                recent_activity: Vec::new(),
+            };
+            let evos = &sample_evos[..evo_count];
+            let rctx = PetRenderCtx {
+                snapshot: &snapshot,
+                pokedex: &pokedex,
+                sprites: &sprites,
+                config: &config,
+                paths: &paths,
+                ready_evos: evos,
+                caught_species_count: 1025,
+                mood: CompanionMood::Thinking,
+                active_app: Some("agy"),
+                active_task: with_task.then_some(&sample_task),
+                toast: None,
+                hearts: &[],
+                catch_anim: None,
+                elapsed_ms: 0,
+                pet_visible: true,
+            };
+            let key = HoverCardLayoutKey {
+                has_task: with_task,
+                has_everstone: false,
+                ready_evos_count: evo_count,
+                has_wild: with_wild,
+                wild_has_timer: with_wild,
+                owned_ball_types: ball_count,
+            };
+
+            let measure_at = |vp_h: f32, textures: &mut TextureBank| -> (f32, f32, f32, f32) {
+                let mut needed_h = 0.0_f32;
+                let mut inner_h = 0.0_f32;
+                let mut used_w = 0.0_f32;
+                let mut inner_w = 0.0_f32;
+                let mut actions = Vec::new();
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(HOVER_CARD_WIDTH, vp_h),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = egui_ctx.run_ui(input, |ui| {
+                    let c = ui.ctx().clone();
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            let card_rect = ui.max_rect().shrink(HOVER_CARD_OUTER_MARGIN);
+                            let inner = card_rect.shrink(HOVER_CARD_INNER_PADDING);
+                            inner_h = inner.height();
+                            inner_w = inner.width();
+                            let scope =
+                                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                                    needed_h = render_hover_card_contents(
+                                        &c,
+                                        ui,
+                                        &rctx,
+                                        textures,
+                                        &partner,
+                                        sp,
+                                        sp_name,
+                                        &mut actions,
+                                    );
+                                });
+                            used_w = scope.response.rect.width();
+                        });
+                });
+                out.textures_delta.clear();
+                (needed_h, inner_h, used_w, inner_w)
+            };
+
+            // Frame 1 at estimated height -> compute exact settled height
+            let est_h = estimate_hover_card_height(key);
+            let (needed_f1, _, _, _) = measure_at(est_h, &mut textures);
+            let exact_h = (needed_f1 + HOVER_CARD_VERTICAL_CHROME)
+                .ceil()
+                .clamp(120.0, HOVER_CARD_MAX_HEIGHT);
+
+            // Frame 2 at settled exact_h -> content must fit completely inside inner (zero clipping)
+            let (needed_f2, inner_h_f2, used_w_f2, inner_w_f2) = measure_at(exact_h, &mut textures);
+            assert!(
+                needed_f2 <= inner_h_f2 + 0.5,
+                "[{name}] content ({needed_f2:.1}px) overflowed settled inner height ({inner_h_f2:.1}px, card_h={exact_h:.1}px, est_h={est_h:.1}px)"
+            );
+            assert!(
+                used_w_f2 <= inner_w_f2 + 0.5,
+                "[{name}] content width ({used_w_f2:.1}px) overflowed inner width ({inner_w_f2:.1}px)"
+            );
+            assert!(
+                exact_h < HOVER_CARD_MAX_HEIGHT,
+                "[{name}] settled card_h ({exact_h:.1}px) should stay below HOVER_CARD_MAX_HEIGHT ({HOVER_CARD_MAX_HEIGHT})"
+            );
+            assert!(
+                (est_h - exact_h).abs() <= 12.0,
+                "[{name}] estimate ({est_h:.1}px) drifted too far from settled exact height ({exact_h:.1}px)"
+            );
+        }
+
+        // HoverCardState preserves measured height across hide/show cycles and clears fully on reset.
+        let mut state = HoverCardState::default();
+        let sample_key = HoverCardLayoutKey {
+            has_task: true,
+            has_everstone: false,
+            ready_evos_count: 0,
+            has_wild: true,
+            wild_has_timer: true,
+            owned_ball_types: 3,
+        };
+        state.last_applied_rect = Some((Pos2::new(100.0, 100.0), Vec2::new(HOVER_CARD_WIDTH, 262.0)));
+        state.measured_height = Some((sample_key, 262.0));
+        state.reset_applied_rect();
+        assert!(state.last_applied_rect.is_none());
+        assert_eq!(state.measured_height, Some((sample_key, 262.0)));
+        state.clear();
+        assert!(state.measured_height.is_none());
+    }
+
+    #[test]
+    fn popup_anchor_clears_full_flapping_sprite_wings_for_hover_card_and_speech_bubble() {
+        let draw_sz = Vec2::new(156.0, 148.0);
+        let win_sz = pet_window_size_for_sprite(draw_sz);
+        let pet_outer = Rect::from_min_size(Pos2::new(500.0, 420.0), win_sz);
+        let full_sprite_top = pet_outer.bottom() - 26.0 - draw_sz.y;
+
+        // Using full sprite height (draw_sz.y) rather than median resting height clears raised wings.
+        let anchor = pet_visual_anchor_rect(pet_outer, draw_sz.y, false, true);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 900.0));
+
+        let card_sz = Vec2::new(HOVER_CARD_WIDTH, 280.0);
+        let card_pos = position_hover_card(anchor, card_sz, screen);
+        let card_bottom = card_pos.y + card_sz.y;
+        assert!(
+            card_bottom <= full_sprite_top - 8.0 + 1e-3,
+            "hover card bottom ({card_bottom}) must clear full sprite top ({full_sprite_top}) by >=8px"
+        );
+        // Hover card bottom still sits within the pet window's transparent headroom so moving the
+        // cursor up from the pet to the card stays seamlessly inside the hover zone.
+        assert!(
+            card_bottom >= pet_outer.top(),
+            "hover card bottom ({card_bottom}) should stay bridged to pet window top ({})",
+            pet_outer.top()
+        );
+
+        let bubble_sz = Vec2::new(220.0, 62.0);
+        let (bubble_pos, tail_bottom) = position_speech_bubble(anchor, bubble_sz, screen);
+        assert!(tail_bottom);
+        let bubble_bottom = bubble_pos.y + bubble_sz.y;
+        assert!(
+            bubble_bottom <= full_sprite_top - 4.0 + 1e-3,
+            "speech bubble bottom ({bubble_bottom}) must clear full sprite top ({full_sprite_top})"
+        );
     }
 }

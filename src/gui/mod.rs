@@ -23,9 +23,9 @@ use crate::gui::macos_overlay::{
     OverlaySync, OverlayVisibilitySig, screen_bounds_for_point, should_sync_overlay,
 };
 use crate::gui::pet_viewport::{
-    ContextMenuState, ContextSubmenu, GuiCatchAnim, PetRenderCtx, SPEECH_BUBBLE_LIFETIME_SECS,
-    initial_pet_window_size, pet_visual_anchor_rect, render_context_menu_viewport,
-    render_floating_pet, render_hover_card, render_speech_bubble,
+    ContextMenuState, ContextSubmenu, GuiCatchAnim, HoverCardState, PetRenderCtx,
+    SPEECH_BUBBLE_LIFETIME_SECS, initial_pet_window_size, pet_visual_anchor_rect,
+    render_context_menu_viewport, render_floating_pet, render_hover_card, render_speech_bubble,
 };
 use crate::gui::textures::{PetSizePreset, TextureBank, WakeupCallback, build_pokeball_rgba};
 use crate::gui::tray::{AppTray, TrayAction};
@@ -491,7 +491,7 @@ struct PokeGuiApp {
     roam_last_tick: Instant,
 
     hover_active_until: Option<Instant>,
-    hover_last_rect: Option<(Pos2, Vec2)>,
+    hover_card: HoverCardState,
     speech_last_rect: Option<(Pos2, Vec2)>,
     context_menu: ContextMenuState,
     toast: Option<(String, Instant, SpeechTone)>,
@@ -635,7 +635,7 @@ impl PokeGuiApp {
             roam_dir: 1.0,
             roam_last_tick: now,
             hover_active_until: None,
-            hover_last_rect: None,
+            hover_card: HoverCardState::default(),
             speech_last_rect: None,
             context_menu: ContextMenuState::default(),
             toast: None,
@@ -855,7 +855,7 @@ impl PokeGuiApp {
         self.pet_visible = visible;
         if !visible {
             self.hover_active_until = None;
-            self.hover_last_rect = None;
+            self.hover_card.reset_applied_rect();
             self.speech_last_rect = None;
             self.context_menu.open = false;
         }
@@ -1689,7 +1689,7 @@ impl PokeGuiApp {
                         self.ceremony = None;
                         self.catch_anim = None;
                         self.hover_active_until = None;
-                        self.hover_last_rect = None;
+                        self.hover_card.clear();
                         self.speech_last_rect = None;
                         self.context_menu.open = false;
                         self.hub.trainer_name_buf = self.config.trainer_name.clone();
@@ -2028,7 +2028,7 @@ impl eframe::App for PokeGuiApp {
         let has_evolve_pill = !self.cached_ready_evos.is_empty();
         let popup_anchor_rect = pet_visual_anchor_rect(
             self.pet_outer_rect,
-            pet_frame.resting_anchor_height,
+            pet_frame.popup_anchor_height,
             has_evolve_pill,
             self.snapshot.wild_encounter.is_some(),
         );
@@ -2052,14 +2052,14 @@ impl eframe::App for PokeGuiApp {
                 &rctx,
                 &mut self.textures,
                 popup_anchor_rect,
-                &mut self.hover_last_rect,
+                &mut self.hover_card,
             );
             if card_hovered {
                 self.hover_active_until = Some(Instant::now() + Duration::from_millis(340));
             }
             pending_actions.extend(card_actions);
         } else {
-            self.hover_last_rect = None;
+            self.hover_card.reset_applied_rect();
         }
 
         // 2a. Render Floating Comic Speech Bubble Viewport (hidden while Hover Card, Context Menu, Ceremony, or Dragging)
