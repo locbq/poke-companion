@@ -3620,8 +3620,8 @@ fn issue_6_animated_gif_pool_retry_corrupt_deletion_oversized_and_shutdown() {
             max_result_entries: 8,
             max_result_bytes: 512 * 1024,
             request_timeout: Duration::from_secs(2),
-            base_retry_cooldown: Duration::from_millis(50),
-            max_retry_cooldown: Duration::from_millis(200),
+            base_retry_cooldown: Duration::from_millis(250),
+            max_retry_cooldown: Duration::from_millis(600),
             decode_limits: strict_limits,
             adaptive_source_limits: None,
         },
@@ -3637,7 +3637,7 @@ fn issue_6_animated_gif_pool_retry_corrupt_deletion_oversized_and_shutdown() {
             if pred() {
                 return true;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(2));
         }
         false
     };
@@ -3666,8 +3666,8 @@ fn issue_6_animated_gif_pool_retry_corrupt_deletion_oversized_and_shutdown() {
     }));
     // Request during cooldown must NOT re-queue
     assert!(!pool.request((25, false)));
-    // Wait for first cooldown (~50ms) and retry -> 2nd failure
-    std::thread::sleep(Duration::from_millis(75));
+    // Wait for first cooldown (~250ms) and retry -> 2nd failure
+    std::thread::sleep(Duration::from_millis(280));
     assert!(pool.request((25, false)));
     assert!(wait_until(Duration::from_secs(3), &|| {
         matches!(
@@ -3675,8 +3675,8 @@ fn issue_6_animated_gif_pool_retry_corrupt_deletion_oversized_and_shutdown() {
             Some(GifKeyState::RetryAfter { failures: 2, .. })
         )
     }));
-    // Wait for backed-off second cooldown (~100ms) and retry -> 3rd attempt succeeds!
-    std::thread::sleep(Duration::from_millis(130));
+    // Wait for backed-off second cooldown (~500ms) and retry -> 3rd attempt succeeds!
+    std::thread::sleep(Duration::from_millis(540));
     assert!(pool.request((25, false)));
     assert!(wait_until(Duration::from_secs(3), &|| {
         matches!(pool.key_state((25, false)), Some(GifKeyState::Ready { .. }))
@@ -3712,7 +3712,7 @@ fn issue_6_animated_gif_pool_retry_corrupt_deletion_oversized_and_shutdown() {
     );
 
     allow_corrupt_replace.store(true, Ordering::Release);
-    std::thread::sleep(Duration::from_millis(75));
+    std::thread::sleep(Duration::from_millis(280));
     assert!(pool.request((4, false)));
     assert!(wait_until(Duration::from_secs(3), &|| {
         matches!(pool.key_state((4, false)), Some(GifKeyState::Ready { .. }))

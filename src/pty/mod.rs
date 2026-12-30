@@ -303,6 +303,70 @@ fn is_normal_pty_eof_error(err: &std::io::Error) -> bool {
     false
 }
 
+/// Intercepts the single initial `\x1b[6n` (DSR cursor position query) emitted by Windows ConPTY
+/// when `portable-pty 0.9+` opens a console with `PSEUDOCONSOLE_INHERIT_CURSOR`.
+///
+/// Without an immediate `\x1b[1;1R` CPR reply, ConPTY stalls startup waiting for the host
+/// terminal; stripping that initial query also prevents passthrough terminals from sending a
+/// duplicate reply to the child process's stdin.
+#[cfg(any(target_os = "windows", test))]
+struct ConptyDsrFilter {
+    done: bool,
+    seen_bytes: usize,
+    pending: Vec<u8>,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl ConptyDsrFilter {
+    const DSR_QUERY: &'static [u8] = b"\x1b[6n";
+    const MAX_SCAN_BYTES: usize = 4096;
+
+    fn new() -> Self {
+        Self {
+            done: false,
+            seen_bytes: 0,
+            pending: Vec::new(),
+        }
+    }
+
+    fn filter(&mut self, incoming: &[u8]) -> (Vec<u8>, bool) {
+        if self.done {
+            return (incoming.to_vec(), false);
+        }
+
+        self.seen_bytes = self.seen_bytes.saturating_add(incoming.len());
+        self.pending.extend_from_slice(incoming);
+
+        if let Some(pos) = self
+            .pending
+            .windows(Self::DSR_QUERY.len())
+            .position(|w| w == Self::DSR_QUERY)
+        {
+            self.pending.drain(pos..pos + Self::DSR_QUERY.len());
+            self.done = true;
+            return (std::mem::take(&mut self.pending), true);
+        }
+
+        if self.seen_bytes >= Self::MAX_SCAN_BYTES {
+            self.done = true;
+            return (std::mem::take(&mut self.pending), false);
+        }
+
+        let keep = (1..Self::DSR_QUERY.len())
+            .rev()
+            .find(|&k| self.pending.ends_with(&Self::DSR_QUERY[..k]))
+            .unwrap_or(0);
+        let emit_len = self.pending.len() - keep;
+        let out = self.pending.drain(..emit_len).collect();
+        (out, false)
+    }
+
+    fn finish(&mut self) -> Vec<u8> {
+        self.done = true;
+        std::mem::take(&mut self.pending)
+    }
+}
+
 /// RAII guard ensuring a newly spawned PTY child is killed and reaped if setup
 /// fails before ownership transfers to the waiter thread.
 struct KillOnDrop {
@@ -578,6 +642,8 @@ impl EmbeddedPty {
 
         // Build the RAII handle before spawning the reader thread so a reader spawn failure
         // triggers `PtyHandle::drop` -> `cancel()` (killing the child and unblocking the waiter).
+        #[cfg(target_os = "windows")]
+        let writer_for_reader = writer_arc.clone();
         let handle = PtyHandle {
             channel,
             master: master_arc,
@@ -597,12 +663,31 @@ impl EmbeddedPty {
                 let mut buf = [0u8; PTY_CHUNK_BYTES];
                 let mut reader_err: Option<String> = None;
                 let mut consumer_closed = false;
+                #[cfg(target_os = "windows")]
+                let mut dsr_filter = ConptyDsrFilter::new();
 
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            if !tx.send_output(buf[..n].to_vec()) {
+                            #[cfg(target_os = "windows")]
+                            let chunk = {
+                                let (filtered, reply_cpr) = dsr_filter.filter(&buf[..n]);
+                                if reply_cpr
+                                    && let Ok(mut guard) = writer_for_reader.lock()
+                                    && let Some(ref mut w) = *guard
+                                {
+                                    let _ = w.write_all(b"\x1b[1;1R");
+                                    let _ = w.flush();
+                                }
+                                if filtered.is_empty() {
+                                    continue;
+                                }
+                                filtered
+                            };
+                            #[cfg(not(target_os = "windows"))]
+                            let chunk = buf[..n].to_vec();
+                            if !tx.send_output(chunk) {
                                 consumer_closed = true;
                                 break;
                             }
@@ -613,6 +698,14 @@ impl EmbeddedPty {
                             reader_err = Some(format!("PTY read error: {err}"));
                             break;
                         }
+                    }
+                }
+
+                #[cfg(target_os = "windows")]
+                if !consumer_closed && reader_err.is_none() {
+                    let trailing = dsr_filter.finish();
+                    if !trailing.is_empty() && !tx.send_output(trailing) {
+                        consumer_closed = true;
                     }
                 }
 
@@ -1228,5 +1321,26 @@ mod tests {
 
         // Unbracketed paste leaves bytes untouched
         assert_eq!(encode_paste(breakout, false), breakout.as_bytes());
+    }
+
+    #[test]
+    fn conpty_dsr_filter_replies_once_handles_splits_and_flushes_eof() {
+        // Standalone initial DSR query is stripped and triggers CPR reply.
+        let mut f = ConptyDsrFilter::new();
+        assert_eq!(f.filter(b"\x1b[6n"), (Vec::new(), true));
+        // Subsequent child DSR queries pass through untouched with no extra reply.
+        assert_eq!(f.filter(b"hi\x1b[6n!"), (b"hi\x1b[6n!".to_vec(), false));
+        assert!(f.finish().is_empty());
+
+        // Prefixed + split across chunk boundary.
+        let mut f2 = ConptyDsrFilter::new();
+        assert_eq!(f2.filter(b"\x1b[?9001h\x1b["), (b"\x1b[?9001h".to_vec(), false));
+        assert_eq!(f2.filter(b"6nHello"), (b"Hello".to_vec(), true));
+        assert!(f2.finish().is_empty());
+
+        // Trailing partial prefix without DSR flushes cleanly on EOF.
+        let mut f3 = ConptyDsrFilter::new();
+        assert_eq!(f3.filter(b"abc\x1b["), (b"abc".to_vec(), false));
+        assert_eq!(f3.finish(), b"\x1b[".to_vec());
     }
 }
